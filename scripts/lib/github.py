@@ -1,0 +1,65 @@
+"""A GitHub login for one agent: one repository, the rights in its definition, one hour."""
+import base64
+import contextlib
+import json
+import os
+import subprocess
+import time
+
+from common import NO_KEY, Refused, Stop, call, text_of
+
+API = "https://api.github.com"
+HEADERS = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+
+
+def app_login(app, key_file):
+    """A note that says "I am this app", good for 8 minutes. openssl signs it: Python cannot."""
+    def b64(data):
+        return base64.urlsafe_b64encode(data).rstrip(b"=")
+    now = int(time.time())
+    note = b".".join(b64(json.dumps(part).encode()) for part in (
+        {"alg": "RS256", "typ": "JWT"}, {"iat": now - 60, "exp": now + 480, "iss": app}))
+    try:
+        signed = subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(key_file)], input=note, capture_output=True,
+                                env={"PATH": os.environ.get("PATH", os.defpath)}, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Stop(NO_KEY, "openssl could not be run") from None
+    if signed.returncode or not signed.stdout:
+        raise Stop(NO_KEY, "the GitHub app's key cannot sign")
+    return (note + b"." + b64(signed.stdout)).decode()
+
+
+def exactly(made, repository, rights):
+    """Whether GitHub gave what was asked for and no more."""
+    given, reaches = made.get("permissions"), made.get("repositories")
+    if not isinstance(given, dict) or not isinstance(reaches, list):
+        return False
+    # GitHub adds this one to every login. It shows that a repository is there, not what is in it.
+    given = {k: v for k, v in given.items() if (k, v) != ("metadata", "read") or k in rights}
+    names = [r.get("full_name") if isinstance(r, dict) else None for r in reaches]
+    return (given == rights and made.get("repository_selection") == "selected"
+            and [str(name).lower() for name in names] == [repository.lower()])
+
+
+def login(app, key_file, repository, owner, rights):
+    signed = app_login(app, key_file)
+    try:
+        what = "the GitHub app's place in the repository"
+        # Asked for by the repository: anyone may install a public app, so there can be others.
+        place = call(what, "GET", f"{API}/repos/{repository}/installation", signed, headers=HEADERS)
+        installation, account = place.get("id"), place.get("account")
+        if type(installation) is not int or not isinstance(account, dict):
+            raise Refused(f"{what}: no usable answer")
+        if account.get("id") != owner:
+            raise Refused(f"{what}: it belongs to another owner than the repository of this run")
+        what = "a GitHub login with the definition's rights"
+        made = call(what, "POST", f"{API}/app/installations/{installation}/access_tokens", signed,
+                    {"repositories": [repository.split("/")[1]], "permissions": rights}, HEADERS)
+        token = text_of(made, "token", what)
+    except Refused as e:
+        raise Stop(NO_KEY, str(e)) from None
+    if not exactly(made, repository, rights):
+        with contextlib.suppress(Refused):  # then it ends by itself, within the hour
+            call("ending the login", "DELETE", f"{API}/installation/token", token, headers=HEADERS)
+        raise Stop(NO_KEY, "GitHub gave a login with other rights or repositories than asked for; it was not used")
+    return token

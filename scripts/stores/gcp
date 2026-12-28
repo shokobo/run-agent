@@ -1,0 +1,103 @@
+#!/usr/bin/env -S python3 -I
+"""Google as the store of keys. The only file here that knows Google; README.md, "Another store".
+
+  gcp login                       signs in as the account that reads the agent's keys
+  gcp login gcp_service_account   the same, and prints a login of the agent's own account, for its work
+  gcp read NAME                   prints the key NAME
+
+From the environment: STORE_FOLDER, where the first login is kept; STORE_AGENT; STORE_SETTINGS, the
+fields of `store` in the product's file, as JSON; and what GitHub gives a job that may ask for a
+signed note. Exit 0, or 1 with one line that says what failed and never holds a login.
+"""
+import base64
+import json
+import os
+import re
+import sys
+import urllib.parse
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+from common import NAME, Refused, call, text_of  # noqa: E402
+
+STS = "https://sts.googleapis.com/v1/token"
+ACCOUNTS = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts"
+SECRETS = "https://secretmanager.googleapis.com/v1/projects"
+SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+FORMS = {
+    "project": re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]"),
+    "provider": re.compile(r"projects/[0-9]+/locations/global/workloadIdentityPools/[a-z0-9-]+/providers/[a-z0-9-]+"),
+}
+
+
+def settings():
+    given = json.loads(os.environ["STORE_SETTINGS"])
+    if set(given) != set(FORMS) or not all(FORMS[k].fullmatch(v) for k, v in given.items()):
+        raise Refused("the store's settings must be `project`, its id, and `provider`, its full name from projects/ on")
+    return given
+
+
+def github_note(provider):
+    """GitHub's signed note about this run, for this provider only. It stays in this process."""
+    what = "GitHub's signed note about this run"
+    url, ask = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"), os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+    if not url or not ask:
+        raise Refused(f"{what}: the job may not ask for it; its workflow needs `permissions: id-token: write`")
+    audience = urllib.parse.quote(f"https://iam.googleapis.com/{provider}", safe="")
+    return text_of(call(what, "GET", f"{url}&audience={audience}", ask), "value", what)
+
+
+def login_as(account, login):
+    what = f"a login as {account.split('@')[0]}"
+    return text_of(call(what, "POST", f"{ACCOUNTS}/{account}:generateAccessToken", login,
+                        {"scope": [SCOPE], "lifetime": "3600s"}), "accessToken", what)
+
+
+def sign_in(agent, project, provider, kept, own):
+    what = "Google's trust in this workflow"
+    run = text_of(call(what, "POST", STS, body={
+        "audience": f"//iam.googleapis.com/{provider}",
+        "grantType": "urn:ietf:params:oauth:grant-type:token-exchange",
+        "requestedTokenType": "urn:ietf:params:oauth:token-type:access_token",
+        "subjectTokenType": "urn:ietf:params:oauth:token-type:jwt",
+        "subjectToken": github_note(provider),
+        "scope": SCOPE,
+    }), "access_token", what)
+    login = login_as(f"agent-{agent}@{project}.iam.gserviceaccount.com", run)
+    kept.write_text(login)
+    if own:
+        sys.stdout.write(login_as(f"agent-{agent}-run@{project}.iam.gserviceaccount.com", login))
+
+
+def read(name, project, kept):
+    what = f"the key {name}"
+    answer = call(what, "GET", f"{SECRETS}/{project}/secrets/{name}/versions/latest:access", kept.read_text())
+    try:
+        value = base64.b64decode(answer["payload"]["data"], validate=True)
+    except (KeyError, TypeError, ValueError):
+        raise Refused(f"{what}: no usable answer") from None
+    sys.stdout.buffer.write(value)
+
+
+def main(args):
+    os.umask(0o077)
+    try:
+        agent, kept = os.environ["STORE_AGENT"], Path(os.environ["STORE_FOLDER"]) / "login"
+        if args in (["login"], ["login", "gcp_service_account"]) and NAME.fullmatch(agent):
+            sign_in(agent, **settings(), kept=kept, own=len(args) == 2)
+        elif len(args) == 2 and args[0] == "read" and NAME.fullmatch(args[1]):
+            read(args[1], settings()["project"], kept)
+        else:
+            raise Refused("this store knows login, login gcp_service_account, and read NAME")
+        sys.stdout.flush()
+        return 0
+    except Refused as e:
+        print(e, file=sys.stderr)
+    except Exception as e:  # noqa: BLE001 - its own text could repeat a login
+        print(f"unexpected {type(e).__name__}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

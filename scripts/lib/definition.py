@@ -1,0 +1,54 @@
+"""The plugin's agent.json: what an agent is. The only place that reads it."""
+import json
+from typing import NamedTuple
+
+from common import NAME
+from identities import KINDS, check
+from settings import check_fields, check_text, wrong
+
+FILE = "agent.json"
+IMAGE = "shokobo-agent"
+RESULTS = ("github_workflow_artifact",)
+
+
+class Definition(NamedTuple):
+    identities: dict
+    secrets: list
+    result: str
+    image: str
+
+
+def read(data, agent, marketplace_key):
+    """The definition of `agent`, or Stop. `marketplace_key` is the name of the key that is never given."""
+    check(KINDS)
+
+    def once(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError
+        return dict(pairs)
+    try:
+        given = json.loads(data.decode("utf-8"), object_pairs_hook=once)
+    except (ValueError, RecursionError):
+        raise wrong(FILE, "not JSON, or a field is given twice") from None
+    check_fields(FILE, given, ("id", "identities", "secrets", "result"), ("image",))
+    if given["id"] != agent:
+        raise wrong(f"{FILE}, id", "it is not the name of the plugin's folder and of the agent asked for")
+    if not isinstance(given["result"], str) or given["result"] not in RESULTS:
+        raise wrong(f"{FILE}, result", "it must be " + " or ".join(RESULTS))
+    image = check_text(f"{FILE}, image", given.get("image", IMAGE), NAME, "not the name of an image")
+
+    identities = given["identities"]
+    check_fields(f"{FILE}, identities", identities, (), KINDS)
+    for kind, holds in identities.items():
+        if not KINDS[kind].accepts(holds):
+            raise wrong(f"{FILE}, identities.{kind}", f"it must be {KINDS[kind].says}")
+
+    secrets = given["secrets"]
+    if not isinstance(secrets, list) or not all(isinstance(s, str) and NAME.fullmatch(s) for s in secrets):
+        raise wrong(f"{FILE}, secrets", "not a list of names")
+    if len(set(secrets)) != len(secrets):
+        raise wrong(f"{FILE}, secrets", "one is listed twice")
+    for secret in secrets:
+        if secret == marketplace_key or secret in [kind.secret for kind in KINDS.values()]:
+            raise wrong(f"{FILE}, secrets", f"{secret} is not given this way: an identity brings its login, or only the action uses it")
+    return Definition(identities, secrets, given["result"], image)

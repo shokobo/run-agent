@@ -1,0 +1,219 @@
+#!/usr/bin/env -S python3 -I
+"""Prepares one agent's run: fills one folder for its container, and one that stays outside it.
+
+  prepare --agent NAME --config FILE --container FOLDER --outside FOLDER
+          --caller PROCESS [--github-app CLIENT_ID] [--repository OWNER/NAME] [--owner-id NUMBER]
+
+PROCESS is $$ in a shell: when that process ends, so does the run. The task, if any, is in the environment as AGENT_TASK. Both folders are new or empty, and should be in
+memory. Exit 0: filled; prints image=, result= and marketplace=, one a line. Otherwise both are empty
+again, it prints reason=no key or reason=no plugin, and says more on the error output; a cancelled run
+gives no reason. README.md has the rest.
+"""
+import argparse
+import base64
+import contextlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "lib"))
+import definition  # noqa: E402
+import guard  # noqa: E402
+import settings  # noqa: E402
+from common import NAME, NO_KEY, NO_PLUGIN, Stop  # noqa: E402
+from identities import KINDS, Run, bring  # noqa: E402
+from plugins import COMMON, Marketplace  # noqa: E402
+
+APP = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+REPOSITORY = re.compile(r"[A-Za-z0-9_-]+/(?!\.{1,2}$)[A-Za-z0-9._-]+")
+
+
+class Store:
+    """The script that knows where keys are. It gets what it needs and nothing of the container's."""
+
+    def __init__(self, config, agent, folder):
+        self.script = HERE / "stores" / config.store
+        if not self.script.is_file():
+            raise Stop(NO_PLUGIN, f"{settings.CONFIG}, store: there is no store of this kind")
+        passed = ("PATH", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        self.env = {**{k: os.environ[k] for k in passed if k in os.environ}, "STORE_FOLDER": str(folder),
+                    "STORE_AGENT": agent, "STORE_SETTINGS": json.dumps(config.store_settings)}
+        self.agent = agent
+        self.uses, self.kept_back = {}, []  # each key read, and whether it is given; the values that are not
+
+    def run(self, *args):
+        try:
+            ran = subprocess.run([str(self.script), *args], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=180)
+        except (OSError, subprocess.TimeoutExpired):
+            raise Stop(NO_KEY, "the store's script did not run to its end") from None
+        if ran.returncode:
+            said = "".join(c if c.isprintable() else " " for c in ran.stderr.decode("utf-8", "replace").strip())
+            raise Stop(NO_KEY, said[:300] or "the store's script failed")
+        return ran.stdout
+
+    def login(self, *identity):
+        return self.run("login", *identity)
+
+    def read(self, key, given):
+        """The key. `given` says whether it is for the container; no key is both, whoever names it."""
+        if self.uses.setdefault(key, given) != given:
+            raise Stop(NO_PLUGIN, f"the key {key} is used outside the container, so it cannot be given to it as well")
+        value = self.run("read", f"agent-{self.agent}-{key}")
+        if not value.strip():
+            raise Stop(NO_KEY, f"the key agent-{self.agent}-{key} is empty")
+        if not given:
+            self.kept_back.append(value)
+        return value
+
+
+def is_private_key(value):
+    """A GitHub app's key among them, whatever its name in the store. GitHub gives it out in this
+    form; it is found inside other text too, and in base64."""
+    try:
+        decoded = base64.b64decode(b"".join(value.split()), validate=True)
+    except ValueError:
+        decoded = b""
+    return any(b"PRIVATE KEY-----" in text for text in (value, decoded))
+
+
+def holds(value, kept):
+    """Whether what goes in is what is kept back, or has it inside. A few letters can be in anything."""
+    value, kept = value.strip(), kept.strip()
+    return value == kept or len(kept) >= 16 and kept in value
+
+
+def prepare(args, task, container, outside):
+    agent = args.agent
+    config = settings.load_config(args.config, agent)
+    store = Store(config, agent, outside)
+    store.login()
+    marketplace_key = store.read(config.marketplace_key, given=False) if config.marketplace_key else None
+
+    plugins, keys = container / "plugins", container / "keys"
+    plugins.mkdir()
+    with tempfile.TemporaryDirectory(dir=outside) as scratch:
+        marketplace = Marketplace(config.version, marketplace_key, scratch)
+        for name in (COMMON, agent):
+            marketplace.write_plugin(name, plugins / name)
+    try:
+        defined = (plugins / agent / definition.FILE).read_bytes()
+    except OSError:
+        raise Stop(NO_PLUGIN, f"the plugin {agent} has no {definition.FILE}") from None
+    wants = definition.read(defined, agent, config.marketplace_key)
+
+    if config.values:
+        (container / "values").mkdir()
+        for name, value in config.values.items():
+            (container / "values" / name).write_text(value, encoding="utf-8")
+    if task:
+        (container / "task").write_bytes(os.fsencode(task))
+
+    keys.mkdir()
+
+    def keep_back(name, value):
+        for kept in (*store.kept_back, *(p.read_bytes() for p in outside.iterdir() if p.is_file())):
+            if holds(value, kept):
+                raise Stop(NO_PLUGIN, f"{name} would give the container what only the action may use")
+
+    def give(name, value):
+        """The only way into `keys`."""
+        keep_back(name, value)
+        if is_private_key(value):
+            raise Stop(NO_PLUGIN, f"{name} is a private key, and none goes into a container")
+        with open(keys / name, "xb") as file:  # never in another's place
+            file.write(value)
+    for secret in wants.secrets:
+        give(secret, store.read(secret, given=True))
+    run = Run(store.login, args.github_app, args.repository, args.owner_id, outside)
+    for kind in KINDS:
+        if kind in wants.identities:
+            give(kind, bring(kind, wants.identities[kind], run, store))
+    for file in keys.iterdir():  # again, now that every key that stays outside has been read
+        keep_back(file.name, file.read_bytes())
+    return {"image": wants.image, "result": wants.result, "marketplace": marketplace.commit}
+
+
+def open_folders(*paths):
+    """The two folders, empty and closed to others, and neither inside the other."""
+    folders = []
+    for path in paths:
+        try:
+            Path(path).mkdir(exist_ok=True)
+            folder = Path(path).resolve(strict=True)
+            if any(folder.iterdir()):
+                raise Stop(NO_KEY, "a folder to fill is not empty")
+            folder.chmod(0o700)
+        except OSError:
+            raise Stop(NO_KEY, "a folder to fill cannot be made or opened") from None
+        folders.append(folder)
+    a, b = folders
+    if a.is_relative_to(b) or b.is_relative_to(a):
+        raise Stop(NO_KEY, "one of the two folders is inside the other, or they are the same")
+    return folders
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, _):  # argparse would repeat what was typed and end with 2
+        raise Stop(NO_PLUGIN, "the command line is not in the form that --help shows")
+
+
+def read_arguments():
+    ap = Parser(prog="prepare", description="Fill the two folders of one agent's run.")
+    ap.add_argument("--agent", required=True)
+    ap.add_argument("--config", required=True, help="the product's .agents/config.yml")
+    ap.add_argument("--container", required=True, help="the folder for the container")
+    ap.add_argument("--outside", required=True, help="the folder that stays outside it")
+    ap.add_argument("--caller", required=True, help="the process whose end ends the run: $$ in a shell")
+    ap.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""), help="OWNER/NAME, for the GitHub login")
+    ap.add_argument("--owner-id", default=os.environ.get("GITHUB_REPOSITORY_OWNER_ID") or None, help="the number of its owner")
+    ap.add_argument("--github-app", help="the client id of the agent's GitHub app, if its definition has that identity")
+    args = ap.parse_args()
+    # `<agent>-run` is the name of an agent's second account.
+    if not NAME.fullmatch(args.agent) or len(args.agent) > 20 or args.agent.endswith("-run") or args.agent == COMMON:
+        raise Stop(NO_PLUGIN, "--agent is not a name an agent can have")
+    if not REPOSITORY.fullmatch(args.repository):
+        raise Stop(NO_KEY, "--repository must be OWNER/NAME")
+    if not re.fullmatch("[0-9]{1,18}", args.caller):
+        raise Stop(NO_KEY, "--caller must be the number of a process")
+    args.caller = int(args.caller)
+    if args.owner_id is not None:
+        if not re.fullmatch("[0-9]{1,18}", args.owner_id):
+            raise Stop(NO_KEY, "--owner-id must be a number")
+        args.owner_id = int(args.owner_id)
+    if args.github_app is not None and not APP.fullmatch(args.github_app):
+        raise Stop(NO_KEY, "--github-app is not a client id")
+    return args
+
+
+def tell(out):
+    print("".join(f"{k}={v}\n" for k, v in out.items()), end="", flush=True)
+
+
+def main():
+    os.umask(0o077)
+    try:
+        args = read_arguments()
+        folders = open_folders(args.container, args.outside)
+        guard.run(lambda: prepare(args, os.environ.get("AGENT_TASK"), *folders), folders, tell, args.caller)
+        return 0
+    except Stop as e:
+        reason, text = e.reason, str(e)
+    except guard.Cancelled as e:
+        with contextlib.suppress(OSError):  # whoever read this may be gone
+            print("prepare: cancelled, and both folders are empty", file=sys.stderr)
+        return 128 + e.signal if e.signal else 1
+    except Exception as e:  # noqa: BLE001 - its own text could repeat a key
+        reason, text = NO_KEY, f"unexpected {type(e).__name__}"
+    print(f"reason={reason}")
+    print(f"prepare: {reason}: {text}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

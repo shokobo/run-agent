@@ -3,3 +3,135 @@
 A GitHub action that starts one agent in a container, and the images it runs in. It works for any product: the workflow that calls it, the facts an agent needs and every key stay with the product.
 
 `main` changes only when the owner merges a pull request. Issues are switched off, and pull requests are open to collaborators only.
+
+**State:** `scripts/prepare` makes a run ready: logins, keys and plugins. The action itself is not here yet.
+
+## Preparing a run
+
+```sh
+AGENT_TASK="Daily check" scripts/prepare --agent helper --config .agents/config.yml \
+  --container "$MEMORY/container" --outside "$MEMORY/outside" --caller $$ --github-app Iv1.example
+```
+
+It needs Python 3.10 or later, git and openssl, and a GitHub Actions job with `permissions: id-token: write`. Give it two folders in memory, new or empty, neither inside the other. `--caller` is the process whose end ends the run, `$$` in a shell. `--github-app` is the client id of the agent's own GitHub app, for an agent that has one. The app must be installed on the repository, by its owner: another installation is never used. `--repository` and `--owner-id`, the owner's number, are the job's own unless given.
+
+```mermaid
+flowchart LR
+  config["The product's<br/>.agents/config.yml"] --> prepare["scripts/prepare"]
+  market["The marketplace<br/>of plugins"] -->|"common, the agent's plugin"| prepare
+  store["Store of keys"] -->|"the agent's keys"| prepare
+  github["GitHub"] -->|"a login for one repository"| prepare
+  prepare --> inside["container/"]
+  prepare --> outside["outside/"]
+```
+
+| `container/`, for the agent | |
+|---|---|
+| `keys/<secret>` | Each secret that the agent's definition lists, byte for byte as the store has it |
+| `keys/github_app`, `keys/gcp_service_account`, `keys/zulip_bot` | The login of each identity in the definition: [what each brings](#identities) |
+| `plugins/common/`, `plugins/<agent>/` | The plugins, as plain files. A link to a shared skill is replaced by the skill |
+| `values/<NAME>` | Each plain value that the product sets for this agent |
+| `task` | The task, if there is one |
+
+| `outside/`, never for the container | |
+|---|---|
+| `login` | The login that reads the agent's keys |
+| `github-app` | The private key of the agent's GitHub app |
+
+GitHub's signed note about the run, which opens the first login, is only passed on in memory. The key that reads a private marketplace is in neither folder.
+
+Everything written can be opened by the caller only. On success it prints `image=`, `result=` and `marketplace=` (the commit it read), one a line. Otherwise it exits with 1, prints one reason, and explains it in one line on the error output. A cancelled run gives no reason.
+
+| | |
+|---|---|
+| `reason=no plugin` | What was asked for cannot be used: the command line, the agent's name, the product's file, the marketplace, a plugin or its `agent.json` |
+| `reason=no key` | What was asked for was not given: a login or a key |
+
+**However it ends before it has printed its success, nothing more is fetched, both folders are empty again, and nothing that it started runs on.** That holds for a failure, for a signal to `prepare` or to any process above it, such as the step's shell when GitHub cancels a run, for a caller that is gone before `prepare` has begun, and for more signals during the clean-up. It ends too when one of its own processes is killed. Two limits:
+
+- After a success the folders are the caller's to empty, also when the run is cancelled later.
+- If everything is killed in the same instant, or the machine stops, nobody is left to clean up. So put both folders in memory. On a system without `/proc` it notices only that its direct parent ended, and that has to be the caller.
+
+**Files are data.** Whatever is not in the forms below stops the run. No key or login is in an argument, in the output or in a message.
+
+## The product's file, `.agents/config.yml`
+
+```yaml
+agents: main                 # the version of the marketplace: main, or a tag such as v3
+agents_key: marketplace      # only if the marketplace is private: the key that reads it
+store: { kind: gcp, project: example-agents, provider: "projects/123/locations/global/workloadIdentityPools/agents/providers/github" }
+settings:                    # for each agent, what its plugin takes from the product
+  helper:
+    values:
+      PRODUCT_CHANNEL: "team updates"
+```
+
+- `agents` and `store` are required. An unknown field stops the run.
+- **`agents`** is the version of the marketplace, `shokobo/agents`.
+- **`agents_key`** names a key with the right to read the marketplace's contents and no other right. It cannot be a key that an agent gets, or one of an identity.
+- **`values`** are what an agent's plugin takes from the product, and never secret. A name starts with `PRODUCT_`, so that a value cannot replace a setting of a program in the container. The plugin's text says which it uses.
+- **The form** is a small part of YAML: fields by indentation or in `{ }`, and text on one line, quoted if it holds `: ` or ` #`. There are no lists. Every value is text.
+- **Whoever can change this file on the product's main branch** chooses the store and the version. Protect it like the workflow.
+
+## An agent's definition, `agent.json`
+
+In `plugins/<agent>/` of the marketplace, beside `.claude-plugin/plugin.json`:
+
+```json
+{
+  "id": "helper",
+  "identities": {
+    "github_app": { "contents": "read", "issues": "write" },
+    "gcp_service_account": {},
+    "zulip_bot": {}
+  },
+  "secrets": ["claude"],
+  "result": "github_workflow_artifact"
+}
+```
+
+| Field | |
+|---|---|
+| `id` | The agent's name, for good. The plugin's folder and the names of its keys and accounts come from it. Lower-case words of letters and digits, joined by single hyphens; at most 20 characters, not ending in `-run` |
+| `identities` | The systems in which the agent has an identity of its own. No entry, no access |
+| `secrets` | The names of the keys that no identity brings. Never `github-app`, `zulip` or the key in `agents_key` |
+| `result` | What becomes of its answer, by a script outside the container once the agent has stopped. Only `github_workflow_artifact` for now |
+| `image` | The name of the image it runs in. Leave it out for `shokobo-agent` |
+
+All but `image` are required, and `identities` and `secrets` may be empty. An unknown field, identity or result stops the run. So does a private key in the form in which GitHub gives out an app's, under whatever name it would go into the container.
+
+### Identities
+
+| | It holds | The container gets |
+|---|---|---|
+| `github_app` | The rights, at least one, each `read` or `write`, as [GitHub names them](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app) | A login for an hour: the one repository, these rights and no others. A login that GitHub made wider is ended and not used |
+| `gcp_service_account` | `{}`. Its rights are set in Google Cloud | A login for an hour as the service account `agent-<id>-run` |
+| `zulip_bot` | `{}`. Its rights are set in Zulip | The bot's `zuliprc` file, from the key `zulip` |
+
+Another system is one more entry in `scripts/lib/identities.py`. It declares the one key it needs, if any, and whether that key goes into the container. Every run checks the entries.
+
+A link in a plugin may lead only to files in the marketplace's `skills/`.
+
+## Keys in the store
+
+A key is called `agent-<agent>-<key>`, such as `agent-helper-claude`. The private key of the agent's GitHub app is `agent-<agent>-github-app`. The store decides who reads what: `prepare` relies on it to refuse every agent but the one whose workflow is running.
+
+**Google** (`kind: gcp`): the keys are in Secret Manager in `project`. The workload identity `provider` accepts GitHub's note and lets the workflow of an agent act as the service account `agent-<agent>`. That one may read the agent's keys, and make logins for `agent-<agent>-run`, the agent's identity `gcp_service_account`.
+
+**Another store** is one more program in `scripts/stores/`, named like its `kind`:
+
+| Call | It |
+|---|---|
+| `login` | Signs in as the agent and keeps that login in the folder `STORE_FOLDER` |
+| `login <identity>` | Does the same and prints a login for the agent's own work in that system. An identity it does not know is a failure |
+| `read <name>` | Prints the key, and nothing else |
+
+It finds the agent's name in `STORE_AGENT`, the other fields of `store` as JSON in `STORE_SETTINGS`, and GitHub's `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`. If it fails, it exits with 1 and says why in one line on the error output, without a secret: that line is shown. It leaves no process behind, and starts none in a session of its own.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests/prepare
+```
+
+They take a minute or two, use stand-ins for Google and GitHub on the same machine, and need no key and no network. One test compares the reader of `.agents/config.yml` with PyYAML and is skipped where that is missing.
