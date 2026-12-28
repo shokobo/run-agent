@@ -13,7 +13,8 @@ import time
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent.parent / "scripts/lib")]
+import browser  # noqa: E402
 from github_site import FULL, ORG, ORG_ID, OWNER_ID, RIGHTS, Site, account, answer  # noqa: E402
 
 APPS = f"https://github.com/organizations/{ORG}/settings/apps/example-helper"
@@ -269,6 +270,17 @@ class ACodeReachesThisCommandOrNobody(Case):
 
 
 class WhatArrivedIsKeptOrNamed(Case):
+    def test_a_code_is_taken_or_the_browser_is_told_that_it_is_too_late(self):
+        for stopped in (True, False):
+            page = browser.Manifest(ORG, {}, "")
+            self.addCleanup(page.server.server_close)
+            page.stopped = stopped
+            self.assertTrue(page.take("first"))
+            self.assertTrue(page.take("first"))  # the page loaded again
+            self.assertEqual(page.next_code(end=0), "first")  # what is there comes before a stop and the end of the time
+            self.assertIsNone(page.next_code(end=0))
+            self.assertFalse(page.take("second"))
+
     def test_a_stop_from_the_moment_that_the_browser_says_received(self):
         for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             for wait in (0, 0.02, 0.05, 0.1):
@@ -441,6 +453,15 @@ class GitHubsLimits(Case):
                 self.assertEqual((last.count("\nok  "), last.count("\nNOT READ ")), (SEVEN - 1, 1), ran.text)
                 site.fails.clear()
                 self.ready(site.setup(enter=False), opened=[])
+
+    def test_the_install_page_is_opened_all_the_same_in_a_later_run(self):
+        site = self.site
+        site.make_app()
+        site.keep_key()
+        site.fails["GET /apps/.*"] = self.limit()
+        ran = site.setup()
+        self.not_ready(ran, "too many calls", opened=[INSTALL])
+        self.assertIn("ok        it reaches example/product and no other repository", ran.text)
 
     def test_few_calls_go_without_a_login(self):
         site = self.site
