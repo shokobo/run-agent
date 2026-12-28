@@ -1,0 +1,37 @@
+#!/bin/bash
+# Closes the network that the agent's container shares with this one, says so, and holds it for as
+# long as standard input is open. The arguments are the machine's own addresses.
+#
+# Open to the agent: names, through Docker's own resolver, and public IPv4 addresses. All rules come
+# into force in one step or not at all.
+set -euo pipefail
+own=
+for address in "$@"; do own+=", $address"; done
+nft -f - <<RULES
+table inet wall {
+  set closed {
+    type ipv4_addr; flags interval; auto-merge
+    # Not public: https://www.iana.org/assignments/iana-ipv4-special-registry
+    elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12,
+                 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15,
+                 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3$own }
+  }
+  chain out {
+    type filter hook output priority filter; policy drop;
+    oifname "lo" accept
+    # Docker's resolver asks the machine's name server from in here, as root. The agent is not root
+    # and cannot become it, so it reaches the resolver only.
+    meta skuid 0 meta l4proto { tcp, udp } th dport 53 accept
+    ip daddr @closed reject with icmpx admin-prohibited
+    meta nfproto ipv4 accept
+    reject with icmpx admin-prohibited
+  }
+  chain in {
+    type filter hook input priority filter; policy drop;
+    iifname "lo" accept
+    ct state established,related accept
+  }
+}
+RULES
+echo closed
+exec cat >/dev/null

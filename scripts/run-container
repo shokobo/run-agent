@@ -1,0 +1,538 @@
+#!/usr/bin/env python3
+"""Runs one agent, once, in a container of its own. See run-container.md beside this file."""
+import argparse
+import collections
+import contextlib
+import io
+import json
+import os
+import pathlib
+import re
+import secrets
+import signal
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+
+BASE = pathlib.Path(__file__).resolve().parent.parent / "images" / "shokobo-agent"
+AGENT_UID = 1000  # the user `node` of the image
+IN_CONTAINER = "/run/agent"  # in memory; start-agent unpacks everything there
+
+NO_KEY, NO_PLUGIN, USAGE_LIMIT = "no key", "no plugin", "usage limit"
+TIME_LIMIT, CRASH, NO_ANSWER = "time limit", "crash", "ended without an answer"
+EXIT = {NO_KEY: 10, NO_PLUGIN: 11, USAGE_LIMIT: 12, TIME_LIMIT: 13, CRASH: 14, NO_ANSWER: 15}
+
+MAX_KEYS, MAX_PLUGIN, MAX_TASK, MAX_LINE = 1 << 20, 32 << 20, 4 << 20, 64 << 20  # bytes
+
+
+class Wrong(Exception):
+    """Called in a way that starts nothing."""
+
+
+class Failed(Exception):
+    def __init__(self, reason, detail):
+        super().__init__(detail)
+        self.reason, self.detail = reason, detail
+
+
+class Cancelled(Exception):
+    pass
+
+
+# --- What comes in -------------------------------------------------------------------------------
+
+def read_file(path, limit):
+    """A plain file's bytes. A link, a device or a pipe is refused, not followed or waited for."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as file:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a plain file")
+        data = file.read(limit + 1)
+    if len(data) > limit:
+        raise OSError(f"larger than {limit:,} bytes")
+    return data
+
+
+def read_flat(folder, limit, name_form):
+    """name -> bytes of a folder that holds plain files only."""
+    out = {}
+    for entry in sorted(os.listdir(folder)):
+        if not re.fullmatch(name_form, entry):
+            raise Wrong(f"{folder} holds a name that is not allowed there")
+        try:
+            out[entry] = read_file(os.path.join(folder, entry), limit)
+        except OSError as e:
+            raise Wrong(f"{folder}/{entry}: {e.strerror or e}") from None
+    if sum(map(len, out.values())) > limit:
+        raise Wrong(f"{folder} holds more than {limit:,} bytes")
+    return out
+
+
+def take_keys(folder):
+    """Reads the keys and deletes them with their folder, so that from here on they are in no file."""
+    info = os.lstat(folder)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise Wrong("--keys: must be a folder of your own that is closed to others (mode 0700)")
+    kind = subprocess.run(["stat", "--file-system", "--format=%T", "--", folder], capture_output=True, text=True)
+    if kind.stdout.strip() not in ("tmpfs", "ramfs"):
+        raise Wrong("--keys: must be in memory (tmpfs), so that no key is ever written to disk")
+    keys = read_flat(folder, MAX_KEYS, r"[A-Za-z0-9][A-Za-z0-9._-]*")
+    for name in keys:
+        os.unlink(os.path.join(folder, name))
+    os.rmdir(folder)
+    return keys
+
+
+def read_plugin(folder):
+    """relative path -> (bytes, executable) of a plugin."""
+    name, files, size = os.path.basename(os.path.normpath(folder)), {}, 0
+
+    def unreadable(e):
+        raise e
+    try:
+        for at, folders, names in os.walk(folder, onerror=unreadable):
+            if any(os.path.islink(os.path.join(at, f)) for f in folders):
+                raise OSError("holds a link")
+            for file in names:
+                path = os.path.join(at, file)
+                data = read_file(path, MAX_PLUGIN)
+                size += len(data)
+                if size > MAX_PLUGIN:
+                    raise OSError(f"larger than {MAX_PLUGIN:,} bytes")
+                files[os.path.relpath(path, folder)] = (data, os.stat(path).st_mode & 0o100)
+        if not isinstance(json.loads(files[".claude-plugin/plugin.json"][0]), dict):
+            raise ValueError
+    except OSError as e:
+        raise Failed(NO_PLUGIN, f"{name}: {e.strerror or e}") from None
+    except KeyError:
+        raise Failed(NO_PLUGIN, f"{name}: it has no .claude-plugin/plugin.json") from None
+    except (ValueError, RecursionError):
+        raise Failed(NO_PLUGIN, f"{name}: its .claude-plugin/plugin.json is not a JSON object") from None
+    return files
+
+
+def check_checkout(checkout):
+    """GitHub's checkout action can leave the run's own login in git's settings, and the agent would
+    read it there."""
+    git = pathlib.Path(checkout, ".git")
+    for config in [git / "config", *(git / "modules").rglob("config")]:
+        if config.is_file() and re.search(r"extraheader|https?://[^/\s]+@", config.read_text(errors="replace"), re.I):
+            raise Wrong("--checkout: its .git/config holds a login, which the agent could read "
+                        "(for actions/checkout, set persist-credentials: false)")
+
+
+def pack(files):
+    """name -> (bytes, executable) as a tar, in memory."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as tar:
+        for name, (data, executable) in files.items():
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), 0o700 if executable else 0o600
+            tar.addfile(info, io.BytesIO(data))
+    return out.getvalue()
+
+
+# --- What goes out -------------------------------------------------------------------------------
+
+def key_parts(keys):
+    """part -> its key's name: each key whole, and what in it looks like the secret itself, as a key
+    can be a file of settings."""
+    parts = {}
+    for name, data in keys.items():
+        text = data.decode("utf-8", "replace").strip()
+        lines = [line.strip() for line in text.split("\n")]
+        words = [w for w in re.split(r"[\s\"'=:,;{}]+", text) if len(w) >= 16 and re.search("[0-9]", w)]
+        parts.update({part: name for part in [text, *words, *(lines if len(lines) > 1 else [])] if len(part) >= 8})
+    return dict(sorted(parts.items(), key=lambda p: -len(p[0])))
+
+
+def without_keys(text, parts):
+    for part, name in parts.items():
+        text = text.replace(part, f"[key {name} removed]")
+    return text
+
+
+def one_line(text, length=600):
+    """Text from inside the container, fit for a log: no line break or control character, so it cannot
+    pass for a command to whoever reads the log."""
+    return re.sub(r"[^\x20-\x7e\u00a0-\u2027\u202f-\ufffd]+", " ", text).strip()[:length]
+
+
+def log(text):
+    with contextlib.suppress(OSError):
+        print(f"run-container: {text}", flush=True)
+
+
+# --- Docker --------------------------------------------------------------------------------------
+
+def docker(*args, timeout=60):
+    """A short docker command, run to its end also when the run is cancelled meanwhile: so what it
+    makes is known and can be removed."""
+    try:
+        done = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL, start_new_session=True)
+    except subprocess.TimeoutExpired:
+        raise Failed(CRASH, f"docker {args[0]} did not answer in {timeout} seconds") from None
+    except OSError as e:
+        raise Failed(CRASH, f"docker cannot be started: {e.strerror}") from None
+    if done.returncode:
+        raise Failed(CRASH, f"docker {args[0]}: {one_line(done.stderr)}")
+    return done.stdout.strip()
+
+
+def machine_addresses():
+    """Every IPv4 address of this machine. Most are private and closed to the agent anyway; a public
+    one would lead to the ports published here."""
+    found = re.findall(r"\|-- ([0-9.]+)\n\s+/32 host LOCAL", pathlib.Path("/proc/net/fib_trie").read_text())
+    if not found:
+        raise Failed(CRASH, "this machine's own addresses cannot be read, so they cannot be closed")
+    return sorted(set(found))
+
+
+def outer_uid(pid):
+    """What the agent's user is outside the container: another one in rootless Docker."""
+    for line in pathlib.Path(f"/proc/{pid}/uid_map").read_text().splitlines():
+        inner, outer, count = map(int, line.split())
+        if inner <= AGENT_UID < inner + count:
+            return outer + AGENT_UID - inner
+    raise Failed(CRASH, "the agent's user has no number on this machine")
+
+
+def let_read(checkout, uid):
+    """Gives that one user the right to read the checkout, if not everybody has it."""
+    def closed(path, need):
+        mode = os.lstat(path).st_mode
+        return not stat.S_ISLNK(mode) and mode & need != need
+    if uid == os.geteuid() or not (closed(checkout, 5) or any(
+            any(closed(os.path.join(at, f), 5) for f in folders) or any(closed(os.path.join(at, f), 4) for f in files)
+            for at, folders, files in os.walk(checkout))):
+        return
+    try:
+        done = subprocess.run(["setfacl", "--recursive", "--physical", "--modify", f"u:{uid}:rX", "--", checkout],
+                              capture_output=True, text=True)
+    except OSError:
+        raise Failed(CRASH, "the checkout is closed to the agent's user, and setfacl is not installed to open it") from None
+    if done.returncode:
+        raise Failed(CRASH, f"the checkout cannot be opened to the agent's user: {one_line(done.stderr)}")
+
+
+class Run:
+    def __init__(self, args):
+        self.args = args
+        self.id = secrets.token_hex(6)
+        self.agent, self.wall = f"run-agent-{self.id}", f"run-agent-{self.id}-wall"
+        self.label = f"run-agent={self.id}"
+        self.signal = None
+        self.made = False  # anything that remove() has to take away
+        self.network = None
+        self.children = []
+        self.keys = {}
+        self.parts = {}
+        self.init = self.result = None
+        self.errors = collections.deque(maxlen=20)
+
+    # Signals only leave a note. It is read where the run waits, so never between making something
+    # and knowing about it.
+    def on_signal(self, number, _):
+        self.signal = self.signal or number
+
+    def check(self):
+        if self.signal:
+            raise Cancelled
+
+    def wait(self, done, seconds):
+        """Until done() is true; False when the time is over."""
+        end = time.monotonic() + seconds
+        while not done():
+            self.check()
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.05)
+        return True
+
+    def child(self, *args, **pipes):
+        self.check()
+        child = subprocess.Popen(["docker", *args], start_new_session=True, **pipes)
+        self.children.append(child)
+        return child
+
+    def build(self, folder, *more):
+        """The image's id, and a name of its own. Docker's own cache decides, by the files' content,
+        whether anything is built. The id is what that build returned, and the only thing a container
+        is started from: a name can be moved by whoever shares this Docker."""
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as output:
+            built = pathlib.Path(tmp, "id")
+            child = self.child("build", "--force-rm", "--iidfile", str(built), *more, "--", str(folder),
+                               stdin=subprocess.DEVNULL, stdout=output, stderr=output)
+            self.wait(lambda: child.poll() is not None, float("inf"))
+            if child.returncode:
+                output.seek(max(0, output.seek(0, os.SEEK_END) - 3000))
+                raise Failed(CRASH, "the image cannot be built: " + one_line(output.read().decode(errors="replace"), 3000))
+            image = built.read_text().strip()
+        name = re.sub(r"[^a-z0-9]+", "-", folder.name.lower()).strip("-") or "image"
+        name = f"{name}:{image.removeprefix('sha256:')[:12]}"
+        docker("tag", image, name)
+        return image, name
+
+    def create(self, name, image, options, command=()):
+        docker("create", "--interactive", "--rm", "--pull", "never", "--name", name, "--label", self.label,
+               "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--log-driver", "none",
+               # 1 byte, not 0: with 0 a crash still hands the process's memory and environment to the
+               # machine's crash handler, which may write them to disk.
+               "--ulimit", "core=1", *options, image, *command)
+
+    def close_network(self, image):
+        """A container that makes the run's network, closes it, and holds it. Its end is the end of the
+        agent's container too, whatever that does, since both share its processes' numbering."""
+        log(f"the containers and their network are named {self.agent}")
+        self.made = True
+        self.network = docker("network", "create", "--label", self.label, self.agent)
+        self.check()
+        self.create(self.wall, image, [
+            "--init", "--entrypoint", "close-network", "--hostname", "agent", "--network", self.network,
+            "--user", "0:0", "--cap-add", "NET_ADMIN", "--memory", "64m", "--memory-swap", "64m", "--pids-limit", "32"], machine_addresses())
+        # Its standard input is held by this process. However this one ends, that closes, and so do both containers.
+        wall = self.child("start", "--attach", "--interactive", self.wall,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        said = []
+        threading.Thread(target=lambda: said.append(wall.stdout.readline(100)), daemon=True).start()
+        self.wait(lambda: said, 60)
+        if said != [b"closed\n"]:
+            wall.kill()
+            raise Failed(CRASH, f"the network could not be closed, so the agent was not started: "
+                                f"{one_line(wall.stderr.read(4000).decode(errors='replace'))}")
+        return wall
+
+    def read_events(self, stream):
+        while line := stream.readline(MAX_LINE):
+            try:
+                event = json.loads(line)
+                kind = event["type"], event.get("subtype")
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                continue
+            if kind == ("system", "init"):
+                self.init = self.init or event
+            elif kind[0] == "result":
+                self.result = event
+            elif kind[0] == "assistant":
+                with contextlib.suppress(KeyError, TypeError, AttributeError):
+                    for part in event["message"]["content"]:
+                        if part.get("type") == "tool_use":
+                            log(f"the agent uses {without_keys(one_line(part['name'], 100), self.parts)}")
+
+    def read_errors(self, stream):
+        while line := stream.readline(4000):
+            self.errors.append(line.decode(errors="replace"))
+
+    def last_errors(self):
+        return one_line(" ".join(self.errors)[-600:]) or "it printed no error"
+
+    def check_plugins(self, plugins):
+        """Claude Code goes on without a plugin that it cannot load, so what it says it loaded counts."""
+        loaded = {p.get("path") for p in self.init.get("plugins") or [] if isinstance(p, dict)}
+        for path, name in plugins.items():
+            if path not in loaded:
+                raise Failed(NO_PLUGIN, f"{name}: Claude Code did not load it")
+        if self.init.get("plugin_errors"):
+            raise Failed(NO_PLUGIN, "Claude Code reports: " + one_line(json.dumps(self.init["plugin_errors"])))
+
+    def verdict(self, code):
+        """The answer, or why there is none."""
+        result = self.result or {}
+        text = result.get("result") if isinstance(result.get("result"), str) else ""
+        status, kind = result.get("api_error_status"), result.get("api_error_type")
+        if result.get("is_error"):
+            if status == 401 or kind == "authentication_error":
+                raise Failed(NO_KEY, f"Claude's login was refused: {one_line(text)}")
+            if status in (402, 429) or kind == "billing_error":
+                raise Failed(USAGE_LIMIT, one_line(text))
+            raise Failed(CRASH, one_line(text or str(result.get("subtype"))))
+        if code == 137:
+            raise Failed(CRASH, "the container was killed, most likely for more memory than --memory allows")
+        if code:
+            if self.init is None and re.search(r"--agent '.*' not found", " ".join(self.errors)):
+                raise Failed(NO_PLUGIN, "no plugin has the agent: " + self.last_errors())
+            raise Failed(CRASH, f"exit code {code}: {self.last_errors()}")
+        if not text.strip():
+            raise Failed(NO_ANSWER, "the session ended, and its last message is empty")
+        return text
+
+    def go(self):
+        args = self.args
+        if not self.keys.get("claude", b"").strip():
+            raise Failed(NO_KEY, "there is no key named claude, or it is empty")
+        files = {"task": (args.task_text, False)}
+        files |= {f"keys/{name}": (data, False) for name, data in self.keys.items()}
+        files |= {f"values/{name}": (data, False) for name, data in args.value_files.items()}
+        if not args.plugin:
+            raise Failed(NO_PLUGIN, "none was given")
+        plugins = {}
+        for n, folder in enumerate(args.plugin, 1):
+            plugins[f"{IN_CONTAINER}/plugins/{n}"] = os.path.basename(os.path.normpath(folder))
+            files |= {f"plugins/{n}/{path}": content for path, content in read_plugin(folder).items()}
+
+        engine = json.loads(docker("info", "--format", "{{json .}}"))
+        if engine.get("ServerErrors"):
+            raise Failed(CRASH, "Docker: " + one_line(" ".join(engine["ServerErrors"])))
+        for limit in ("MemoryLimit", "SwapLimit", "PidsLimit"):
+            if not engine.get(limit):
+                raise Failed(CRASH, f"this Docker cannot hold a container to its limits ({limit})")
+        if not any("name=seccomp" in o and "unconfined" not in o for o in engine.get("SecurityOptions") or []):
+            raise Failed(CRASH, "this Docker does not limit what a container may ask of the kernel (seccomp)")
+
+        log("preparing the image")
+        base, name = self.build(BASE)
+        image = base
+        if args.image:
+            # Docker's builder takes a name only, so what it made of the name is checked.
+            image, _ = self.build(pathlib.Path(args.image).resolve(), "--build-arg", f"BASE={name}")
+            below, layers = (json.loads(docker("image", "inspect", "--format", "{{json .RootFS.Layers}}", i)) for i in (base, image))
+            if layers[: len(below)] != below:
+                raise Failed(CRASH, "--image: its Dockerfile does not start from shokobo-agent (ARG BASE, FROM $BASE)")
+        wall = self.close_network(base)
+        self.check()
+        let_read(args.checkout, outer_uid(docker("inspect", "--format", "{{.State.Pid}}", self.wall)))
+        self.check()
+
+        memory = f"size={args.memory},mode=0700,uid={AGENT_UID},gid={AGENT_UID},nosuid,nodev,exec"
+        mount = args.checkout.replace('"', '""')
+        self.create(self.agent, image, [
+            "--network", f"container:{self.wall}", "--pid", f"container:{self.wall}",
+            "--user", f"{AGENT_UID}:{AGENT_UID}", "--entrypoint", "start-agent",
+            "--memory", args.memory, "--memory-swap", args.memory, "--pids-limit", str(args.processes),
+            "--tmpfs", f"{IN_CONTAINER}:{memory}", "--tmpfs", f"/home/node:{memory}", "--tmpfs", f"/tmp:{memory}",
+            "--mount", f'type=bind,"source={mount}",target=/checkout,readonly',
+            "--env", "HOME=/home/node", "--env", f"AGENT={args.agent or ''}"])
+        agent = self.child("start", "--attach", "--interactive", self.agent,
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        started = time.monotonic()
+        log(f"the agent has started, with {args.time_limit} seconds")
+
+        def feed():
+            with contextlib.suppress(OSError):
+                agent.stdin.write(pack(files))
+            with contextlib.suppress(OSError):
+                agent.stdin.close()
+        readers = [threading.Thread(target=self.read_events, args=(agent.stdout,), daemon=True),
+                   threading.Thread(target=self.read_errors, args=(agent.stderr,), daemon=True)]
+        for thread in [*readers, threading.Thread(target=feed, daemon=True)]:
+            thread.start()
+
+        def left():
+            return started + args.time_limit - time.monotonic()
+        over = Failed(TIME_LIMIT, f"the agent was still working after {args.time_limit} seconds")
+        if not self.wait(lambda: self.init or agent.poll() is not None, left()):
+            raise over
+        if self.init:
+            self.check_plugins(plugins)
+        if not self.wait(lambda: agent.poll() is not None and not any(r.is_alive() for r in readers), left()):
+            raise over
+        if wall.poll() is not None:
+            raise Failed(CRASH, "the container that holds the agent's network ended before the agent")
+        text = self.verdict(agent.returncode)
+        log(f"the agent has answered after {time.monotonic() - started:.0f} seconds")
+        return text
+
+    def left_over(self):
+        mine = ("--quiet", "--filter", f"label={self.label}")
+        return [*docker("ps", "--all", *mine, timeout=10).split(), *docker("network", "ls", *mine, timeout=10).split()]
+
+    def remove(self):
+        """Everything the run made. Each step may find its work done: Docker removes both containers
+        itself when they end."""
+        if not self.made:
+            return
+        for _ in range(20):
+            for command in (("rm", "--force", "--volumes", self.agent, self.wall), ("network", "rm", self.network or self.agent)):
+                with contextlib.suppress(Failed):
+                    docker(*command, timeout=10)
+            with contextlib.suppress(Failed):
+                if not self.left_over():
+                    return
+            time.sleep(0.2)
+        raise Failed(CRASH, f"could not be removed, and may still run: docker ps --all --filter label={self.label}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Runs one agent, once, in a container of its own.")
+    ap.add_argument("--task", required=True, metavar="FILE", help="what the agent is asked")
+    ap.add_argument("--plugin", action="append", default=[], metavar="FOLDER", help="a Claude Code plugin; again for each")
+    ap.add_argument("--agent", metavar="NAME", help="the plugins' agent to run as, such as demo:demo")
+    ap.add_argument("--checkout", required=True, metavar="FOLDER", help="what the agent starts in, read-only")
+    ap.add_argument("--keys", required=True, metavar="FOLDER", help="one file a key, in memory; deleted at once")
+    ap.add_argument("--values", metavar="FOLDER", help="one file an environment variable, PRODUCT_...")
+    ap.add_argument("--time-limit", required=True, type=int, metavar="SECONDS")
+    ap.add_argument("--out", required=True, metavar="FOLDER", help="where answer.md, or reason, is written")
+    ap.add_argument("--image", metavar="FOLDER", help="an image of your own: a Dockerfile that starts with ARG BASE, FROM $BASE")
+    ap.add_argument("--memory", default="4g", metavar="SIZE", help="with what it writes, all in memory (default: %(default)s)")
+    ap.add_argument("--processes", default=2048, type=int, metavar="N", help="at most (default: %(default)s)")
+    args = ap.parse_args()
+
+    run = Run(args)
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, run.on_signal)
+    out = pathlib.Path(args.out)
+    try:
+        if args.time_limit < 1 or args.processes < 1 or not re.fullmatch(r"[1-9][0-9]*[mg]", args.memory):
+            raise Wrong("--time-limit and --processes are numbers from 1, --memory a size such as 512m or 4g")
+        if args.agent and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", args.agent):
+            raise Wrong("--agent: not an agent's name")
+        for option, folder in (("--out", args.out), ("--checkout", args.checkout), ("--image", args.image), ("--values", args.values)):
+            if folder and not os.path.isdir(folder):
+                raise Wrong(f"{option}: there is no such folder")
+        args.checkout = os.path.realpath(args.checkout)
+        if re.search(r"[\r\n]", args.checkout):
+            raise Wrong("--checkout: its path has a line break")
+        check_checkout(args.checkout)
+        args.task_text = read_file(args.task, MAX_TASK)
+        if not args.task_text.strip():
+            raise Wrong("--task: it is empty")
+        args.value_files = read_flat(args.values, MAX_KEYS, r"PRODUCT_[A-Z0-9_]+") if args.values else {}
+        if any(b"\0" in value for value in args.value_files.values()):
+            raise Wrong("--values: a value holds a zero byte")
+        for name in ("answer.md", "reason"):
+            (out / name).unlink(missing_ok=True)
+        run.keys = take_keys(args.keys)
+    except (Wrong, OSError) as e:
+        print(f"run-container: {e}", file=sys.stderr)
+        return 2
+
+    run.parts = key_parts(run.keys)
+    failed = answer = None
+    try:
+        answer = run.go()
+    except Failed as e:
+        failed = e
+    except Cancelled:
+        pass
+    except Exception as e:  # noqa: BLE001 - anything else must be reported and cleaned up after too
+        failed = Failed(CRASH, f"{type(e).__name__}: {one_line(str(e))}")
+    for child in run.children:
+        if child.poll() is None:
+            child.kill()
+    try:
+        run.remove()
+    except Failed as e:
+        failed = Failed(CRASH, f"{failed.reason}: {failed.detail}; and what it made {e.detail}" if failed else f"what it made {e.detail}")
+    if run.signal and not (failed and failed.reason == CRASH):
+        log("cancelled; nothing is left")
+        return 128 + run.signal
+    try:
+        if not failed:
+            (out / "answer.md").write_text(without_keys(answer, run.parts), encoding="utf-8", errors="replace")
+            return 0
+    except OSError as e:
+        failed = Failed(CRASH, f"answer.md cannot be written: {e.strerror}")
+    detail = without_keys(failed.detail, run.parts)
+    log(f"{failed.reason}: {detail}")
+    with contextlib.suppress(OSError):
+        (out / "reason").write_text(f"{failed.reason}\n{detail}\n", encoding="utf-8", errors="replace")
+    return EXIT[failed.reason]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

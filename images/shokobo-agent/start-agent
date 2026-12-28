@@ -1,0 +1,25 @@
+#!/bin/bash
+# Starts Claude Code in the agent's container. Standard input is a tar with all that the agent gets:
+# task, keys/, values/ and plugins/. It is unpacked in memory; no key is ever an argument.
+set -euo pipefail
+umask 077
+cd /run/agent
+tar -x --no-same-owner
+
+for file in values/*; do
+  [ ! -e "$file" ] || export "${file#values/}=$(<"$file")"
+done
+case $(<keys/claude) in
+  sk-ant-api*) export ANTHROPIC_API_KEY=$(<keys/claude) ;;
+  *) export CLAUDE_CODE_OAUTH_TOKEN=$(<keys/claude) ;;
+esac
+
+# The container is the wall, and nobody is there to ask: so no question before a tool is used.
+args=(--print --output-format stream-json --verbose --dangerously-skip-permissions)
+for plugin in plugins/*; do
+  args+=(--plugin-dir "$PWD/$plugin")
+done
+[ -z "${AGENT:-}" ] || args+=(--agent "$AGENT")
+
+cd /checkout
+exec claude "${args[@]}" </run/agent/task
