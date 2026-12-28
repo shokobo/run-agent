@@ -1,0 +1,466 @@
+"""What `scripts/prepare` promises, against stand-ins for Google and GitHub, with no real key.
+
+Run all of it: python3 -m unittest discover -s tests/prepare
+"""
+import json
+import os
+import random
+import signal
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent.parent / "scripts/lib")]
+sys.dont_write_bytecode = True
+import settings  # noqa: E402
+from common import Stop  # noqa: E402
+from standins import GIT_ENV, PROVIDER, ROOT, World  # noqa: E402
+
+HOSTILE = ["../../x", "a/b", "/etc/passwd", "$(touch canary)", "`touch canary`", "x; touch canary", "x\ntouch canary", "'\"; touch canary #",
+           "", ".", "..", "-x", "a b", "a\\b", "${HOME}", "x" * 200]
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.world = World()
+        self.addCleanup(self.world.close)
+
+    def files(self, folder):
+        return {str(p.relative_to(folder)): p.read_bytes() for p in sorted(folder.rglob("*")) if not p.is_dir()}
+
+    def ok(self, ran):
+        self.assertEqual((ran.returncode, ran.stderr), (0, ""), ran.stdout)
+        return dict(line.split("=", 1) for line in ran.stdout.splitlines())
+
+    def stopped(self, ran, reason, says=""):
+        """One reason, both folders empty again, nothing run, and no secret said."""
+        self.assertEqual((ran.returncode, ran.stdout), (1, f"reason={reason}\n"), ran.stderr)
+        self.assertTrue(ran.stderr.startswith(f"prepare: {reason}: ") and ran.stderr.count("\n") == 1, ran.stderr)
+        self.assertIn(says, ran.stderr)
+        for folder in (self.world.container, self.world.outside):
+            self.assertEqual(list(folder.iterdir()) if folder.exists() else [], [])
+        self.assertFalse(self.world.canary.exists())
+        self.nothing_said(ran)
+
+    def nothing_said(self, ran):
+        said = {"output": (ran.stdout + ran.stderr).encode(), "arguments": self.world.seen_by("arguments")}
+        for secret in self.world.secrets():
+            for place, text in said.items():
+                self.assertNotIn(secret.encode(), text, f"a secret is in the {place}")
+
+
+class TwoFolders(Case):
+    def test_the_container_gets_its_keys_logins_plugins_values_and_task(self):
+        w = self.world
+        out = self.ok(w.prepare(task="Daily check"))
+        self.assertEqual(out, {"image": "base", "answer": "artifact", "marketplace": w.git("rev-parse", "main")})
+        files = self.files(w.container)
+        self.assertEqual(sorted(files), [
+            "keys/chat", "keys/claude", "keys/cloud", "keys/github",
+            "plugins/common/.claude-plugin/plugin.json", "plugins/common/agents/common.md",
+            "plugins/helper/.claude-plugin/plugin.json", "plugins/helper/agent.json", "plugins/helper/agents/helper.md",
+            "plugins/helper/skills/backlog/SKILL.md", "plugins/helper/skills/backlog/tools/count",
+            "task", "values/PRODUCT_CHANNEL"])
+        self.assertEqual(files["keys/claude"], w.keys["agent-helper-claude"])
+        self.assertEqual(files["keys/chat"], w.keys["agent-helper-chat"])
+        self.assertEqual(w.logins[files["keys/cloud"].decode()], "agent-helper-run")
+        self.assertEqual(w.github_logins[files["keys/github"].decode()],
+                         {"repositories": ["product"], "permissions": {"issues": "write", "contents": "read"}})
+        self.assertEqual((files["values/PRODUCT_CHANNEL"], files["task"]), (b"a, b", b"Daily check"))
+
+    def test_nothing_that_fetched_the_keys_is_in_the_containers_folder(self):
+        w = self.world
+        w.marketplace_key = "marked-marketplace-key"
+        w.keys["agent-helper-marketplace"] = b"marked-marketplace-key\n"
+        self.ok(w.prepare("agents_key: marketplace\n" + w.CONFIG, task="t"))
+        outside = self.files(w.outside)
+        self.assertEqual(sorted(outside), ["github-app", "login"])
+        self.assertEqual(w.logins[outside["login"].decode()], "agent-helper")
+        own = [login for login, account in w.logins.items() if account == "agent-helper"]
+        kept_back = [w.ask, *w.notes, *w.runs, *own, w.marketplace_key, w.basic(), "PRIVATE KEY",
+                     *[line for line in w.app_file.read_text().splitlines() if line],
+                     *[v.decode() for k, v in w.keys.items() if k.endswith("-unlisted") or k.startswith("agent-other")]]
+        self.assertTrue(w.notes and w.runs and own)
+        for path, content in self.files(w.container).items():
+            for secret in kept_back:
+                self.assertNotIn(secret.encode(), content, path)
+        self.assertFalse([p for p in w.container.rglob("*") if p.is_symlink()])
+
+    def test_only_the_caller_can_open_what_is_written(self):
+        w = self.world
+        self.ok(w.prepare(task="t"))
+        for folder in (w.container, w.outside):
+            for path in (folder, *folder.rglob("*")):
+                self.assertEqual(path.stat().st_mode & 0o077, 0, path)
+
+    def test_an_agent_that_asks_for_less_gets_less(self):
+        w = self.world
+        w.agent_json = {"image": "base", "keys": ["claude"], "answer": "artifact"}
+        w.write_market()
+        self.ok(w.prepare(w.CONFIG.split("settings:")[0]))
+        self.assertEqual([p for p in self.files(w.container) if not p.startswith("plugins/")], ["keys/claude"])
+        self.assertEqual(list(self.files(w.outside)), ["login"])
+        self.assertEqual(w.github_logins, {})
+        self.assertNotIn("agent-helper-run", w.logins.values())
+
+    def test_folders_that_are_not_two_empty_ones_are_refused(self):
+        w = self.world
+        for container, outside in (("a", "a"), ("a", "a/b"), ("a/b", "a")):
+            with self.subTest(container=container, outside=outside):
+                (w.folder / "a").mkdir(exist_ok=True)
+                ran = w.prepare(container=w.folder / container, outside=w.folder / outside)
+                self.assertEqual((ran.returncode, ran.stdout), (1, "reason=no key\n"))
+                subprocess.run(["rm", "-r", str(w.folder / "a")], check=True)
+        (w.folder / "real").mkdir()
+        (w.folder / "link").symlink_to(w.folder / "real")
+        self.assertEqual(w.prepare(container=w.folder / "real", outside=w.folder / "link").returncode, 1)
+        (w.folder / "real/mine").write_text("keep")
+        self.assertEqual(w.prepare(container=w.folder / "real").returncode, 1)
+        self.assertEqual((w.folder / "real/mine").read_text(), "keep")
+        self.assertEqual(w.requests, [])
+
+    def test_a_cancelled_run_leaves_nothing(self):
+        w = self.world
+        fake = w.scripts / "stores/slow"
+        fake.write_text("#!/bin/sh\nif [ $1 = login ]; then echo x >\"$STORE_FOLDER/login\"; else exec sleep 20; fi\n")
+        fake.chmod(0o755)
+        for sent in (signal.SIGTERM, signal.SIGINT):
+            (w.folder / "config.yml").write_text("agents: main\nstore: { kind: slow }\nsettings: { helper: { github_app: x } }\n")
+            run = subprocess.Popen([str(w.scripts / "prepare"), "--agent=helper", "--config", str(w.folder / "config.yml"),
+                                    "--container", str(w.folder / "in"), "--outside", str(w.folder / "out"), "--repository=example/product"],
+                                   env={"PATH": os.environ["PATH"]}, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            until = time.monotonic() + 30
+            while not (w.folder / "in/keys").exists() and time.monotonic() < until:
+                time.sleep(0.02)
+            self.assertTrue((w.folder / "out/login").exists() and (w.folder / "in/plugins/common").exists())
+            run.send_signal(sent)
+            run.communicate(timeout=30)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertEqual([*(w.folder / "in").iterdir(), *(w.folder / "out").iterdir()], [])
+
+
+class OnlyItsOwn(Case):
+    def test_another_agents_name_opens_nothing(self):
+        # The workflow is helper's, and names another agent.
+        self.stopped(self.world.prepare(agent="other"), "no key", "a login as agent-other: refused with status 403")
+
+    def test_a_key_the_store_refuses_or_does_not_have(self):
+        w = self.world
+        for value in (None, b"", b" \n"):
+            with self.subTest(value=value):
+                w.keys.pop("agent-helper-chat", None)
+                if value is not None:
+                    w.keys["agent-helper-chat"] = value
+                self.stopped(w.prepare(), "no key", "the key agent-helper-chat")
+
+    def test_a_job_that_may_not_ask_for_the_note(self):
+        self.stopped(self.world.prepare(environment={"ACTIONS_ID_TOKEN_REQUEST_URL": None}), "no key", "id-token: write")
+
+    def test_each_refusal_on_the_way_stops_the_run_without_a_word_of_the_answer(self):
+        w = self.world
+        real = w.answer
+        for part, reason in (("/note", "no key"), ("/v1/token", "no key"), ("agent-helper@", "no key"), ("agent-helper-run@", "no key"),
+                             ("github-app/", "no key"), ("/installation", "no key"), ("access_tokens", "no key")):
+            for status, answer in ((500, None), (200, {}), (200, ["x"])):
+                with self.subTest(part=part, status=status, answer=answer):
+                    w.answer = lambda m, url, login, body, p=part, s=status, a=answer: (s, a) if p in url.path else real(m, url, login, body)
+                    self.stopped(w.prepare(), reason)
+
+    def test_no_login_follows_a_redirect(self):
+        w = self.world
+        for part in ("/note", "/v1/token", "generateAccessToken", "secrets/", "/installation", "access_tokens"):
+            with self.subTest(part=part):
+                w.redirect = part
+                self.stopped(w.prepare(), "no key", "status 307")
+        self.assertNotIn("/elsewhere", [path for _, path, _ in w.requests])
+
+
+class GitHubLogin(Case):
+    def test_a_login_other_than_asked_for_is_refused_and_ended(self):
+        w = self.world
+        rights = {"issues": "write", "contents": "read", "metadata": "read"}
+        product = {"full_name": "example/product"}
+        for change in ({"permissions": rights | {"actions": "read"}}, {"permissions": rights | {"contents": "write"}},
+                       {"permissions": rights | {"metadata": "write"}}, {"permissions": {"metadata": "read"}}, {"permissions": None},
+                       {"repositories": [product, {"full_name": "example/second"}]}, {"repositories": [{"full_name": "example/second"}]},
+                       {"repositories": []}, {"repositories": None}, {"repositories": [product, "x"]}, {"repository_selection": "all"}):
+            with self.subTest(change=change):
+                w.change = lambda made, c=change: made | c
+                w.ended.clear()
+                self.stopped(w.prepare(), "no key", "other rights or repositories")
+                self.assertEqual(w.ended, [list(w.github_logins)[-1]])
+
+    def test_no_repository_no_login(self):
+        for repository in ("", "product", "example/product/x", "example/..", "example/$(touch canary)", "../x"):
+            with self.subTest(repository=repository):
+                self.stopped(self.world.prepare(repository=repository), "no key", "OWNER/NAME")
+
+    def test_an_app_key_that_cannot_sign(self):
+        self.world.keys["agent-helper-github-app"] = b"marked-not-a-key"
+        self.stopped(self.world.prepare(), "no key", "cannot sign")
+
+    def test_without_the_apps_id(self):
+        self.stopped(self.world.prepare(self.world.CONFIG.replace("github_app: Iv1.example", "")), "no plugin", "github_app is missing")
+
+
+class TheMarketplace(Case):
+    def test_a_tag_is_read_as_it_was(self):
+        w = self.world
+        old = w.git("rev-parse", "main")
+        w.git("tag", "v3")
+        w.git("tag", "-a", "v3.1", "-m", "with a note")
+        w.write_market({"plugins/helper/agents/helper.md": "You are new.\n"})
+        for version, text, commit in (("v3", "You are helper.\n", old), ("v3.1", "You are helper.\n", old), ("main", "You are new.\n", None)):
+            with self.subTest(version=version):
+                out = self.ok(w.prepare(w.CONFIG.replace("agents: main", f"agents: {version}"), container=w.folder / f"c-{version}",
+                                        outside=w.folder / f"o-{version}"))
+                self.assertEqual((w.container / "plugins/helper/agents/helper.md").read_text(), text)
+                self.assertEqual(out["marketplace"], commit or w.git("rev-parse", "main"))
+
+    def test_nothing_but_main_or_a_tag(self):
+        w = self.world
+        w.git("branch", "work")
+        for version in ("work", w.git("rev-parse", "main"), "refs/heads/work", "HEAD", "v9", "heads/work", "+main", "'main:x'", "v..1"):
+            with self.subTest(version=version):
+                self.stopped(w.prepare(w.CONFIG.replace("agents: main", f"agents: {version}")), "no plugin", "must be main or a tag")
+
+    def test_a_private_marketplace(self):
+        w = self.world
+        w.marketplace_key = "marked-marketplace-key"
+        self.stopped(w.prepare(), "no plugin", "the key, if it needs one")
+        with_key = "agents_key: marketplace\n" + w.CONFIG
+        self.stopped(w.prepare(with_key), "no key", "agent-helper-marketplace")
+        w.keys["agent-helper-marketplace"] = b"marked-wrong-one"
+        self.stopped(w.prepare(with_key), "no plugin", "the key, if it needs one")
+        w.keys["agent-helper-marketplace"] = b"marked-marketplace-key"
+        ran = w.prepare(with_key)
+        self.ok(ran)
+        self.nothing_said(ran)
+
+    def test_a_plugin_that_is_not_there_or_not_whole(self):
+        w = self.world
+        for gone in ("plugins/helper/.claude-plugin", "plugins/helper/agent.json", "plugins/common"):
+            with self.subTest(gone=gone):
+                w.git("rm", "-r", "--quiet", gone)
+                w.commit()
+                self.stopped(w.prepare(), "no plugin", "common" if "common" in gone else "helper")
+                w.write_market()
+
+    def test_a_link_leads_to_a_skill_and_nowhere_else(self):
+        w = self.world
+        w.put("skills/one.md", "One.\n")
+        w.link("skills/again", "backlog")
+        targets = ("/etc/passwd", "../../../../../etc/passwd", "../../other", "../../../README.md", "../../../skills", "../../../skills/none",
+                   "../../../skills/again", str(w.outside if hasattr(w, "outside") else w.folder / "outside/login"), "$(touch canary)")
+        for target in targets:
+            with self.subTest(target=target):
+                w.write_market(links={"plugins/helper/skills/bad": target})
+                self.stopped(w.prepare(), "no plugin", "a link in a plugin")
+        w.write_market(links={"plugins/helper/skills/bad": "../../../skills/one.md"})
+        self.ok(w.prepare())
+        self.assertEqual((w.container / "plugins/helper/skills/bad").read_text(), "One.\n")
+
+    def test_names_of_files(self):
+        w = self.world
+        for name in ("$(touch canary)", "a b", "a\nb", "-;touch canary", "\u00e9"):
+            with self.subTest(name=name):
+                w.write_market({f"plugins/helper/{name}": "x"})
+                self.stopped(w.prepare(), "no plugin", "plain names")
+                (w.market / "plugins/helper" / name).unlink()
+
+    def test_a_tree_that_climbs_out(self):
+        # git itself makes no such tree, so it is written by hand.
+        w = self.world
+
+        def store(kind, data):
+            return subprocess.run(["git", "-C", str(w.market), "hash-object", "-t", kind, "-w", "--stdin", "--literally"], input=data,
+                                  env=GIT_ENV, check=True, capture_output=True).stdout.decode().strip()
+
+        def tree(*entries):
+            return store("tree", b"".join(f"{m} {n}\0".encode() + bytes.fromhex(oid) for m, n, oid in entries))
+        blob = store("blob", b"{}")
+        manifest = ("40000", ".claude-plugin", tree(("100644", "plugin.json", blob)))
+        climbing = tree(("40000", "..", tree(("40000", "..", tree(("100644", "escaped", blob))))), manifest, ("100644", "agent.json", blob))
+        top = tree(("40000", "plugins", tree(("40000", "common", tree(manifest)), ("40000", "helper", climbing))))
+        w.git("update-ref", "refs/tags/climb", w.git("commit-tree", top, "-m", "x"))
+        self.stopped(w.prepare(w.CONFIG.replace("agents: main", "agents: climb")), "no plugin")
+        self.assertEqual(list(w.folder.rglob("escaped")), [])
+
+
+class FilesAreData(Case):
+    def test_an_agents_name(self):
+        for name in [*HOSTILE, "Helper", "a--b", "a-", "common", "helper-run", "a" * 21, "helper\n"]:
+            with self.subTest(name=name):
+                self.stopped(self.world.prepare(agent=name), "no plugin", "not a name an agent can have")
+        self.assertEqual(self.world.requests, [])
+
+    def test_a_task_and_a_value_arrive_as_they_were_written(self):
+        w = self.world
+        for n, text in enumerate(HOSTILE):
+            with self.subTest(text=text):
+                self.ok(w.prepare(w.CONFIG.replace('"a, b"', json.dumps(text)), task=text, container=w.folder / f"c{n}", outside=w.folder / f"o{n}"))
+                self.assertEqual((w.container / "values/PRODUCT_CHANNEL").read_text(), text)
+                self.assertEqual((w.container / "task").read_text() if text else "", text)
+                self.assertFalse(w.canary.exists())
+
+    def test_every_other_config_value(self):
+        w = self.world
+        for field in ("agents: main", "kind: gcp", "project: example-agents", f'provider: "{PROVIDER}"', "github_app: Iv1.example", "cloud_login: true"):
+            for text in HOSTILE:
+                with self.subTest(field=field, text=text):
+                    self.stopped(w.prepare(w.CONFIG.replace(field, f"{field.split(':')[0]}: {json.dumps(text)}")),
+                                 "no key" if field.split(":")[0] in ("project", "provider") else "no plugin")
+        for text in HOSTILE:
+            self.stopped(w.prepare(f"agents_key: {json.dumps(text)}\n" + w.CONFIG), "no plugin", "agents_key")
+
+    def test_a_values_name_cannot_steer_a_program(self):
+        for name in ("LD_PRELOAD", "PATH", "ANTHROPIC_BASE_URL", "PRODUCT", "PRODUCT_", "product_x", "PRODUCT_a"):
+            with self.subTest(name=name):
+                self.stopped(self.world.prepare(self.world.CONFIG.replace("PRODUCT_CHANNEL", name)), "no plugin", "values")
+        self.stopped(self.world.prepare(self.world.CONFIG.replace("a, b", "a\\u0000b")), "no plugin", "values")
+
+    def test_the_definition(self):
+        w = self.world
+        # Whole runs for what could reach a path or a program, and one for each way to be refused.
+        bad = [{"keys": [text]} for text in HOSTILE] + [{"$(touch canary)": 1}, {"google": True}, "{", {"answer": "review"}]
+        for change in bad:
+            with self.subTest(change=str(change)[:80]):
+                w.write_market(agent_json=change)
+                self.stopped(w.prepare(), "no plugin", "agent.json")
+
+    def test_every_field_of_the_definition(self):
+        good = {"image": "base", "keys": ["claude"], "github": {"issues": "write"}, "answer": "artifact"}
+        self.assertEqual(tuple(settings.read_definition(json.dumps(good).encode(), "market")), tuple(good.values()))
+        bad = [{"image": x} for x in (*HOSTILE, 1, None)] + [{"answer": x} for x in (*HOSTILE, "review", None)]
+        bad += [{"keys": x} for x in (*[[text] for text in HOSTILE], "claude", None, [1], [["claude"]], ["claude", "claude"])]
+        bad += [{"keys": ["claude", x]} for x in ("github-app", "github", "cloud", "market")]
+        bad += [{"github": x} for x in ({}, None, [], {"issues": "admin"}, {"issues": True}, {"issues": ["read"]}, {"$(x)": "read"}, {"../x": "read"})]
+        bad += [{"google": True}, {"$(touch canary)": 1}, {"": 1}]
+        bad = [json.dumps(good | change) for change in bad]
+        bad += ["", "[]", "{", "null", "[" * 100_000, '{"image": "base", "image": "web", "keys": [], "answer": "artifact"}', "\udcff",
+                *[json.dumps({k: v for k, v in good.items() if k != gone}) for gone in ("image", "keys", "answer")]]
+        for text in bad:
+            with self.subTest(text=text[:80]), self.assertRaises(Stop) as stop:
+                settings.read_definition(text.encode("utf-8", "surrogateescape"), "market")
+            self.assertEqual(stop.exception.reason, "no plugin")
+
+    def test_the_key_that_reads_the_marketplace_is_never_given(self):
+        w = self.world
+        w.keys["agent-helper-marketplace"] = b"marked-marketplace-key"
+        w.write_market(agent_json={"keys": ["marketplace"]})
+        self.stopped(w.prepare("agents_key: marketplace\n" + w.CONFIG), "no plugin", "marketplace never goes to an agent")
+
+
+class NothingIsSaid(Case):
+    def test_no_secret_is_in_an_argument_or_the_output(self):
+        w = self.world
+        w.marketplace_key = "marked-marketplace-key"
+        w.keys["agent-helper-marketplace"] = b"marked-marketplace-key"
+        ran = w.prepare("agents_key: marketplace\n" + w.CONFIG)
+        self.ok(ran)
+        self.nothing_said(ran)
+        # The net holds something: the programs were seen, and so were their arguments.
+        for name in ("git", "openssl", "python3"):
+            self.assertIn(name.encode(), w.seen_by("arguments", name))
+        self.assertIn(b"agent-helper-claude", w.seen_by("arguments", "python3"))
+
+    def test_git_and_openssl_get_no_login_they_do_not_need(self):
+        w = self.world
+        self.ok(w.prepare(environment={"SOMETHING_ELSE": "marked-something-else"}))
+        for name in ("git", "openssl"):
+            self.assertIn(b"PATH=", w.seen_by("environment", name))
+            for secret in (*w.secrets(), "marked-something-else"):
+                self.assertNotIn(secret.encode(), w.seen_by("environment", name), name)
+
+    def test_a_key_that_breaks_a_header_is_not_repeated(self):
+        w = self.world
+        w.marketplace_key = "never"
+        w.keys["agent-helper-marketplace"] = b"marked-one\nmarked-two\0marked-three"
+        ran = w.prepare("agents_key: marketplace\n" + w.CONFIG)
+        self.stopped(ran, "no plugin")
+        self.assertNotIn("marked", ran.stderr)
+        w.answer = lambda *_: (200, {"value": "marked\nnote", "access_token": "marked\nlogin"})
+        ran = w.prepare()
+        self.stopped(ran, "no key")
+        self.assertNotIn("marked", ran.stderr)
+
+
+class AnotherStore(Case):
+    def test_takes_googles_place_without_a_change_elsewhere(self):
+        w = self.world
+        store = w.scripts / "stores/folder"
+        store.write_text("#!/bin/sh\nif [ $1 = login ]; then [ -z \"$2\" ] || printf cloud; else printf \"value of $2\"; fi\n")
+        store.chmod(0o755)
+        w.write_market(agent_json={"keys": ["claude"]})
+        w.agent_json.pop("github")
+        w.write_market(agent_json={"keys": ["claude"]})
+        self.ok(w.prepare("agents: main\nstore: { kind: folder, at: anywhere }\nsettings: { helper: { cloud_login: true } }\n"))
+        self.assertEqual({k: v for k, v in self.files(w.container).items() if k.startswith("keys/")},
+                         {"keys/claude": b"value of agent-helper-claude", "keys/cloud": b"cloud"})
+        self.assertFalse([path for _, path, _ in w.requests if not path.startswith("/shokobo/")])
+
+    def test_google_is_named_in_one_file(self):
+        named = [str(p.relative_to(ROOT)) for folder in ("lib", "stores") for p in (ROOT / "scripts" / folder).rglob("*")
+                 if p.is_file() and p.suffix != ".pyc" and "google" in p.read_text().lower()]
+        self.assertEqual((named, "google" in (ROOT / "scripts/prepare").read_text().lower()), (["scripts/stores/gcp"], False))
+
+    def test_a_kind_that_is_not_there(self):
+        self.stopped(self.world.prepare(self.world.CONFIG.replace("kind: gcp", "kind: aws")), "no plugin", "no store of this kind")
+
+
+class TheConfig(unittest.TestCase):
+    """The reader of the small part of YAML."""
+
+    GOOD = {
+        "a: b": {"a": "b"}, "a: b c # d": {"a": "b c"}, "a: b#c": {"a": "b#c"}, "a: 'it''s # x' ": {"a": "it's # x"}, 'a: "x\\n\\u00e9\\""': {"a": 'x\n\u00e9"'},
+        "a: http://x:1/y": {"a": "http://x:1/y"}, "a: true\nb: 010": {"a": "true", "b": "010"}, "a: {}": {"a": {}}, "\n# x\na: b\n\n": {"a": "b"}, "": {},
+        "a: { b: c:1, d: { e: 'f, g' } , } # h": {"a": {"b": "c:1", "d": {"e": "f, g"}}},
+        "a:\n    b:\n      c: d\n    e: f\ng: h": {"a": {"b": {"c": "d"}, "e": "f"}, "g": "h"},
+    }
+    BAD = ["a", "a:", "a:\nb: c", "a:b", " a: b", "a: b\n c: d", "a:\n  b: c\n d: e", "a: b\na: c", "a: {b: c, b: d}", "a: [b]", "a: - b", "- a: b",
+           "a: &x b", "a: *x", "a: !x b", "a: |\n  b", "a: >\n  b", "a: b: c", "a: b:", 'a: "b" c', 'a: "b', 'a: "b\n  c"', 'a: "\\x41"', 'a: "\\ud800"',
+           "a: {b: c", "a: {b: c}}", "a: {b}", "a: {b: }", "a: {b: c d: e}", "a: {, }", "a:\tb", "a: b\r\nc: d", "a: b\0", "a: \u2028", "? a", "--- \na: b", "...",
+           "'a': b", "<<: {a: b}", "a: % b", "a: @b", "a: " + "{a: " * 5000, "\n".join(" " * n + "a:" for n in range(5000)), "a: {b: c}#d", 'a: "b"#c']
+
+    def test_what_it_takes(self):
+        for text, means in self.GOOD.items():
+            with self.subTest(text=text):
+                self.assertEqual(settings.read_yaml(text), means)
+
+    def test_what_it_refuses(self):
+        for text in self.BAD:
+            with self.subTest(text=text[:60]), self.assertRaises(Stop) as stop:
+                settings.read_yaml(text)
+            self.assertEqual(stop.exception.reason, "no plugin")
+
+    def test_a_refusal_does_not_repeat_the_file(self):
+        with self.assertRaises(Stop) as stop:
+            settings.read_yaml("a: b\nsecret-word secret-word")
+        self.assertEqual(str(stop.exception), ".agents/config.yml, line 2: not a field at the place of the ones above it")
+
+    def test_it_never_reads_a_file_otherwise_than_yaml_does(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is not here to compare with")
+        dice, taken = random.Random(1), 0
+        parts = ["a", "b", "c: ", "d:", "a: ", "\n", "\n", "\n  ", "\n    ", " ", "{", "}", ", ", ",", ": ", ":", "#", " # ", "'", '"', "''", "\\n", "\\\"", "-", "- ", "?", "1", "/", "$", "~", "|", "&", "*", "!", "%", "[", "]", "<<"]
+        texts = [*self.GOOD, *("".join(dice.choices(parts, k=dice.randint(1, 14))) for _ in range(150_000))]
+        for text in texts:
+            try:
+                ours = settings.read_yaml(text)
+            except Stop:
+                continue
+            taken += 1
+            try:
+                theirs = yaml.load(text, Loader=yaml.BaseLoader)
+            except yaml.YAMLError as e:
+                self.fail(f"YAML refuses {text!r}: {e}")
+            self.assertEqual(ours, theirs or {}, repr(text))
+        self.assertGreater(taken, 1000)
+
+
+if __name__ == "__main__":
+    unittest.main()
