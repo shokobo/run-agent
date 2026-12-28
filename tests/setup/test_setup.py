@@ -200,7 +200,7 @@ class OnlyWhatIsOurs(Case):
             with self.subTest(change=change):
                 site.app = None
                 ran = site.setup(person=lambda address, change=change: site.create(address, answers=good | change))
-                self.not_ready(ran, "Delete ", code=2, opened=None)
+                self.not_ready(ran, "elete ", code=2, opened=None)
                 self.assertEqual(self.files(), [])
 
     def test_a_key_that_is_there_is_never_replaced(self):
@@ -218,7 +218,7 @@ class OnlyWhatIsOurs(Case):
             return real(method, url, login, body)
         site.answer = answered
         ran = site.setup(person=person)
-        self.not_ready(ran, "another key came to", "Delete it", code=2, opened=None)
+        self.not_ready(ran, "another key came to", "If the app is there, delete it", code=2, opened=None)
         self.assertEqual(site.key.read_text(), "the other run's key")
 
 
@@ -257,8 +257,21 @@ class ACodeReachesThisCommandOrNobody(Case):
                         other.listen()
                 status, text = site.read(site.back)
                 self.assertEqual(status, 410)
-                self.assertIn("Delete it: https://github.com/organizations/shokobo/settings/apps", text)
-                self.assertEqual((len(site.codes), self.files()), (1, []))  # nobody used it
+                self.assertIn("this page did nothing", text)
+                self.assertNotIn("elete", text + ran.text.partition("Next: ")[2])  # there is nothing to delete
+                self.assertEqual((len(site.codes), self.files(), site.app), (1, [], None))  # nobody used it
+                self.ready(site.setup())
+
+    def test_the_address_is_kept_while_the_code_may_still_be_good(self):
+        site = self.site
+        site.fails["POST /app-manifests/.*"] = 502
+        ran = site.setup()
+        self.not_ready(ran, "GitHub did not give the new app's key", "Next: Close GitHub's page. Look at https://github.com/organizations/shokobo/settings/apps",
+                       "If the app is there, delete it", code=2, opened=None)
+        self.assertRegex(ran.text, r"To end it when the page is closed: kill \d+")
+        self.assertEqual((site.read(site.back)[0], len(site.codes)), (410, 1))  # the tab, loaded again
+        site.fails.clear()
+        self.ready(site.setup())
 
     def test_the_address_is_free_again_when_it_has_served(self):
         site = self.site
@@ -272,7 +285,7 @@ class ACodeReachesThisCommandOrNobody(Case):
 class WhatArrivedIsKeptOrNamed(Case):
     def test_a_code_is_taken_or_the_browser_is_told_that_it_is_too_late(self):
         for stopped in (True, False):
-            page = browser.Manifest(ORG, {}, "")
+            page = browser.Manifest(ORG, {})
             self.addCleanup(page.server.server_close)
             page.stopped = stopped
             self.assertTrue(page.take("first"))
@@ -346,8 +359,10 @@ class WhatArrivedIsKeptOrNamed(Case):
             return (502, None) if len(tries) == 1 and "conversions" in url.path else said
         site.answer = lost
         ran = site.setup()
-        self.not_ready(ran, "GitHub has made the app, but its key did not arrive", "Nothing was stored",
-                       "Next: Delete it: https://github.com/organizations/shokobo/settings/apps", code=2, opened=None)
+        self.not_ready(ran, "GitHub's answer with the new app's key was lost", "Nothing was stored",
+                       "Next: Look at https://github.com/organizations/shokobo/settings/apps", "If the app is there, delete it", code=2, opened=None)
+        with self.assertRaises(OSError):
+            site.read(site.back)  # the code is used, so the address is free
         self.assertNotIn("No key arrived", ran.text)
         self.assertEqual(self.files(), [])
         self.not_ready(site.setup(enter=False), "its key is not on this machine", APPS + "/advanced")
@@ -368,7 +383,7 @@ class WhatArrivedIsKeptOrNamed(Case):
             return real(method, url, login, body)
         site.answer = full
         ran = site.setup()
-        self.not_ready(ran, "GitHub has made the app, but its key could not be written", "Nothing was stored", "Next: Delete it:", code=2, opened=None)
+        self.not_ready(ran, "GitHub has made the app, but its key could not be written", "Nothing was stored", "Next: Look at ", code=2, opened=None)
         self.assertEqual(self.files(), [])
 
     def test_only_the_second_file_fails(self):
@@ -555,6 +570,25 @@ class WhenItGoesOtherwise(Case):
         self.assertEqual(site.key.read_bytes(), site.app_file.read_bytes())
         site.times()
         self.ready(site.setup(), opened=[renaming, INSTALL])
+
+    def test_nothing_later_is_opened_when_github_does_not_answer_about_the_name(self):
+        for at in range(5):
+            with self.subTest(at=at):
+                site = self.site = Site()
+                self.addCleanup(site.close)
+                site.times(wait=0.5)
+                real, asked = site.answer, []
+
+                def broken(method, url, login, body, real=real, asked=asked, at=at):
+                    if url.path == "/app":
+                        asked.append(url.path)
+                        if at < len(asked) <= at + 2:
+                            return 502, None
+                    return real(method, url, login, body)
+                site.answer = broken
+                ran = site.setup(person=lambda a, site=site: site.create(a, name="My Helper") if a.startswith("file:") else None)
+                self.not_ready(ran, opened=None)
+                self.assertLessEqual(set(ran.opened[1:]), {f"https://github.com/organizations/{ORG}/settings/apps/my-helper"})
 
     def test_the_name_is_somebody_elses(self):
         site = self.site

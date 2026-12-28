@@ -36,10 +36,9 @@ def same(a, b):
 
 
 class Manifest:
-    """Serves the form that takes an app's description to GitHub, and takes GitHub's one-time codes.
-    `delete` says how to delete an app whose code came too late."""
+    """Serves the form that takes an app's description to GitHub, and takes GitHub's one-time codes."""
 
-    def __init__(self, organization, app, delete):
+    def __init__(self, organization, app):
         self.state, self.path = secrets.token_urlsafe(24), "/" + secrets.token_urlsafe(24)
         self.codes, self.seen, self.lock = [], set(), threading.Condition()
         self.over = False  # from then on no code is taken, and the browser is told so
@@ -76,7 +75,7 @@ class Manifest:
                     self.too_late()
 
             def too_late(self):
-                self.answer(410, "Too late", f"<p>The command had ended, so it did not get this app's key. {html.escape(delete)}</p>")
+                self.answer(410, "Too late", "<p>The command has ended, so this page did nothing. Close it. The terminal says how to go on.</p>")
 
             def answer(self, status, title, body):
                 data = PAGE.format(title=html.escape(title), body=body, head="").encode()
@@ -129,8 +128,9 @@ class Manifest:
         os.close(self.alive)
 
     def guard(self):
-        """A process that has the address too. However this one ends, without `done`, GitHub's page may
-        still be open, and a click there must not reach another program at the same address."""
+        """A process that has the address too. However this one ends, without `done`, a click on GitHub's
+        page can still send a code. As far as seen, GitHub makes the app only for whoever exchanges that
+        code, and gives them the key: so it must not reach another program at the same address."""
         ended, self.alive = os.pipe()
         held = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGHUP, signal.SIGTERM))
         self.keeper = os.fork()

@@ -78,6 +78,8 @@ class Site(World):
         super().__init__()
         self.home = self.folder / "home"
         self.home.mkdir()
+        self.temporary = self.folder / "tmp"  # a run that is killed leaves its files here
+        self.temporary.mkdir()
         self.key = self.home / ".config/example-agents/helper/app.pem"
         self.agent_json["identities"] = {"github_app": dict(RIGHTS)}
         self.write_market()
@@ -125,11 +127,14 @@ if came.status > 299:
 
     # --- What is there
 
-    def make_app(self, name="example-helper", rights=None, **values):
-        owner = account(*self.new_owner)
-        self.app = answer("app", id=31, client_id=CLIENT, slug=name.lower().replace(" ", "-"), name=name, owner=owner,
-                          permissions={"metadata": "read", **(RIGHTS if rights is None else rights)}, **values)
+    def make_app(self, *args, **values):
+        self.app = self.new_app(*args, **values)
         return self.app
+
+    def new_app(self, name="example-helper", rights=None, **values):
+        owner = account(*self.new_owner)
+        return answer("app", id=31, client_id=CLIENT, slug=name.lower().replace(" ", "-"), name=name, owner=owner,
+                          permissions={"metadata": "read", **(RIGHTS if rights is None else rights)}, **values)
 
     def install(self, login="example", number=OWNER_ID, kind="User", rights=None, repositories=(("example/product", REPO_ID),), **values):
         self.places.append(answer("installation", id=77 + len(self.places), account=account(login, number, kind), target_id=number, target_type=kind,
@@ -170,8 +175,11 @@ if came.status > 299:
                 return 200, {k: v for k, v in self.app.items() if k != "installations_count"}
             return 404, None
         if m := re.fullmatch(r"/app-manifests/([^/]+)/conversions", path):
-            made = self.codes.pop(m[1], None)
-            return (201, made) if made and method == "POST" else (404, None)
+            if m[1] not in self.codes:
+                return 404, None
+            # GitHub makes the app now, not at the click.
+            self.app, self.is_public, made = self.codes.pop(m[1])
+            return 201, made
         if path == "/installation/repositories":
             if login not in self.github_logins:
                 return 401, None
@@ -290,14 +298,13 @@ if came.status > 299:
         target = urllib.parse.urlsplit(form.action)
         assert (form.method, target.netloc, target.path) == ("post", "github.com", f"/organizations/{ORG}/settings/apps/new"), form.action
         self.manifest = json.loads(form.fields["manifest"])
-        made = self.make_app(name or self.manifest["name"], self.manifest["default_permissions"], description=self.manifest["description"],
+        made = self.new_app(name or self.manifest["name"], self.manifest["default_permissions"], description=self.manifest["description"],
                              external_url=self.manifest["url"], events=self.manifest["default_events"])
-        self.is_public = self.manifest["public"]
         code = secrets.token_hex(20)
         others = {"client_secret": mark("client-secret"), "webhook_secret": mark("webhook-secret")}
         self.other_secrets += [code, *others.values()]
         said = {k: v for k, v in made.items() if k != "installations_count"}
-        self.codes[code] = answers if answers is not None else {**said, **others, "pem": self.app_file.read_text()}
+        self.codes[code] = made, self.manifest["public"], answers if answers is not None else {**said, **others, "pem": self.app_file.read_text()}
         right = urllib.parse.parse_qs(target.query)["state"][0]
         self.addresses.append(right)
         state = right if state is None else state
@@ -307,7 +314,8 @@ if came.status > 299:
     # --- The command, in a terminal
 
     def environment(self, **more):
-        return {"PATH": f"{self.shims}:{os.environ['PATH']}", "HOME": str(self.home), "BROWSER": str(self.browser), **more}
+        return {"PATH": f"{self.shims}:{os.environ['PATH']}", "HOME": str(self.home), "BROWSER": str(self.browser),
+                "TMPDIR": str(self.temporary), **more}
 
     def setup(self, *args, person=None, stop_at=None, sent=signal.SIGINT, enter=True, environment=None, agent="helper", seconds=60):
         """Runs it to its end in a terminal of its own. `person` gets each address that the browser is

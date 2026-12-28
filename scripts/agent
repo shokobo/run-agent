@@ -25,7 +25,7 @@ sys.path.insert(0, str(HERE / "lib"))
 import definition  # noqa: E402
 import person  # noqa: E402
 import settings  # noqa: E402
-from app import APPS, DELETE, HIDDEN, MENU, ORGANIZATION, SITE, App, field  # noqa: E402
+from app import APPS, HIDDEN, MENU, ORGANIZATION, SITE, App, Unanswered, field  # noqa: E402
 from browser import Manifest, show  # noqa: E402
 from common import NO_KEY, REPOSITORY, Refused, Stop  # noqa: E402
 from plugins import Marketplace  # noqa: E402
@@ -119,7 +119,7 @@ class Setup:
         elif not first.ok and not first.page:
             return
         if not app.key().ok:
-            if self.settle(app.key) is False:
+            if not self.settle(app.key):  # nothing later is opened for an app of the wrong name or owner
                 return
             self.new = True  # its name is
         self.keep_client()
@@ -143,7 +143,7 @@ class Setup:
         app.open_folder()
         before = {}
         try:
-            with Manifest(ORGANIZATION, app.manifest(), DELETE) as page:
+            with Manifest(ORGANIZATION, app.manifest()) as page:
                 before = {s: signal.signal(s, lambda *_: setattr(page, "stopped", True)) for s in SIGNALS}
                 say("", "Make the app:", f"  Open: {page.address} (your browser opens it now)",
                     f"  It leads to {APPS}/new ({MENU} > New GitHub App)",
@@ -159,7 +159,10 @@ class Setup:
                         self.no_key_came(page)
                     try:
                         kept = app.keep_key(code, lambda: time.sleep(EVERY))
-                    except Stop:  # GitHub has made the app, so nothing more can come
+                    except Unanswered as e:
+                        e.then = f"Close GitHub's page. {e.then}\n      {self.held(page)}"
+                        raise
+                    except Stop:  # the code is used, so nobody can do anything with it
                         page.done()
                         raise
                     if kept:
@@ -177,12 +180,16 @@ class Setup:
             raise KeyboardInterrupt
 
     def no_key_came(self, page):
-        self.next = ("Close GitHub's page: a click on it now makes an app whose key nobody gets. No key arrived, and nothing was stored. Then run the "
-                     f"same command again. If you had clicked \"Create\" already, it says how to go on.\n      Process {page.keeper} answers that page for a "
-                     f"day, so that no other program can. To end it when the page is closed: kill {page.keeper}")
+        self.next = ("Close GitHub's page. No key arrived, and nothing was stored. Then run the same command again: it starts here again.\n"
+                     f"      {self.held(page)}")
         if page.stopped:
             raise KeyboardInterrupt
         raise Stop(NO_KEY, "GitHub sent nothing in time")
+
+    @staticmethod
+    def held(page):
+        return (f"Process {page.keeper} answers that page for a day, so that no other program can. "
+                f"To end it when the page is closed: kill {page.keeper}")
 
     def wait_for(self, check, pauses):
         """GitHub may need a moment before it shows an app that is new, or its new name."""

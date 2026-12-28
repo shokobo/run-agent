@@ -19,7 +19,8 @@ SITE = "https://github.com"
 MENU = f"{ORGANIZATION} > Settings > Developer settings > GitHub Apps"
 ACCOUNTS = ("User", "Organization")
 APPS = f"{SITE}/organizations/{ORGANIZATION}/settings/apps"
-DELETE = f"Delete it: {APPS} ({MENU}), its name, Advanced, \"Delete GitHub App\". Then run the same command again."
+LOOK = (f"Look at {APPS} ({MENU}). If the app is there, delete it: its name, Advanced, \"Delete GitHub App\". "
+        "Then run the same command again.")
 HIDDEN = {}  # an app that is there, and that GitHub does not let this person see
 IN_WORDS = {"read": "Read-only", "write": "Read and write", "admin": "Admin", None: "No access"}  # as on GitHub's page
 
@@ -30,6 +31,10 @@ class Halt(Stop):
     def __init__(self, text, then):
         super().__init__(NO_KEY, text)
         self.then = then
+
+
+class Unanswered(Halt):
+    """GitHub did not say what became of its code, which may still be good."""
 
 
 class Page(NamedTuple):
@@ -439,10 +444,10 @@ class App:
             except Refused as e:
                 if e.status == 404 and lost is None:
                     return None
-                if e.status == 404:  # an earlier try took the code, and its answer was lost
-                    break
+                if e.status == 404:  # an earlier try used the code, and its answer was lost
+                    raise Halt(f"GitHub's answer with the new app's key was lost ({lost}). Nothing was stored", LOOK) from None
                 lost = e
-        raise Halt(f"GitHub has made the app, but its key did not arrive ({lost}). Nothing was stored", DELETE)
+        raise Unanswered(f"GitHub did not give the new app's key ({lost}). Nothing was stored", LOOK)
 
     def keep_key(self, code, wait=lambda: None):
         """Exchanges GitHub's code for the app and keeps its key, before any other call. Of the rest of
@@ -455,15 +460,15 @@ class App:
                        "Delete that app where you made it, then run the same command again.")
         key, client = made.get("pem"), made.get("client_id")
         if not (isinstance(key, str) and "PRIVATE KEY-----" in key and isinstance(client, str) and client):
-            raise Halt("GitHub has made the app, but its answer holds no usable key. Nothing was stored", DELETE)
+            raise Halt("GitHub has made the app, but its answer holds no usable key. Nothing was stored", LOOK)
         try:
             self.write(self.key_file, key)
         except FileExistsError:
             raise Halt(f"GitHub has made the app, but another key came to {self.key_file} meanwhile. It was left as it is, and the new app's "
-                       "key was not stored", DELETE) from None
+                       "key was not stored", LOOK) from None
         except OSError as e:
             raise Halt(f"GitHub has made the app, but its key could not be written to {self.key_file}: {e.strerror}. Nothing was stored",
-                       DELETE) from None
+                       LOOK) from None
         self.client = client
         return True
 
