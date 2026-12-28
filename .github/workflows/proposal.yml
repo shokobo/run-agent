@@ -1,0 +1,30 @@
+# The check that a pull request must pass. It reads the change as text and runs nothing from it.
+# The checks are main's copy, not the pull request's.
+name: Proposal
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  proposal:
+    name: Proposal
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out main, not the pull request
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the change
+        env:
+          REPOSITORY: ${{ github.event.repository.name }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          base=$(git rev-parse HEAD)
+          git -c fetch.fsckObjects=true fetch --quiet --no-tags origin "refs/pull/$NUMBER/head"
+          python3 -I .github/checks.py "$REPOSITORY" --base "$base" --head "$HEAD"
