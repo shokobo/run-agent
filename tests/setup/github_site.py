@@ -2,7 +2,8 @@
 
 `answers.json` holds what the real GitHub answered to an app that asked for its own record, its
 installations, a login, the repositories it reaches, and without a valid login; names and numbers are
-replaced. What GitHub answers to the one-time code of a new app is as its documentation says.
+replaced. What it answers to the one-time code of a new app, and what its pages do, is as it was seen
+when an app was made, renamed, installed and changed there.
 """
 import copy
 import fcntl
@@ -66,6 +67,9 @@ class Site(World):
     def __init__(self):
         self.app, self.is_public, self.places, self.codes = None, True, [], {}
         self.strangers_apps, self.fails, self.lag = {}, {}, 0
+        self.private_looks = 404  # what a person's login is told of a private app: 404, 403 or 200
+        self.run = self.manifest = None
+        self.addresses = []  # of our own page, and its states: for nobody else on the machine
         self.other_secrets, self.pages_seen, self.new_owner = [], [], (ORG, ORG_ID, "Organization")
         self.me = {"login": "example", "id": OWNER_ID, "type": "User"}
         self.owner_kind = "User"
@@ -85,9 +89,13 @@ class Site(World):
     def times(self, wait=20.0):
         at = self.scripts / "agent"
         text = at.read_text()
-        for name, value in (("WAIT", wait), ("EVERY", 0.05), ("EVERY_PUBLIC", 0.05), ("TRIES", 5)):
+        for name, value in (("WAIT", wait), ("EVERY", 0.05), ("EVERY_PUBLIC", 0.05), ("SOON, SOON_PUBLIC", "(0.05,) * 5, (0.05,) * 5")):
             text, n = re.subn(rf"^{name} = .*$", f"{name} = {value}", text, flags=re.M)
             assert n == 1, name
+        at.write_text(text)
+        at = self.scripts / "lib/browser.py"
+        text, n = re.subn(r"^GUARD = .*$", "GUARD = 4", at.read_text(), flags=re.M)
+        assert n == 1
         at.write_text(text)
 
     def _shims(self):
@@ -98,14 +106,19 @@ class Site(World):
         self.browser.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$1\" >>{self.opened}\n")
         gh = self.shims / "gh"
         gh.write_text(f"""#!{sys.executable}
-import json, sys, urllib.request
-assert sys.argv[1:6] == ["api", "--hostname", "github.com", "--method", "GET"], sys.argv
+import json, sys, urllib.error, urllib.request
+assert sys.argv[1:7] == ["api", "--include", "--hostname", "github.com", "--method", "GET"], sys.argv
 try:
-    said = json.load(urllib.request.urlopen("{self.address}/gh/" + sys.argv[-1]))
-except Exception:
-    print('{{"message": "no", "status": "403"}}')
-    sys.exit("gh: no (HTTP 403)")
-print(said["raw"] if "raw" in said else json.dumps(said["json"]))
+    came = urllib.request.urlopen("{self.address}/gh/" + sys.argv[-1])
+except urllib.error.HTTPError as e:
+    came = e
+said = json.load(came)
+if came.status == 499:
+    sys.exit("To get started with GitHub CLI, please run:  gh auth login")
+head = f"HTTP/2.0 {{came.status}} X\\n" + "".join(f"{{k}}: {{v}}\\r\\n" for k, v in came.headers.items()) + "\\r\\n"
+sys.stdout.write(head + (json.dumps(said) if came.status > 299 else said["raw"] if "raw" in said else json.dumps(said["json"])))
+if came.status > 299:
+    sys.exit(f"gh: no (HTTP {{came.status}})")
 """)
         for shim in (self.browser, gh):
             shim.chmod(0o755)
@@ -140,9 +153,9 @@ print(said["raw"] if "raw" in said else json.dumps(said["json"]))
 
     def answer(self, method, url, login, body):
         path = url.path
-        for form, status in self.fails.items():
+        for form, fails in self.fails.items():
             if re.fullmatch(form, f"{method} {path}"):
-                return status, None
+                return (fails, None) if isinstance(fails, int) else (fails[0], None, fails[1])
         if path.startswith("/gh/"):
             return self.gh_answer(path[4:])
         if m := re.fullmatch(r"/apps/([^/]+)", path):
@@ -198,6 +211,12 @@ print(said["raw"] if "raw" in said else json.dumps(said["json"]))
     def gh_answer(self, path):
         def found(value):
             return 200, {"json": value}
+        if m := re.fullmatch(r"apps/([^/]+)", path):
+            if m[1] in self.strangers_apps:
+                return found(self.strangers_apps[m[1]])
+            if self.app and m[1] == self.app["slug"]:
+                return found(self.app) if self.is_public or self.private_looks == 200 else (self.private_looks, None)
+            return 404, None
         if path == "user" and self.me:
             return found(self.me)
         if path == "user/memberships/orgs" and self.memberships is not None:
@@ -214,9 +233,9 @@ print(said["raw"] if "raw" in said else json.dumps(said["json"]))
 
     def click(self, address):
         """Does what the terminal asks for on that page."""
-        url = urllib.parse.urlsplit(address)
-        if url.hostname == "127.0.0.1":
+        if address.startswith("file:"):
             return self.create(address)
+        url = urllib.parse.urlsplit(address)
         assert (url.scheme, url.netloc) == ("https", "github.com"), address
         if m := re.fullmatch(r"/apps/(.+)/installations/new/permissions", url.path):
             query = urllib.parse.parse_qs(url.query)
@@ -227,8 +246,9 @@ print(said["raw"] if "raw" in said else json.dumps(said["json"]))
             assert m[1] == self.app["slug"]
             if m[2] == "/permissions":
                 self.app["permissions"], self.app["events"] = dict(FULL), []
-                for place in self.places:  # GitHub takes a right away at once; a new one waits for a yes
-                    place["permissions"] = {k: FULL[k] if (v, FULL[k]) == ("write", "read") else v for k, v in place["permissions"].items() if k in FULL}
+                for place in self.places:  # GitHub narrows it at once, unless a new right waits for a yes: then all stays
+                    if all(place["permissions"].get(k) in (v, "write") for k, v in FULL.items()):
+                        place["permissions"] = dict(FULL)
             elif m[2]:
                 self.is_public = True
             else:
@@ -254,9 +274,17 @@ print(said["raw"] if "raw" in said else json.dumps(said["json"]))
         self.pages_seen.append(text)
         return status, text
 
-    def create(self, address, name=None, state=None, answers=None):
+    def our_page(self, start):
+        """Where the file that the browser was given leads. Nobody else may be able to read it."""
+        file = Path(urllib.parse.unquote(urllib.parse.urlsplit(start).path))
+        assert [p.stat().st_mode & 0o777 for p in (file, file.parent)] == [0o600, 0o700]
+        address = re.search(r'content="0;url=(http://127\.0\.0\.1:\d+/[\w-]{32})"', file.read_text())[1]
+        self.addresses.append(address)
+        return address
+
+    def create(self, start, name=None, state=None, answers=None, send=None):
         """Our page, GitHub's page, and back again with the one-time code."""
-        status, page = self.read(address)
+        status, page = self.read(self.our_page(start))
         assert status == 200
         form = Form(page)
         target = urllib.parse.urlsplit(form.action)
@@ -268,9 +296,13 @@ print(said["raw"] if "raw" in said else json.dumps(said["json"]))
         code = secrets.token_hex(20)
         others = {"client_secret": mark("client-secret"), "webhook_secret": mark("webhook-secret")}
         self.other_secrets += [code, *others.values()]
-        self.codes[code] = answers if answers is not None else {**made, **others, "pem": self.app_file.read_text()}
-        state = state if state is not None else urllib.parse.parse_qs(target.query)["state"][0]
-        return self.read(self.manifest["redirect_url"] + "?" + urllib.parse.urlencode({"code": code, "state": state}))
+        said = {k: v for k, v in made.items() if k != "installations_count"}
+        self.codes[code] = answers if answers is not None else {**said, **others, "pem": self.app_file.read_text()}
+        right = urllib.parse.parse_qs(target.query)["state"][0]
+        self.addresses.append(right)
+        state = right if state is None else state
+        self.back = self.manifest["redirect_url"] + "?" + urllib.parse.urlencode({"code": code, "state": state})
+        return (send or self.read)(self.back)
 
     # --- The command, in a terminal
 
@@ -284,7 +316,7 @@ print(said["raw"] if "raw" in said else json.dumps(said["json"]))
         master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 500, 0, 0))
         before = len(self.opened.read_text().splitlines())
-        run = subprocess.Popen([str(self.scripts / "agent"), "setup", agent, "--repository", "example/product", *args], cwd=self.folder,
+        run = self.run = subprocess.Popen([str(self.scripts / "agent"), "setup", agent, "--repository", "example/product", *args], cwd=self.folder,
                                env=self.environment(**(environment or {})), stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
         os.close(slave)
         text, done, end = "", 0, time.monotonic() + seconds

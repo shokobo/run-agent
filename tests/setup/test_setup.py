@@ -3,9 +3,13 @@
 Run all tests: python3 -m unittest discover -s tests
 """
 import json
+import re
 import signal
+import socket
+import struct
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -34,8 +38,8 @@ class Case(unittest.TestCase):
         self.assertIn("webhook", ran.text)
         self.clean(ran)
         if opened is not None:
-            self.assertEqual([u for u in ran.opened if "127.0.0.1" not in u], opened)
-            self.assertEqual(len([u for u in ran.opened if "127.0.0.1" in u]), len(ran.opened) - len(opened))
+            self.assertEqual([u for u in ran.opened if not u.startswith("file:")], opened)
+            self.assertEqual(len([u for u in ran.opened if u.startswith("file:")]), len(ran.opened) - len(opened))
 
     def not_ready(self, ran, *says, code=1, opened=()):
         self.assertEqual(ran.code, code, ran.text)
@@ -56,6 +60,9 @@ class Case(unittest.TestCase):
         for secret in site.secret_values():
             for place, text in places.items():
                 self.assertNotIn(secret.encode(), text, f"a secret is in: {place}")
+        for value in site.addresses:
+            for place in ("arguments", "addresses"):
+                self.assertNotIn(value.encode(), places[place], f"another user could see the way to the code: {place}")
         self.assertEqual(site.github_logins, {}, "a login is still alive")
         self.assertEqual({m for m, path, _ in site.requests if path.startswith("/gh/")} - {"GET"}, set())
 
@@ -113,12 +120,11 @@ class TheJourney(Case):
         self.ready(self.site.setup(), opened=[INSTALL])
 
     def test_a_browser_that_opens_a_connection_and_says_nothing(self):
-        import socket
         site, idle = self.site, []
 
         def person(address):
-            if "127.0.0.1" in address:
-                port = int(address.split(":")[2].strip("/"))
+            if address.startswith("file:"):
+                port = int(site.our_page(address).split(":")[2].split("/")[0])
                 idle.extend(socket.create_connection(("127.0.0.1", port)) for _ in range(3))
             site.click(address)
         self.ready(site.setup(person=person))
@@ -136,9 +142,16 @@ class TheJourney(Case):
         self.assertEqual(site.setup(enter=False).code, 0)
         site.strangers_apps.clear()
         site.make_app()
+        site.is_public = False
+        ran = site.setup(enter=False)
+        self.assertEqual(ran.code, 0)
+        self.assertIn("A private one would not show here. https://github.com/organizations/shokobo/settings/apps", ran.text)
+        site.private_looks = 403
+        self.not_ready(site.setup(enter=False), "there may be a private app example-helper")
+        site.is_public = True
         self.not_ready(site.setup(enter=False), "the app example-helper exists", APPS + "/advanced")
         site.keep_key()
-        self.not_ready(site.setup(enter=False), APPS + "/advanced", f"then the folder {site.key.parent}")
+        self.not_ready(site.setup(enter=False), APPS + "/advanced", f"Then delete the folder {site.key.parent}")
         site.app = None
         self.not_ready(site.setup("--check"), "a key of its app is on this machine")
 
@@ -152,7 +165,7 @@ class OnlyWhatIsOurs(Case):
                 said, site.app = [], None
                 ran = site.setup(person=lambda address, state=state, said=said: said.append(site.create(address, state=state)))
                 self.assertEqual(said[0][0], 400)
-                self.not_ready(ran, "No key arrived, and nothing was stored", code=2, opened=None)
+                self.not_ready(ran, "Close GitHub's page", "No key arrived, and nothing was stored", code=2, opened=None)
                 self.assertEqual(self.files(), [])
                 self.assertFalse([p for _, p, _ in site.requests if "app-manifests" in p])
 
@@ -160,11 +173,15 @@ class OnlyWhatIsOurs(Case):
         site = self.site
 
         def person(address):
-            if "127.0.0.1" in address:
-                self.assertEqual(site.read(address + "created?code=forged&state=forged")[0], 400)
-                self.assertEqual(site.read(address + "created")[0], 400)
-                self.assertEqual(site.read(address, host="rebound.example.com")[0], 404)
-                self.assertEqual(site.read(address + "other")[0], 404)
+            if address.startswith("file:"):
+                page = site.our_page(address)
+                root = page.rsplit("/", 1)[0]
+                self.assertEqual(site.read(root + "/created?code=forged&state=forged")[0], 400)
+                self.assertEqual(site.read(root + "/created")[0], 400)
+                self.assertEqual(site.read(page, host="rebound.example.com")[0], 404)
+                for path in ("/", "/other", "/index.html"):  # another program that found the port
+                    status, text = site.read(root + path)
+                    self.assertEqual((status, "state" in text, "manifest" in text), (404, False, False))
             site.click(address)
         self.ready(site.setup(person=person))
 
@@ -182,7 +199,7 @@ class OnlyWhatIsOurs(Case):
             with self.subTest(change=change):
                 site.app = None
                 ran = site.setup(person=lambda address, change=change: site.create(address, answers=good | change))
-                self.not_ready(ran, code=2, opened=None)
+                self.not_ready(ran, "Delete ", code=2, opened=None)
                 self.assertEqual(self.files(), [])
 
     def test_a_key_that_is_there_is_never_replaced(self):
@@ -200,8 +217,265 @@ class OnlyWhatIsOurs(Case):
             return real(method, url, login, body)
         site.answer = answered
         ran = site.setup(person=person)
-        self.not_ready(ran, "could not be written", "delete it", code=2, opened=None)
+        self.not_ready(ran, "another key came to", "Delete it", code=2, opened=None)
         self.assertEqual(site.key.read_text(), "the other run's key")
+
+
+class ACodeReachesThisCommandOrNobody(Case):
+    def test_a_code_that_github_does_not_know_does_not_end_the_wait(self):
+        site = self.site
+
+        def person(address):
+            if address.startswith("file:"):
+                site.create(address, send=lambda back: site.read(re.sub("code=[^&]*", "code=unknown", back)))
+                time.sleep(0.5)
+                self.assertEqual(site.read(site.back)[0], 200)
+            else:
+                site.click(address)
+        ran = site.setup(person=person)
+        self.assertIn("A code came that GitHub does not know. Still waiting", ran.text)
+        self.ready(ran)
+
+    def test_a_click_after_the_end_gives_nothing_away(self):
+        for sent in (signal.SIGINT, signal.SIGKILL):
+            with self.subTest(sent=sent.name):
+                site = self.site = Site()
+                self.addCleanup(site.close)
+
+                def person(address, site=site, sent=sent):
+                    site.create(address, send=lambda _: None)  # GitHub's page stays open
+                    site.run.send_signal(sent)
+                ran = site.setup(person=person)
+                if sent == signal.SIGINT:
+                    self.not_ready(ran, "Close GitHub's page", code=2, opened=None)
+                port = int(site.back.split(":")[2].split("/")[0])
+                with socket.socket() as other:
+                    other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    with self.assertRaises(OSError):
+                        other.bind(("127.0.0.1", port))
+                        other.listen()
+                status, text = site.read(site.back)
+                self.assertEqual(status, 410)
+                self.assertIn("Delete it: https://github.com/organizations/shokobo/settings/apps", text)
+                self.assertEqual((len(site.codes), self.files()), (1, []))  # nobody used it
+
+    def test_the_address_is_free_again_when_it_has_served(self):
+        site = self.site
+        self.ready(site.setup())
+        with socket.socket() as other:
+            other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            other.bind(("127.0.0.1", int(site.back.split(":")[2].split("/")[0])))
+        self.assertEqual(subprocess.run(["pgrep", "-f", str(site.scripts / "agent")], capture_output=True).stdout, b"")
+
+
+class WhatArrivedIsKeptOrNamed(Case):
+    def test_a_stop_from_the_moment_that_the_browser_says_received(self):
+        for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            for wait in (0, 0.02, 0.05, 0.1):
+                with self.subTest(sent=sent.name, wait=wait):
+                    site = self.site = Site()
+                    self.addCleanup(site.close)
+
+                    def person(address, site=site, sent=sent, wait=wait):
+                        if address.startswith("file:"):
+                            site.create(address)
+                            time.sleep(wait)
+                            site.run.send_signal(sent)
+                    self.not_ready(site.setup(person=person), "The key is stored in", "Next: The key is stored.", code=2, opened=None)
+                    self.assertEqual(site.key.read_bytes(), site.app_file.read_bytes())
+        self.ready(site.setup(), opened=[INSTALL])
+
+    def test_stops_while_the_key_is_on_its_way(self):
+        site = self.site
+        real = site.answer
+
+        def answered(method, url, login, body):
+            if "conversions" in url.path:
+                for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) * 3:
+                    site.run.send_signal(sent)
+                    time.sleep(0.02)
+            return real(method, url, login, body)
+        site.answer = answered
+        self.not_ready(site.setup(), "Next: The key is stored.", code=2, opened=None)
+        self.ready(site.setup(), opened=[INSTALL])
+
+    def test_a_browser_that_is_gone_before_the_answer(self):
+        site = self.site
+
+        def reset(back):
+            host, port = back.split("/")[2].split(":")
+            with socket.create_connection((host, int(port))) as browser:
+                browser.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                browser.sendall(f"GET {back.split(port, 1)[1]} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
+                time.sleep(0.01)
+        self.ready(site.setup(person=lambda a: site.create(a, send=reset) if a.startswith("file:") else site.click(a)))
+
+    def test_a_connection_to_github_that_breaks(self):
+        site = self.site
+        real, tries = site.answer, []
+
+        def broken(method, url, login, body):
+            if "conversions" in url.path:
+                tries.append(url.path)
+                if len(tries) < 4:
+                    return 502, None
+            return real(method, url, login, body)
+        site.answer = broken
+        self.ready(site.setup())
+        self.assertEqual(len(tries), 4)
+
+    def test_an_answer_that_is_lost(self):
+        site = self.site
+        real, tries = site.answer, []
+
+        def lost(method, url, login, body):
+            said = real(method, url, login, body)
+            tries.append(url.path) if "conversions" in url.path else None
+            return (502, None) if len(tries) == 1 and "conversions" in url.path else said
+        site.answer = lost
+        ran = site.setup()
+        self.not_ready(ran, "GitHub has made the app, but its key did not arrive", "Nothing was stored",
+                       "Next: Delete it: https://github.com/organizations/shokobo/settings/apps", code=2, opened=None)
+        self.assertNotIn("No key arrived", ran.text)
+        self.assertEqual(self.files(), [])
+        self.not_ready(site.setup(enter=False), "its key is not on this machine", APPS + "/advanced")
+        site.app = None
+        self.ready(site.setup())
+
+    def test_a_disk_that_takes_nothing(self):
+        site = self.site
+        (site.home / ".config").mkdir()
+        (site.home / ".config/example-agents").write_text("a file")
+        self.not_ready(site.setup(), "nothing can be written in", "No page was opened", "Next: Correct this", code=2)
+        (site.home / ".config/example-agents").unlink()
+        real = site.answer
+
+        def full(method, url, login, body):
+            if "conversions" in url.path:
+                site.key.parent.chmod(0o500)
+            return real(method, url, login, body)
+        site.answer = full
+        ran = site.setup()
+        self.not_ready(ran, "GitHub has made the app, but its key could not be written", "Nothing was stored", "Next: Delete it:", code=2, opened=None)
+        self.assertEqual(self.files(), [])
+
+    def test_only_the_second_file_fails(self):
+        site = self.site
+        real = site.answer
+
+        def blocked(method, url, login, body):
+            if "conversions" in url.path:
+                (site.key.parent / "app.json").mkdir()
+            return real(method, url, login, body)
+        site.answer = blocked
+        ran = site.setup()
+        self.assertIn("app.json could not be written. It only says which app", ran.text)
+        self.ready(ran)
+        (site.key.parent / "app.json").rmdir()
+        self.ready(site.setup(enter=False), opened=[])
+        self.assertEqual(json.loads((site.key.parent / "app.json").read_text()), {"client_id": "Iv1.example"})
+
+
+class EveryStateHasAWayOut(Case):
+    """What the command names is done here as it says, and the next run ends well."""
+
+    def test_a_key_that_is_not_whole(self):
+        for left in (b"", b"-----BEGIN RSA", b"half"):
+            for app in (True, False):
+                with self.subTest(left=left, app=app):
+                    site = self.site = Site()
+                    self.addCleanup(site.close)
+                    site.finished()
+                    (site.key.parent / "app.json").unlink()
+                    site.key.write_bytes(left)
+                    if app:
+                        self.not_ready(site.setup(enter=False), "is not a whole key", APPS + "/key_pairs", f"chmod 600 '{site.key}'")
+                        site.key.write_bytes(site.app_file.read_bytes())
+                        self.ready(site.setup(enter=False), opened=[])
+                    else:
+                        site.app, site.places = None, []
+                        self.not_ready(site.setup(enter=False), f"If the app was deleted, delete the folder {site.key.parent}")
+                        subprocess.run(["rm", "-r", str(site.key.parent)], check=True)
+                        self.ready(site.setup())
+
+    def test_a_key_without_its_client_id_whose_app_is_not_to_be_seen(self):
+        for change in ("private", "renamed"):
+            with self.subTest(change=change):
+                site = self.site = Site()
+                self.addCleanup(site.close)
+                site.finished()
+                (site.key.parent / "app.json").unlink()
+                site.is_public = change != "private"
+                if change == "renamed":
+                    site.app |= {"slug": "my-helper", "name": "My Helper"}
+                ran = site.setup(enter=False)
+                self.not_ready(ran, "does not say which app the key belongs to")
+                line = re.search(r"^ +(echo .*)$", ran.text, re.M)[1]
+                subprocess.run(["sh", "-c", line.replace("ID\"}'", "Iv1.example\"}'")], check=True)
+                self.ready(site.setup(), opened=[APPS + "/advanced" if change == "private" else f"https://github.com/organizations/{ORG}/settings/apps/my-helper"])
+
+    def test_a_client_id_of_another_app(self):
+        site = self.site
+        site.finished()
+        (site.key.parent / "app.json").write_text('{"client_id": "Iv1.other"}')
+        self.ready(site.setup(enter=False), opened=[])
+        self.assertEqual(json.loads((site.key.parent / "app.json").read_text()), {"client_id": "Iv1.example"})
+
+
+class GitHubsLimits(Case):
+    def limit(self, status=403, minutes=12):
+        return status, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(int(time.time()) + minutes * 60)}
+
+    def test_the_limit_without_a_login_holds_up_nothing_else(self):
+        site = self.site
+        for status in (403, 429):
+            with self.subTest(status=status):
+                site = self.site = Site()
+                self.addCleanup(site.close)
+                site.fails["GET /apps/.*"] = self.limit(status)
+                ran = site.setup()
+                when = time.strftime("%H:%M", time.localtime(int(site.fails["GET /apps/.*"][1]["X-RateLimit-Reset"])))
+                self.not_ready(ran, f"too many calls. The limit ends at {when}, in 12 min", "Next: Run the same command again after ", opened=None)
+                self.assertEqual(ran.opened[1:], [INSTALL])
+                last = ran.text.split("Reading all of it back:")[1]
+                self.assertEqual((last.count("\nok  "), last.count("\nNOT READ ")), (SEVEN - 1, 1), ran.text)
+                site.fails.clear()
+                self.ready(site.setup(enter=False), opened=[])
+
+    def test_few_calls_go_without_a_login(self):
+        site = self.site
+        self.ready(site.setup())
+        self.assertLessEqual(len([p for _, p, _ in site.requests if p.startswith("/apps/")]), 3)
+
+    def test_the_limit_of_his_login(self):
+        site = self.site
+        for call in ("GET /gh/user", "GET /gh/repos/example/product"):
+            site.fails = {call: self.limit(minutes=33)}
+            self.not_ready(site.setup("--check"), "The limit ends at", "in 33 min", "Next: Run the same command again after", code=2)
+        site.fails = {"GET /gh/user": (403, {"Retry-After": "120"})}
+        self.not_ready(site.setup("--check"), "in 2 min", code=2)
+
+    def test_gh_without_any_login(self):
+        self.site.fails = {"GET /gh/user": 499}
+        self.not_ready(self.site.setup("--check"), "gh gave no answer. Look at: gh auth status", code=2)
+
+
+class ItsWords(Case):
+    def test_what_github_shows_is_announced(self):
+        ran = self.site.setup()
+        self.ready(ran)
+        for text in ('"Confirm access"', 'click "Create GitHub App for shokobo"', "Its next page shows only the name", 'click "Approve & Install"',
+                     "\nInstall the app on example/product:\n", '"Redirect URI"', APPS + "/key_pairs"):
+            self.assertIn(text, ran.text)
+        self.assertNotIn("not right", ran.text)
+
+    def test_the_next_step_after_a_correction_is_not_the_old_one(self):
+        site = self.site
+        site.make_app("other")
+        site.keep_key()
+        ran = site.setup(stop_at="Install the app on", person=lambda a: None if "installations/new" in a else site.click(a))
+        self.not_ready(ran, code=2, opened=None)
+        self.assertNotIn("must be called", ran.text.split("Next: ")[1])
 
 
 class WhenItGoesOtherwise(Case):
@@ -221,7 +495,7 @@ class WhenItGoesOtherwise(Case):
                 site = Site()
                 self.addCleanup(site.close)
                 self.site = site
-                ran = site.setup(stop_at=point, enter=enter, person=person or (lambda a, site=site: site.click(a) if "127.0.0.1" in a else None))
+                ran = site.setup(stop_at=point, enter=enter, person=person or (lambda a, site=site: site.click(a) if a.startswith("file:") else None))
                 self.not_ready(ran, "Stopped: by Ctrl-C", code=2, opened=None)
                 if creates:
                     self.assertEqual(self.files(), [])
@@ -229,7 +503,7 @@ class WhenItGoesOtherwise(Case):
                     self.assertIn("The key is stored. It is not installed on example.", ran.text)
                 again = site.setup()
                 self.ready(again, opened=opened)
-                self.assertEqual(len([u for u in again.opened if "127.0.0.1" in u]), creates)
+                self.assertEqual(len([u for u in again.opened if u.startswith("file:")]), creates)
 
     def test_every_signal_stops_it_the_same_way(self):
         for sent in (signal.SIGTERM, signal.SIGHUP):
@@ -237,30 +511,13 @@ class WhenItGoesOtherwise(Case):
                 self.not_ready(self.site.setup(stop_at="Waiting", sent=sent, person=lambda _: None), "No key arrived", code=2, opened=None)
                 self.assertEqual(list(self.site.home.rglob("*"))[1:], [])
 
-    def test_signals_while_the_key_is_on_its_way_do_not_lose_it(self):
+    def test_the_app_was_made_but_its_key_is_not_here(self):
         site = self.site
-        real, runs = site.answer, []
-
-        def answered(method, url, login, body):
-            if "conversions" in url.path:
-                for pid in subprocess.run(["pgrep", "-f", str(site.scripts / "agent")], capture_output=True, text=True).stdout.split():
-                    for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-                        subprocess.run(["kill", f"-{sent.value}", pid], check=False)
-                    runs.append(pid)
-            return real(method, url, login, body)
-        site.answer = answered
-        self.ready(site.setup())
-        self.assertTrue(runs)
-
-    def test_the_app_was_made_but_its_key_did_not_arrive(self):
-        site = self.site
-        site.fails["POST /app-manifests/.*"] = 500
-        self.not_ready(site.setup(), "refused with status 500", "If GitHub made the app, delete it", code=2, opened=None)
-        self.assertEqual(self.files(), [])
-        site.fails.clear()
-        for args in ((), ("--check",)):
-            self.not_ready(site.setup(*args, enter=False), "its key is not on this machine", f"Copy the key from the machine that has it to {site.key}",
-                           APPS + "/advanced")
+        site.make_app()
+        for looks, says in ((200, "its key is not on this machine"), (403, "GitHub has an app example-helper, but does not show it to you")):
+            site.is_public, site.private_looks = False, looks
+            for args in ((), ("--check",)):
+                self.not_ready(site.setup(*args, enter=False), says, f"to {site.key.parent}", "Delete GitHub App")
 
     def test_the_key_alone_copied_from_the_other_machine(self):
         self.site.finished()
@@ -270,7 +527,7 @@ class WhenItGoesOtherwise(Case):
     def test_he_changes_the_name(self):
         site = self.site
         site.times(wait=0.7)
-        ran = site.setup(person=lambda a: site.create(a, name="My Helper") if "127.0.0.1" in a else None)
+        ran = site.setup(person=lambda a: site.create(a, name="My Helper") if a.startswith("file:") else None)
         self.not_ready(ran, "the app is called my-helper, and must be called example-helper", opened=None)
         renaming = f"https://github.com/organizations/{ORG}/settings/apps/my-helper"
         self.assertEqual(ran.opened[1:], [renaming])  # it does not go on
@@ -282,6 +539,7 @@ class WhenItGoesOtherwise(Case):
         site = self.site
         site.strangers_apps["example-helper"] = answer("app", slug="example-helper", owner=account("a-stranger", 7, "User"))
         self.not_ready(site.setup(enter=False), "belongs to somebody else's app", "Choose another `product`")
+        self.assertFalse([p for _, p, _ in site.requests if p.startswith("/apps/")], "asked without a login where his would do")
         site.make_app("other-name")
         site.keep_key()
         self.not_ready(site.setup(enter=False), "belongs to somebody else's app")
@@ -289,7 +547,7 @@ class WhenItGoesOtherwise(Case):
     def test_he_closes_the_install_page(self):
         site = self.site
         site.times(wait=0.7)
-        ran = site.setup(person=lambda a: site.click(a) if "127.0.0.1" in a else None)
+        ran = site.setup(person=lambda a: site.click(a) if a.startswith("file:") else None)
         self.not_ready(ran, "it is not installed on example", opened=None)
         site.times()
         self.ready(site.setup(), opened=[INSTALL])
@@ -341,12 +599,12 @@ class WhenItGoesOtherwise(Case):
 class ChangedRights(Case):
     def test_more_fewer_and_other_rights(self):
         for has, says, opened in (
-                ({"contents": "read"}, ["issues: now no access, must be write"], [APPS + "/permissions", PLACE]),
-                ({**RIGHTS, "issues": "read"}, ["issues: now read, must be write"], [APPS + "/permissions", PLACE]),
+                ({"contents": "read"}, ['issues: now "No access", must be "Read and write"'], [APPS + "/permissions", PLACE]),
+                ({**RIGHTS, "issues": "read"}, ['issues: now "Read-only", must be "Read and write"'], [APPS + "/permissions", PLACE]),
                 # GitHub takes rights away without a yes, so the second page has nothing to ask.
-                ({**RIGHTS, "actions": "write"}, ["actions: now write, must be no access"], [APPS + "/permissions"]),
+                ({**RIGHTS, "actions": "write"}, ['actions: now "Read and write", must be "No access"'], [APPS + "/permissions"]),
                 ({"contents": "write", "brand_new_right": "read"},
-                 ["contents: now write, must be read", "issues: now no access", "brand_new_right: now read, must be no access"], [APPS + "/permissions", PLACE])):
+                 ['contents: now "Read and write", must be "Read-only"', 'issues: now "No access"', 'brand_new_right: now "Read-only", must be "No access"'], [APPS + "/permissions", PLACE])):
             with self.subTest(has=has):
                 site = self.site = Site()
                 self.addCleanup(site.close)
@@ -365,7 +623,7 @@ class ChangedRights(Case):
         ran = site.setup()
         first = ran.text.split("Press Enter")[0]
         self.assertIn("ok        its rights are those of the definition", first)
-        self.assertIn("DIFFERS   its installation on example has the same rights\n            issues: now no access, must be write", first)
+        self.assertIn("DIFFERS   its installation on example has the same rights\n            issues: now \"No access\", must be \"Read and write\"", first)
         self.ready(ran, opened=[PLACE])
 
     def test_an_app_that_gets_events(self):
@@ -420,13 +678,13 @@ class OkOnlyAfterAsking(Case):
         site = self.site
         site.finished()
         site.app = None
-        self.not_ready(site.setup(enter=False), "GitHub does not accept the key", "If the app was deleted, delete the folder")
+        self.not_ready(site.setup(enter=False), "GitHub does not accept the key", "If the app was deleted, delete the folder", APPS + "/key_pairs")
         site.make_app()
         site.key.write_text("not a key")
-        self.not_ready(site.setup(enter=False), "cannot sign")
+        self.not_ready(site.setup(enter=False), "is not a whole key", APPS + "/key_pairs")
         site.key.unlink()
         site.key.symlink_to("nowhere")
-        self.not_ready(site.setup(enter=False), "cannot be read")
+        self.not_ready(site.setup(enter=False), "cannot be read", "delete it")
 
     def test_an_app_of_another_owner(self):
         site = self.site
@@ -468,6 +726,17 @@ class Strangers(Case):
         self.assertNotIn("stranger", ran.text)
 
 
+class OrganizationsHeBelongsTo(Case):
+    def test_an_installation_there_is_named_and_changes_no_result(self):
+        site = self.site
+        site.finished()
+        site.install("others-org", 901, "Organization")
+        ran = site.setup("--check")
+        self.ready(ran)
+        self.assertIn("it is also installed on others-org, an organization that you belong to. If that was you, uninstall it: "
+                      "https://github.com/organizations/others-org/settings/installations/78", ran.text)
+
+
 class HisLoginsOnly(Case):
     def test_an_apps_login_stops_it_before_anything(self):
         site = self.site
@@ -492,13 +761,13 @@ class HisLoginsOnly(Case):
     def test_check_never_opens_or_changes_anything(self):
         site = self.site
         ran = site.setup("--check")
-        self.not_ready(ran, "there is no app example-helper", "Run the command without --check")
+        self.not_ready(ran, "there is no app example-helper to be seen", "Run the command without --check")
         self.assertEqual(self.files(), [])
         site.make_app(rights={"contents": "read"})
         site.keep_key()
         before = (json.dumps(site.app), self.files())
         ran = site.setup("--check")
-        self.not_ready(ran, "issues: now no access", "it is not installed on example")
+        self.not_ready(ran, 'issues: now "No access"', "it is not installed on example")
         self.assertEqual((json.dumps(site.app), self.files()), before)
 
     def test_organizations_that_his_login_cannot_list_are_said_to_be_not_read(self):

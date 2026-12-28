@@ -143,11 +143,11 @@ It reads `.agents/config.yml` from the product's `main`, and the definition from
 
 | Page | You do |
 |---|---|
-| One from your own machine, which leads to GitHub's "Create GitHub App" | "Continue to GitHub". Leave the name as it is, "Create GitHub App" |
-| "Install" | Check that only the product's repository is selected, "Install" |
+| One from your own machine, which leads to GitHub's "Create GitHub App" | "Continue to GitHub". GitHub may ask for your passkey or password ("Confirm access"). Leave the name as it is, "Create GitHub App for shokobo" |
+| "Install" | Check that only the product's repository is selected, "Approve & Install" |
 | When the definition's rights have changed: the app's "Permissions & events", then its installation | Set what the terminal lists, save, then accept it |
 
-**You can stop at any time.** Run the same command again and it goes on with what is missing. When all is right, it opens nothing and changes nothing. `--check` never opens or changes anything, and needs no terminal.
+**You can stop at any time.** It says what to do next. Mostly that is to run the same command again: it goes on with what is missing. When all is right, it opens nothing and changes nothing. `--check` never opens or changes anything, and needs no terminal.
 
 | Exit code | |
 |---|---|
@@ -157,9 +157,11 @@ It reads `.agents/config.yml` from the product's `main`, and the definition from
 
 After 1 and 2 it says what to do next.
 
-- **The private key** is only in `~/.config/<product>-agents/<agent>/app.pem` (`$XDG_CONFIG_HOME` in place of `~/.config` if it is set), which only you can open. GitHub gives it out once. The app's client secret and webhook secret are thrown away. Beside the key, `app.json` holds the app's client id, which is public.
+- **The private key** is only in `~/.config/<product>-agents/<agent>/app.pem` (`$XDG_CONFIG_HOME` in place of `~/.config` if it is set), which only you can open. GitHub gives it out once. The app's client secret and webhook secret are thrown away. Beside the key, `app.json` holds the app's client id, which is public. Copy both when you move to another machine.
+- **Nobody else on the machine can take the key on its way.** GitHub sends a one-time code for it to an address on your machine. If you stop before the app is made, close GitHub's page. A small process stays for a day and answers a late click on that page, so that no other program can. The command prints its number, and you can end it once the page is closed.
 - **The app is public,** because the product's repository can belong to another account than `shokobo`. So anyone can see its name and rights, and install it on their own repositories. That gives them nothing of yours. The command passes over such installations.
 - **Your `gh` login only reads.** Every change is a click of yours.
+- **GitHub answers calls without a login 60 times an hour,** for all programs at your address together. The command makes a few, to see that the app is public. When the limit is reached, everything else still goes on, and it says when to run it again.
 - **What GitHub's API does not show** is listed as "not read", with the page to look at.
 
 It does not yet store the agent's keys, test it or start its schedule.
