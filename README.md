@@ -10,10 +10,10 @@ A GitHub action that starts one agent in a container, and the images it runs in.
 
 ```sh
 AGENT_TASK="Daily check" scripts/prepare --agent helper --config .agents/config.yml \
-  --container "$MEMORY/container" --outside "$MEMORY/outside" --github-app Iv1.example
+  --container "$MEMORY/container" --outside "$MEMORY/outside" --caller $$ --github-app Iv1.example
 ```
 
-It needs Python 3.10 or later, git and openssl, and a GitHub Actions job with `permissions: id-token: write`. Give it two folders in memory, new or empty, neither inside the other. `--github-app` is the client id of the agent's own GitHub app, for an agent that has one. The app must be installed on the repository, by its owner: another installation is never used. `--repository` and `--owner-id`, the owner's number, are the job's own unless given.
+It needs Python 3.10 or later, git and openssl, and a GitHub Actions job with `permissions: id-token: write`. Give it two folders in memory, new or empty, neither inside the other. `--caller` is the process whose end ends the run, `$$` in a shell. `--github-app` is the client id of the agent's own GitHub app, for an agent that has one. The app must be installed on the repository, by its owner: another installation is never used. `--repository` and `--owner-id`, the owner's number, are the job's own unless given.
 
 ```mermaid
 flowchart LR
@@ -47,10 +47,10 @@ Everything written can be opened by the caller only. On success it prints `image
 | `reason=no plugin` | What was asked for cannot be used: the command line, the agent's name, the product's file, the marketplace, a plugin or its `agent.json` |
 | `reason=no key` | What was asked for was not given: a login or a key |
 
-**However it ends before it has printed its success, nothing more is fetched, both folders are empty again, and nothing that it started runs on.** That holds for a failure, for a signal to `prepare` or to any process above it, such as the step's shell when GitHub cancels a run, and for more signals during the clean-up. Two limits:
+**However it ends before it has printed its success, nothing more is fetched, both folders are empty again, and nothing that it started runs on.** That holds for a failure, for a signal to `prepare` or to any process above it, such as the step's shell when GitHub cancels a run, for a caller that is gone before `prepare` has begun, and for more signals during the clean-up. It ends too when one of its own processes is killed. Two limits:
 
 - After a success the folders are the caller's to empty, also when the run is cancelled later.
-- If everything is killed in the same instant, or the machine stops, nobody is left to clean up. So put both folders in memory. On a system without `/proc` it notices only that its direct parent ended.
+- If everything is killed in the same instant, or the machine stops, nobody is left to clean up. So put both folders in memory. On a system without `/proc` it notices only that its direct parent ended, and that has to be the caller.
 
 **Files are data.** Whatever is not in the forms below stops the run. No key or login is in an argument, in the output or in a message.
 
@@ -68,7 +68,7 @@ settings:                    # for each agent, what its plugin takes from the pr
 
 - `agents` and `store` are required. An unknown field stops the run.
 - **`agents`** is the version of the marketplace, `shokobo/agents`.
-- **`agents_key`** names a key with the right to read the marketplace's contents and no other right.
+- **`agents_key`** names a key with the right to read the marketplace's contents and no other right. It cannot be a key that an agent gets, or one of an identity.
 - **`values`** are what an agent's plugin takes from the product, and never secret. A name starts with `PRODUCT_`, so that a value cannot replace a setting of a program in the container. The plugin's text says which it uses.
 - **The form** is a small part of YAML: fields by indentation or in `{ }`, and text on one line, quoted if it holds `: ` or ` #`. There are no lists. Every value is text.
 - **Whoever can change this file on the product's main branch** chooses the store and the version. Protect it like the workflow.
@@ -98,7 +98,7 @@ In `plugins/<agent>/` of the marketplace, beside `.claude-plugin/plugin.json`:
 | `result` | What becomes of its answer, by a script outside the container once the agent has stopped. Only `github_workflow_artifact` for now |
 | `image` | The name of the image it runs in. Leave it out for `shokobo-agent` |
 
-All but `image` are required, and `identities` and `secrets` may be empty. An unknown field, identity or result stops the run. So does a private key, as every GitHub app's is, under whatever name it would go into the container.
+All but `image` are required, and `identities` and `secrets` may be empty. An unknown field, identity or result stops the run. So does a private key in the form in which GitHub gives out an app's, under whatever name it would go into the container.
 
 ### Identities
 
@@ -108,7 +108,7 @@ All but `image` are required, and `identities` and `secrets` may be empty. An un
 | `gcp_service_account` | `{}`. Its rights are set in Google Cloud | A login for an hour as the service account `agent-<id>-run` |
 | `zulip_bot` | `{}`. Its rights are set in Zulip | The bot's `zuliprc` file, from the key `zulip` |
 
-Another system is one more entry in `scripts/lib/identities.py`.
+Another system is one more entry in `scripts/lib/identities.py`. It declares the one key it needs, if any, and whether that key goes into the container. Every run checks the entries.
 
 A link in a plugin may lead only to files in the marketplace's `skills/`.
 
@@ -126,7 +126,7 @@ A key is called `agent-<agent>-<key>`, such as `agent-helper-claude`. The privat
 | `login <identity>` | Does the same and prints a login for the agent's own work in that system. An identity it does not know is a failure |
 | `read <name>` | Prints the key, and nothing else |
 
-It finds the agent's name in `STORE_AGENT`, the other fields of `store` as JSON in `STORE_SETTINGS`, and GitHub's `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`. If it fails, it exits with 1 and says why in one line on the error output, without a secret: that line is shown.
+It finds the agent's name in `STORE_AGENT`, the other fields of `store` as JSON in `STORE_SETTINGS`, and GitHub's `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`. If it fails, it exits with 1 and says why in one line on the error output, without a secret: that line is shown. It leaves no process behind, and starts none in a session of its own.
 
 ## Tests
 

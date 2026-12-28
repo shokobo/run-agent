@@ -5,6 +5,7 @@ import re
 from typing import NamedTuple
 
 from common import NAME, NO_PLUGIN, Stop
+from identities import KINDS
 
 CONFIG = ".agents/config.yml"
 VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
@@ -151,6 +152,8 @@ def load_config(path, agent):
     key = top.get("agents_key")
     if key is not None:
         check_text(f"{CONFIG}, agents_key", key, NAME, "not the name of a key")
+        if key in [kind.secret for kind in KINDS.values()]:
+            raise wrong(f"{CONFIG}, agents_key", f"{key} is the key of an identity, so it cannot be this one too")
     store = top["store"]
     if not isinstance(store, dict) or not all(isinstance(v, str) for v in store.values()):
         raise wrong(f"{CONFIG}, store", "not a map of plain values")

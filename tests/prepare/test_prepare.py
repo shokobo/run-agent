@@ -18,6 +18,7 @@ from pathlib import Path
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent.parent / "scripts/lib")]
 sys.dont_write_bytecode = True
 import definition  # noqa: E402
+import identities  # noqa: E402
 import settings  # noqa: E402
 from common import Stop  # noqa: E402
 from plugins import Marketplace  # noqa: E402
@@ -176,7 +177,7 @@ esac
         command, env = w.command(config or self.config)
         if wrap:
             script = w.folder / "step.sh"
-            script.write_text(wrap.replace("PREPARE", shlex.join(command)) + "\necho went on\n")
+            script.write_text(wrap.replace("PREPARE", shlex.join(command).replace(f"--caller={os.getpid()}", "--caller=$$")) + "\necho went on\n")
             command = ["bash", "-e", str(script)]
         run = subprocess.Popen(command, env=env, cwd=w.folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: (run.kill(), run.communicate()))
@@ -240,18 +241,74 @@ esac
                 self.nothing_stays(0.5)
 
     def test_any_of_its_processes_is_killed(self):
+        w = self.world
         for n in range(3):
             with self.subTest(process=n):
                 run = self.start()
-                own = sorted(p for p, line in self.processes(str(self.world.scripts / "prepare")).items())
+                own = sorted(self.processes(str(w.scripts / "prepare")))
                 self.assertEqual(len(own), 3, "the keeper, the watcher and the worker")
                 os.kill(own[n], signal.SIGKILL)
-                # Without its watcher it can go on, and still ends as it should.
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    run.wait(1)
-                run.send_signal(signal.SIGTERM)
-                run.communicate(timeout=20)
+                out, said = run.communicate(timeout=10)
                 self.nothing_stays()
+                self.assertNotEqual(run.returncode, 0)
+                if own[n] != run.pid:
+                    self.assertEqual((out, said.count("\n")), ("reason=no key\n", 1))
+                    self.assertIn("that watches over the run has ended" if own[n] == own[1] else "ended from outside", said)
+
+    def test_one_outcome_whenever_the_watcher_is_killed(self):
+        w = self.world
+        (w.scripts / "stores/slow").write_text("#!/bin/sh\n[ $1 = login ] || echo marked\n")
+        w.write_market(agent_json={"identities": {}})
+        outcomes = set()
+        for n in range(30):
+            command, env = w.command(self.config, container=w.folder / f"c{n}", outside=w.folder / f"o{n}")
+            run = subprocess.Popen(command, env=env, cwd=w.folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.wait(lambda: (w.container / "plugins").exists() or run.poll() is not None)
+            own = sorted(set(self.processes(str(w.scripts / "prepare"))) - {run.pid})
+            time.sleep(n * 0.01)
+            if own:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(own[0], signal.SIGKILL)
+            out, _ = run.communicate(timeout=20)
+            left = bool([*w.container.iterdir(), *w.outside.iterdir()])
+            outcomes.add((run.returncode, out.split("=")[0], "reason" in out, left))
+        self.assertLessEqual(outcomes, {(0, "image", False, True), (1, "reason", True, False)})
+        self.assertIn((1, "reason", True, False), outcomes)
+
+    def test_a_caller_that_is_gone_before_it_begins(self):
+        w = self.world
+        for wrap in ("(sleep 0.4; exec PREPARE); true", "(sleep 0.4; PREPARE; true); true"):
+            with self.subTest(wrap=wrap):
+                run = self.start(wrap, until=lambda: self.processes("sleep 0.4"))
+                run.kill()
+                out, said = run.communicate(timeout=20)
+                self.assertEqual(out, "reason=no key\n")
+                self.assertIn("--caller", said)
+                self.assertFalse((w.folder / "asked").exists())
+                self.assertEqual([*w.container.iterdir(), *w.outside.iterdir()], [])
+
+    def test_a_caller_killed_at_any_moment_of_the_start(self):
+        w = self.world
+        (w.folder / "asked").touch()
+        for n in range(12):
+            with self.subTest(after=n * 0.01):
+                run = self.start("PREPARE", until=lambda: True)
+                time.sleep(n * 0.01)
+                run.kill()
+                run.communicate(timeout=20)
+                for folder in (w.container, w.outside):  # it may have ended before it made them
+                    folder.mkdir(exist_ok=True)
+                self.nothing_stays()
+
+    def test_a_caller_that_is_none(self):
+        w = self.world
+        command, env = w.command()
+        for caller, says in (("999999999", "not above this one"), ("0", "not above this one"), ("$$", "number of a process"), ("-1", "number of a process")):
+            with self.subTest(caller=caller):
+                ran = subprocess.run([f"--caller={caller}" if a.startswith("--caller") else a for a in command], env=env, cwd=w.folder,
+                                     capture_output=True, text=True, timeout=60)
+                self.stopped(ran, "no key", says)
+        self.assertEqual(w.requests, [])
 
     def test_more_signals_do_not_break_off_the_clean_up(self):
         w = self.world
@@ -497,7 +554,7 @@ class FilesAreData(Case):
     def test_a_command_line_that_is_wrong(self):
         w = self.world
         command, env = w.command()
-        for wrong in ([command[0], "--agent", "-x", *command[2:]], [command[0], "--agent", *command[2:]], command[:-3], [*command, "$(touch canary)"],
+        for wrong in ([command[0], "--agent", "-x", *command[2:]], [command[0], "--agent", *command[2:]], command[:-4], [*command, "$(touch canary)"],
                       [*command, "--marked"], command[:1]):
             with self.subTest(arguments=wrong[1:]):
                 ran = subprocess.run(wrong, env=env, cwd=w.folder, capture_output=True, text=True, timeout=60)
@@ -564,6 +621,54 @@ class FilesAreData(Case):
             with self.subTest(text=text[:80]), self.assertRaises(Stop) as stop:
                 read(text)
             self.assertEqual(stop.exception.reason, "no plugin")
+
+    def test_a_key_is_used_outside_or_given_and_never_both(self):
+        w = self.world
+        for key in ("zulip", "github-app"):
+            with self.subTest(key=key):
+                self.stopped(w.prepare(f"agents_key: {key}\n" + w.CONFIG), "no plugin", f"{key} is the key of an identity")
+        # The same value under another name in the store.
+        for given in ("claude", "zulip"):
+            with self.subTest(given=given):
+                w.keys["agent-helper-marketplace"] = b"marked-marketplace-key\n"
+                before, w.keys[f"agent-helper-{given}"] = w.keys[f"agent-helper-{given}"], b"key: marked-marketplace-key"
+                self.stopped(w.prepare("agents_key: marketplace\n" + w.CONFIG), "no plugin", "what only the action may use")
+                w.keys[f"agent-helper-{given}"] = before
+
+    def kinds(self, entry):
+        """The scripts with one more entry in KINDS, `entry`, and a definition that uses it."""
+        file = self.world.scripts / "lib/identities.py"
+        file.write_text((ROOT / "scripts/lib/identities.py").read_text().replace("KINDS = {\n", "KINDS = {\n    " + entry + ",\n"))
+        self.world.write_market(agent_json={"identities": {entry.split('"')[1]: {}}, "secrets": ["claude", "chat"]})
+
+    def test_a_new_kind_of_identity_cannot_break_the_rules(self):
+        w = self.world
+        returns_key = "lambda run, holds, key: key"
+        for entry, says in (
+                (f'"chat": Kind(nothing, "", {returns_key}, secret="unlisted", given=True)', "joined by underscores"),
+                (f'"Chat_bot": Kind(nothing, "", {returns_key}, secret="unlisted", given=True)', "joined by underscores"),
+                (f'"chat_bot": Kind(nothing, "", {returns_key}, secret="zulip", given=True)', "a key of its own"),
+                (f'"chat_bot": Kind(nothing, "", {returns_key}, secret="../x", given=True)', "a key of its own"),
+                (f'"chat_bot": Kind(nothing, "", {returns_key}, given=True)', "does not declare"),
+                (f'"chat_bot": Kind(nothing, "", {returns_key}, secret="chat", given=True)', "chat is not given this way"),
+                (f'"chat_bot": Kind(nothing, "", {returns_key}, secret="unlisted")', "what only the action may use"),
+                ('"chat_bot": Kind(nothing, "", lambda run, holds, key: (run.outside / "login").read_bytes())', "what only the action may use")):
+            with self.subTest(entry=entry):
+                self.kinds(entry)
+                self.stopped(w.prepare(), "no plugin", says)
+        self.kinds(f'"chat_bot": Kind(nothing, "", {returns_key}, secret="unlisted", given=True)')
+        self.ok(w.prepare())
+        self.assertEqual((w.container / "keys/chat_bot").read_bytes(), w.keys["agent-helper-unlisted"])
+        self.assertEqual((w.container / "keys/chat").read_bytes(), w.keys["agent-helper-chat"])
+
+    def test_a_key_read_later_for_use_outside_is_not_given_before(self):
+        w = self.world
+        self.kinds('"chat_bot": Kind(nothing, "", lambda run, holds, key: b"another login", secret="unlisted")')
+        w.keys["agent-helper-claude"] = w.keys["agent-helper-unlisted"]
+        self.stopped(w.prepare(), "no plugin", "claude would give the container")
+
+    def test_the_kinds_there_are(self):
+        identities.check(identities.KINDS)
 
     def test_the_key_that_reads_the_marketplace_is_never_given(self):
         w = self.world

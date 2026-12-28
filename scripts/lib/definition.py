@@ -3,7 +3,7 @@ import json
 from typing import NamedTuple
 
 from common import NAME
-from identities import KINDS
+from identities import KINDS, check
 from settings import check_fields, check_text, wrong
 
 FILE = "agent.json"
@@ -20,6 +20,8 @@ class Definition(NamedTuple):
 
 def read(data, agent, marketplace_key):
     """The definition of `agent`, or Stop. `marketplace_key` is the name of the key that is never given."""
+    check(KINDS)
+
     def once(pairs):
         if len(dict(pairs)) != len(pairs):
             raise ValueError

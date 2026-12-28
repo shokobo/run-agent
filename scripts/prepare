@@ -2,9 +2,9 @@
 """Prepares one agent's run: fills one folder for its container, and one that stays outside it.
 
   prepare --agent NAME --config FILE --container FOLDER --outside FOLDER
-          [--github-app CLIENT_ID] [--repository OWNER/NAME] [--owner-id NUMBER]
+          --caller PROCESS [--github-app CLIENT_ID] [--repository OWNER/NAME] [--owner-id NUMBER]
 
-The task, if any, is in the environment as AGENT_TASK. Both folders are new or empty, and should be in
+PROCESS is $$ in a shell: when that process ends, so does the run. The task, if any, is in the environment as AGENT_TASK. Both folders are new or empty, and should be in
 memory. Exit 0: filled; prints image=, result= and marketplace=, one a line. Otherwise both are empty
 again, it prints reason=no key or reason=no plugin, and says more on the error output; a cancelled run
 gives no reason. README.md has the rest.
@@ -27,7 +27,7 @@ import definition  # noqa: E402
 import guard  # noqa: E402
 import settings  # noqa: E402
 from common import NAME, NO_KEY, NO_PLUGIN, Stop  # noqa: E402
-from identities import KINDS, Run  # noqa: E402
+from identities import KINDS, Run, bring  # noqa: E402
 from plugins import COMMON, Marketplace  # noqa: E402
 
 APP = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
@@ -45,6 +45,7 @@ class Store:
         self.env = {**{k: os.environ[k] for k in passed if k in os.environ}, "STORE_FOLDER": str(folder),
                     "STORE_AGENT": agent, "STORE_SETTINGS": json.dumps(config.store_settings)}
         self.agent = agent
+        self.uses, self.kept_back = {}, []  # each key read, and whether it is given; the values that are not
 
     def run(self, *args):
         try:
@@ -59,10 +60,15 @@ class Store:
     def login(self, *identity):
         return self.run("login", *identity)
 
-    def read(self, key):
+    def read(self, key, given):
+        """The key. `given` says whether it is for the container; no key is both, whoever names it."""
+        if self.uses.setdefault(key, given) != given:
+            raise Stop(NO_PLUGIN, f"the key {key} is used outside the container, so it cannot be given to it as well")
         value = self.run("read", f"agent-{self.agent}-{key}")
         if not value.strip():
             raise Stop(NO_KEY, f"the key agent-{self.agent}-{key} is empty")
+        if not given:
+            self.kept_back.append(value)
         return value
 
 
@@ -76,12 +82,18 @@ def is_private_key(value):
     return any(b"PRIVATE KEY-----" in text for text in (value, decoded))
 
 
+def holds(value, kept):
+    """Whether what goes in is what is kept back, or has it inside. A few letters can be in anything."""
+    value, kept = value.strip(), kept.strip()
+    return value == kept or len(kept) >= 16 and kept in value
+
+
 def prepare(args, task, container, outside):
     agent = args.agent
     config = settings.load_config(args.config, agent)
     store = Store(config, agent, outside)
     store.login()
-    marketplace_key = store.read(config.marketplace_key) if config.marketplace_key else None
+    marketplace_key = store.read(config.marketplace_key, given=False) if config.marketplace_key else None
 
     plugins, keys = container / "plugins", container / "keys"
     plugins.mkdir()
@@ -104,16 +116,26 @@ def prepare(args, task, container, outside):
 
     keys.mkdir()
 
+    def keep_back(name, value):
+        for kept in (*store.kept_back, *(p.read_bytes() for p in outside.iterdir() if p.is_file())):
+            if holds(value, kept):
+                raise Stop(NO_PLUGIN, f"{name} would give the container what only the action may use")
+
     def give(name, value):
+        """The only way into `keys`."""
+        keep_back(name, value)
         if is_private_key(value):
             raise Stop(NO_PLUGIN, f"{name} is a private key, and none goes into a container")
-        (keys / name).write_bytes(value)
+        with open(keys / name, "xb") as file:  # never in another's place
+            file.write(value)
     for secret in wants.secrets:
-        give(secret, store.read(secret))
-    run = Run(store, args.github_app, args.repository, args.owner_id, outside)
+        give(secret, store.read(secret, given=True))
+    run = Run(store.login, args.github_app, args.repository, args.owner_id, outside)
     for kind in KINDS:
         if kind in wants.identities:
-            give(kind, KINDS[kind].login(run, wants.identities[kind]))
+            give(kind, bring(kind, wants.identities[kind], run, store))
+    for file in keys.iterdir():  # again, now that every key that stays outside has been read
+        keep_back(file.name, file.read_bytes())
     return {"image": wants.image, "result": wants.result, "marketplace": marketplace.commit}
 
 
@@ -147,6 +169,7 @@ def read_arguments():
     ap.add_argument("--config", required=True, help="the product's .agents/config.yml")
     ap.add_argument("--container", required=True, help="the folder for the container")
     ap.add_argument("--outside", required=True, help="the folder that stays outside it")
+    ap.add_argument("--caller", required=True, help="the process whose end ends the run: $$ in a shell")
     ap.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""), help="OWNER/NAME, for the GitHub login")
     ap.add_argument("--owner-id", default=os.environ.get("GITHUB_REPOSITORY_OWNER_ID") or None, help="the number of its owner")
     ap.add_argument("--github-app", help="the client id of the agent's GitHub app, if its definition has that identity")
@@ -156,6 +179,9 @@ def read_arguments():
         raise Stop(NO_PLUGIN, "--agent is not a name an agent can have")
     if not REPOSITORY.fullmatch(args.repository):
         raise Stop(NO_KEY, "--repository must be OWNER/NAME")
+    if not re.fullmatch("[0-9]{1,18}", args.caller):
+        raise Stop(NO_KEY, "--caller must be the number of a process")
+    args.caller = int(args.caller)
     if args.owner_id is not None:
         if not re.fullmatch("[0-9]{1,18}", args.owner_id):
             raise Stop(NO_KEY, "--owner-id must be a number")
@@ -174,7 +200,7 @@ def main():
     try:
         args = read_arguments()
         folders = open_folders(args.container, args.outside)
-        guard.run(lambda: prepare(args, os.environ.get("AGENT_TASK"), *folders), folders, tell)
+        guard.run(lambda: prepare(args, os.environ.get("AGENT_TASK"), *folders), folders, tell, args.caller)
         return 0
     except Stop as e:
         reason, text = e.reason, str(e)

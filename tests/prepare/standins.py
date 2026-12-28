@@ -158,7 +158,7 @@ settings:
                "ACTIONS_ID_TOKEN_REQUEST_URL": f"{self.address}/note?v=1", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": self.ask,
                **({} if task is None else {"AGENT_TASK": task}), **(environment or {})}
         return ([str(self.scripts / "prepare"), f"--agent={agent}", "--config", str(self.config), "--container", str(self.container),
-                 "--outside", str(self.outside), *([] if app is None else [f"--github-app={app}"])], {k: v for k, v in env.items() if v is not None})
+                 "--outside", str(self.outside), f"--caller={os.getpid()}", *([] if app is None else [f"--github-app={app}"])], {k: v for k, v in env.items() if v is not None})
 
     def secrets(self):
         """Every value that may not be in an argument or a log."""
