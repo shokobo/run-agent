@@ -43,15 +43,19 @@ class World:
         subprocess.run(["openssl", "rsa", "-in", str(self.app_file), "-pubout", "-out", str(self.public)], check=True, capture_output=True)
         self.keys = {  # the store's secrets
             "agent-helper-claude": mark("claude").encode(), "agent-helper-chat": mark("chat").encode() + b"\n[more]\n",
-            "agent-helper-unlisted": mark("unlisted").encode(), "agent-helper-github-app": self.app_file.read_bytes(),
+            "agent-helper-zulip": mark("zulip").encode(), "agent-helper-unlisted": mark("unlisted").encode(), "agent-helper-github-app": self.app_file.read_bytes(),
             "agent-other-claude": mark("others").encode(),
         }
         self.ask = mark("ask")  # what a job asks GitHub for its note with
         self.notes, self.runs, self.logins = {}, set(), {}  # note -> audience; Google's first logins; login -> account
         self.github_logins, self.ended = {}, []  # login -> what it was made with
+        self.owner = 4242  # whose installation GitHub names
         self.change = lambda made: made  # what GitHub answers instead
         self.marketplace_key = None  # what reading the marketplace needs
         self.requests, self.redirect = [], None
+        self.market_moved = None  # where the marketplace sends its readers instead
+        self.market_hangs = False  # it takes a request and never answers
+        self.closing = threading.Event()
         self.canary = self.folder / "canary"
         self._serve()
         self._scripts()
@@ -59,10 +63,13 @@ class World:
         self.market = self.folder / "served/shokobo/agents.git"
         self.market.mkdir(parents=True)
         self.git("init", "--quiet", "--initial-branch=main")
-        self.agent_json = {"image": "base", "keys": ["claude", "chat"], "github": {"issues": "write", "contents": "read"}, "answer": "artifact"}
+        self.agent_json = {
+            "id": "helper", "identities": {"github_app": {"issues": "write", "contents": "read"}, "gcp_service_account": {}, "zulip_bot": {}},
+            "secrets": ["claude", "chat"], "result": "github_workflow_artifact"}
         self.write_market()
 
     def close(self):
+        self.closing.set()
         self.server.shutdown()
         self.server.server_close()
         shutil.rmtree(self.folder)
@@ -135,22 +142,23 @@ agents: main
 store: {{ kind: gcp, project: {PROJECT}, provider: "{PROVIDER}" }}
 settings:
   helper:
-    github_app: Iv1.example
-    cloud_login: true
     values:
       PRODUCT_CHANNEL: "a, b"   # two of them
 """
 
-    def prepare(self, config=CONFIG, agent="helper", task=None, container=None, outside=None, repository="example/product", environment=None):
+    def prepare(self, *args, **more):
+        command, env = self.command(*args, **more)
+        return subprocess.run(command, env=env, cwd=self.folder, capture_output=True, text=True, timeout=120)
+
+    def command(self, config=CONFIG, agent="helper", task=None, container=None, outside=None, repository="example/product", environment=None, app="Iv1.example"):
         self.config = self.folder / "config.yml"
         self.config.write_bytes(config if isinstance(config, bytes) else config.encode())
         self.container, self.outside = Path(container or self.folder / "container"), Path(outside or self.folder / "outside")
-        env = {"PATH": f"{self.shims}:{os.environ['PATH']}", "HOME": str(self.folder), "GITHUB_REPOSITORY": repository,
+        env = {"PATH": f"{self.shims}:{os.environ['PATH']}", "HOME": str(self.folder), "GITHUB_REPOSITORY": repository, "GITHUB_REPOSITORY_OWNER_ID": "4242",
                "ACTIONS_ID_TOKEN_REQUEST_URL": f"{self.address}/note?v=1", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": self.ask,
                **({} if task is None else {"AGENT_TASK": task}), **(environment or {})}
-        return subprocess.run([str(self.scripts / "prepare"), f"--agent={agent}", "--config", str(self.config),
-                               "--container", str(self.container), "--outside", str(self.outside)],
-                              env={k: v for k, v in env.items() if v is not None}, cwd=self.folder, capture_output=True, text=True, timeout=120)
+        return ([str(self.scripts / "prepare"), f"--agent={agent}", "--config", str(self.config), "--container", str(self.container),
+                 "--outside", str(self.outside), *([] if app is None else [f"--github-app={app}"])], {k: v for k, v in env.items() if v is not None})
 
     def secrets(self):
         """Every value that may not be in an argument or a log."""
@@ -193,6 +201,15 @@ settings:
             do_GET = do_POST = do_DELETE = do
 
             def marketplace(self, url, body):
+                if world.market_hangs:
+                    world.closing.wait(60)
+                    self.close_connection = True
+                    return
+                if world.market_moved:
+                    self.send_response(302)
+                    self.send_header("Location", world.market_moved + self.path)
+                    self.end_headers()
+                    return
                 if world.marketplace_key and self.headers.get("Authorization") != "Basic " + world.basic():
                     self.send_response(401)
                     self.send_header("WWW-Authenticate", "Basic")
@@ -230,7 +247,7 @@ settings:
             # GitHub's note opens the account of the agent whose workflow it names. That one opens its -run.
             if not (login in self.runs and m[1] == f"agent-{self.workflow}" or login in self.logins and m[1] == self.logins[login] + "-run"):
                 return no
-            made = mark("cloud" if m[1].endswith("-run") else "outside-login")
+            made = mark("own" if m[1].endswith("-run") else "outside-login")
             self.logins[made] = m[1]
             return 200, {"accessToken": made}
         if m := re.fullmatch(r"/v1/projects/example-agents/secrets/(.+)/versions/latest:access", path):
@@ -238,7 +255,7 @@ settings:
                 return no
             return 200, {"payload": {"data": base64.b64encode(self.keys[m[1]]).decode()}}
         if path == "/repos/example/product/installation" and self.is_app(login):
-            return 200, {"id": 77}
+            return 200, {"id": 77, "account": {"id": self.owner}}
         if path == "/app/installations/77/access_tokens" and self.is_app(login):
             token = mark("github")
             self.github_logins[token] = body

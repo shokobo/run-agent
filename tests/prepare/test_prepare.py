@@ -2,9 +2,12 @@
 
 Run all of it: python3 -m unittest discover -s tests/prepare
 """
+import base64
+import contextlib
 import json
 import os
 import random
+import shlex
 import signal
 import subprocess
 import sys
@@ -14,8 +17,10 @@ from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent.parent / "scripts/lib")]
 sys.dont_write_bytecode = True
+import definition  # noqa: E402
 import settings  # noqa: E402
 from common import Stop  # noqa: E402
+from plugins import Marketplace  # noqa: E402
 from standins import GIT_ENV, PROVIDER, ROOT, World  # noqa: E402
 
 HOSTILE = ["../../x", "a/b", "/etc/passwd", "$(touch canary)", "`touch canary`", "x; touch canary", "x\ntouch canary", "'\"; touch canary #",
@@ -55,18 +60,19 @@ class TwoFolders(Case):
     def test_the_container_gets_its_keys_logins_plugins_values_and_task(self):
         w = self.world
         out = self.ok(w.prepare(task="Daily check"))
-        self.assertEqual(out, {"image": "base", "answer": "artifact", "marketplace": w.git("rev-parse", "main")})
+        self.assertEqual(out, {"image": "shokobo-agent", "result": "github_workflow_artifact", "marketplace": w.git("rev-parse", "main")})
         files = self.files(w.container)
         self.assertEqual(sorted(files), [
-            "keys/chat", "keys/claude", "keys/cloud", "keys/github",
+            "keys/chat", "keys/claude", "keys/gcp_service_account", "keys/github_app", "keys/zulip_bot",
             "plugins/common/.claude-plugin/plugin.json", "plugins/common/agents/common.md",
             "plugins/helper/.claude-plugin/plugin.json", "plugins/helper/agent.json", "plugins/helper/agents/helper.md",
             "plugins/helper/skills/backlog/SKILL.md", "plugins/helper/skills/backlog/tools/count",
             "task", "values/PRODUCT_CHANNEL"])
         self.assertEqual(files["keys/claude"], w.keys["agent-helper-claude"])
         self.assertEqual(files["keys/chat"], w.keys["agent-helper-chat"])
-        self.assertEqual(w.logins[files["keys/cloud"].decode()], "agent-helper-run")
-        self.assertEqual(w.github_logins[files["keys/github"].decode()],
+        self.assertEqual(files["keys/zulip_bot"], w.keys["agent-helper-zulip"])
+        self.assertEqual(w.logins[files["keys/gcp_service_account"].decode()], "agent-helper-run")
+        self.assertEqual(w.github_logins[files["keys/github_app"].decode()],
                          {"repositories": ["product"], "permissions": {"issues": "write", "contents": "read"}})
         self.assertEqual((files["values/PRODUCT_CHANNEL"], files["task"]), (b"a, b", b"Daily check"))
 
@@ -97,13 +103,29 @@ class TwoFolders(Case):
 
     def test_an_agent_that_asks_for_less_gets_less(self):
         w = self.world
-        w.agent_json = {"image": "base", "keys": ["claude"], "answer": "artifact"}
+        w.agent_json |= {"identities": {}, "secrets": ["claude"], "image": "tiny"}
         w.write_market()
-        self.ok(w.prepare(w.CONFIG.split("settings:")[0]))
+        self.assertEqual(self.ok(w.prepare(w.CONFIG.split("settings:")[0]))["image"], "tiny")
         self.assertEqual([p for p in self.files(w.container) if not p.startswith("plugins/")], ["keys/claude"])
         self.assertEqual(list(self.files(w.outside)), ["login"])
         self.assertEqual(w.github_logins, {})
         self.assertNotIn("agent-helper-run", w.logins.values())
+
+    def test_another_agents_settings_are_not_used(self):
+        w = self.world
+        others = """  other:
+    values: { PRODUCT_OTHERS: "marked-others", PRODUCT_CHANNEL: "marked-others" }
+"""
+        for config in (w.CONFIG + others, w.CONFIG.replace("settings:\n", "settings:\n" + others)):
+            with self.subTest(config=config):
+                n = len(list(w.folder.iterdir()))
+                self.ok(w.prepare(config, container=w.folder / f"c{n}", outside=w.folder / f"o{n}"))
+                values = {k: v for k, v in self.files(w.container).items() if k.startswith("values/")}
+                self.assertEqual(values, {"values/PRODUCT_CHANNEL": b"a, b"})
+        # And an agent without settings gets nothing from the one that has them.
+        w.write_market(agent_json={"identities": {}, "secrets": ["claude"]})
+        self.ok(w.prepare(w.CONFIG.split("  helper:")[0] + others, container=w.folder / "c", outside=w.folder / "o"))
+        self.assertEqual([p for p in self.files(w.container) if not p.startswith("plugins/")], ["keys/claude"])
 
     def test_folders_that_are_not_two_empty_ones_are_refused(self):
         w = self.world
@@ -121,24 +143,162 @@ class TwoFolders(Case):
         self.assertEqual((w.folder / "real/mine").read_text(), "keep")
         self.assertEqual(w.requests, [])
 
-    def test_a_cancelled_run_leaves_nothing(self):
+    def test_a_folder_that_was_open_to_others_is_closed(self):
         w = self.world
-        fake = w.scripts / "stores/slow"
-        fake.write_text("#!/bin/sh\nif [ $1 = login ]; then echo x >\"$STORE_FOLDER/login\"; else exec sleep 20; fi\n")
-        fake.chmod(0o755)
-        for sent in (signal.SIGTERM, signal.SIGINT):
-            (w.folder / "config.yml").write_text("agents: main\nstore: { kind: slow }\nsettings: { helper: { github_app: x } }\n")
-            run = subprocess.Popen([str(w.scripts / "prepare"), "--agent=helper", "--config", str(w.folder / "config.yml"),
-                                    "--container", str(w.folder / "in"), "--outside", str(w.folder / "out"), "--repository=example/product"],
-                                   env={"PATH": os.environ["PATH"]}, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            until = time.monotonic() + 30
-            while not (w.folder / "in/keys").exists() and time.monotonic() < until:
-                time.sleep(0.02)
-            self.assertTrue((w.folder / "out/login").exists() and (w.folder / "in/plugins/common").exists())
-            run.send_signal(sent)
-            run.communicate(timeout=30)
-            self.assertNotEqual(run.returncode, 0)
-            self.assertEqual([*(w.folder / "in").iterdir(), *(w.folder / "out").iterdir()], [])
+        for name in ("in", "out"):
+            (w.folder / name).mkdir()
+            (w.folder / name).chmod(0o755)
+        self.ok(w.prepare(container=w.folder / "in", outside=w.folder / "out"))
+        self.assertEqual([(w.folder / name).stat().st_mode & 0o777 for name in ("in", "out")], [0o700, 0o700])
+
+
+class HoweverItEnds(Case):
+    """Nothing more is fetched, nothing fetched stays, and nothing that was started runs on."""
+
+    def setUp(self):
+        super().setUp()
+        self.token = f"30.{random.randrange(10**9)}"  # marks the store's own process
+        store = self.world.scripts / "stores/slow"
+        store.write_text(f"""#!/bin/sh
+echo "$2" >>{self.world.folder}/asked
+case "$1 $2" in
+"login ") echo x >"$STORE_FOLDER/login" ;;
+"read agent-helper-chat") sleep {self.token}; echo late ;;
+*) echo marked ;;
+esac
+""")
+        store.chmod(0o755)
+        self.config = "agents: main\nstore: { kind: slow }\n"
+
+    def start(self, wrap=None, until="keys/claude", config=None):
+        """`prepare`, as a step's own command or under a shell, when it is in the middle of its work."""
+        w = self.world
+        command, env = w.command(config or self.config)
+        if wrap:
+            script = w.folder / "step.sh"
+            script.write_text(wrap.replace("PREPARE", shlex.join(command)) + "\necho went on\n")
+            command = ["bash", "-e", str(script)]
+        run = subprocess.Popen(command, env=env, cwd=w.folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (run.kill(), run.communicate()))
+        self.wait(lambda: (w.container / until).exists() if isinstance(until, str) else until())
+        return run
+
+    def wait(self, true, seconds=20):
+        end = time.monotonic() + seconds
+        while not true():
+            self.assertLess(time.monotonic(), end, "it did not come")
+            time.sleep(0.01)
+
+    def processes(self, *words):
+        """{process: its command} of those that name this test's folder, services or store."""
+        found = {}
+        for at in Path("/proc").glob("[0-9]*/cmdline"):
+            try:
+                line = at.read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+            except OSError:
+                continue
+            if any(word in line for word in words or (str(self.world.folder), self.world.address, self.token)):
+                found[int(at.parent.name)] = line
+        return found
+
+    def nothing_stays(self, seconds=2.0):
+        w = self.world
+        folders = (w.container, w.outside)
+        self.wait(lambda: not self.processes(), seconds)
+        self.assertEqual([str(p) for folder in folders for p in folder.iterdir()], [])
+        asked = (w.folder / "asked").read_text()
+        time.sleep(0.3)
+        self.assertEqual([str(p) for folder in folders for p in folder.iterdir()], [])
+        self.assertEqual((w.folder / "asked").read_text(), asked)
+
+    def test_as_github_cancels_a_step(self):
+        # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation
+        # SIGINT to the step's shell, SIGTERM 7.5 seconds later. The slow key takes 30.
+        run = self.start("PREPARE")
+        run.send_signal(signal.SIGINT)
+        time.sleep(7.5)
+        run.send_signal(signal.SIGTERM)
+        self.nothing_stays()
+        self.assertNotIn("went on", run.communicate(timeout=10)[0])
+
+    def test_whichever_process_gets_the_signal(self):
+        for wrap in ("PREPARE", "exec PREPARE", "bash -c 'PREPARE; true'", "(PREPARE; true); true", "timeout 60 PREPARE"):
+            for sent in (signal.SIGTERM, signal.SIGKILL, signal.SIGHUP):
+                with self.subTest(wrap=wrap, sent=sent.name):
+                    run = self.start(wrap)
+                    run.send_signal(sent)
+                    self.nothing_stays()
+                    run.communicate(timeout=10)
+
+    def test_a_signal_to_prepare_itself(self):
+        for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+            with self.subTest(sent=sent.name):
+                run = self.start()
+                run.send_signal(sent)
+                out, said = run.communicate(timeout=10)
+                self.assertEqual((run.returncode, out, said), (128 + sent, "", "prepare: cancelled, and both folders are empty\n"))
+                self.nothing_stays(0.5)
+
+    def test_any_of_its_processes_is_killed(self):
+        for n in range(3):
+            with self.subTest(process=n):
+                run = self.start()
+                own = sorted(p for p, line in self.processes(str(self.world.scripts / "prepare")).items())
+                self.assertEqual(len(own), 3, "the keeper, the watcher and the worker")
+                os.kill(own[n], signal.SIGKILL)
+                # Without its watcher it can go on, and still ends as it should.
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    run.wait(1)
+                run.send_signal(signal.SIGTERM)
+                run.communicate(timeout=20)
+                self.nothing_stays()
+
+    def test_more_signals_do_not_break_off_the_clean_up(self):
+        w = self.world
+        for sent in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            with self.subTest(sent=sent.name):
+                run = self.start()
+                for n in range(3000):  # so that emptying the folder takes a while
+                    (w.outside / f"f{n}").write_text("x")
+                count = 0
+                while run.poll() is None:
+                    run.send_signal(sent)
+                    count += 1
+                    time.sleep(0.001)
+                self.assertGreater(count, 3)
+                run.communicate()
+                self.nothing_stays(0.5)
+
+    def test_git_leaves_no_process_with_the_marketplaces_key(self):
+        w = self.world
+        w.market_hangs = True
+        config = "agents_key: marketplace\n" + self.config
+
+        def asking():
+            return self.processes(w.address)
+        for sent in (signal.SIGTERM, signal.SIGINT, signal.SIGKILL):
+            with self.subTest(sent=sent.name):
+                run = self.start(until=asking, config=config)
+                run.send_signal(sent)
+                run.communicate(timeout=10)
+                self.nothing_stays()
+        with self.subTest("git takes too long"):
+            file = w.scripts / "lib/plugins.py"
+            text = file.read_text()
+            self.assertEqual(text.count("timeout=300"), 1)
+            file.write_text(text.replace("timeout=300", "timeout=1"))
+            self.stopped(w.prepare(config), "no plugin")
+            self.nothing_stays(0.5)
+
+    def test_nobody_is_there_to_hear_that_it_worked(self):
+        w = self.world
+        command, env = w.command()
+        read, write = os.pipe()
+        os.close(read)
+        run = subprocess.run(command, env=env, cwd=w.folder, stdout=write, stderr=subprocess.PIPE, timeout=60)
+        os.close(write)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual([*w.container.iterdir(), *w.outside.iterdir()], [])
 
 
 class OnlyItsOwn(Case):
@@ -201,8 +361,27 @@ class GitHubLogin(Case):
         self.world.keys["agent-helper-github-app"] = b"marked-not-a-key"
         self.stopped(self.world.prepare(), "no key", "cannot sign")
 
-    def test_without_the_apps_id(self):
-        self.stopped(self.world.prepare(self.world.CONFIG.replace("github_app: Iv1.example", "")), "no plugin", "github_app is missing")
+    def test_without_the_apps_id_or_the_owners(self):
+        w = self.world
+        self.stopped(w.prepare(app=None), "no key", "--github-app and --owner-id are needed")
+        self.stopped(w.prepare(environment={"GITHUB_REPOSITORY_OWNER_ID": None}), "no key", "--github-app and --owner-id are needed")
+        for app in HOSTILE:
+            with self.subTest(app=app):
+                self.stopped(w.prepare(app=app), "no key", "not a client id")
+        for owner in ("x", "-1", "4242\n", "1e3", "\u0664"):
+            with self.subTest(owner=owner):
+                self.stopped(w.prepare(environment={"GITHUB_REPOSITORY_OWNER_ID": owner}), "no key", "must be a number")
+        # An agent without that identity needs neither.
+        w.write_market(agent_json={"identities": {}})
+        self.ok(w.prepare(app=None, environment={"GITHUB_REPOSITORY_OWNER_ID": None}))
+
+    def test_an_installation_of_another_owner_is_not_used(self):
+        w = self.world
+        for owner in (4243, "4242", None, True):
+            with self.subTest(owner=owner):
+                w.owner = owner
+                self.stopped(w.prepare(), "no key", "another owner")
+        self.assertEqual(w.github_logins, {})
 
 
 class TheMarketplace(Case):
@@ -238,6 +417,15 @@ class TheMarketplace(Case):
         ran = w.prepare(with_key)
         self.ok(ran)
         self.nothing_said(ran)
+
+    def test_the_marketplaces_key_follows_no_redirect(self):
+        w, other = self.world, World()
+        self.addCleanup(other.close)
+        w.marketplace_key = "marked-marketplace-key"
+        w.keys["agent-helper-marketplace"] = b"marked-marketplace-key"
+        w.market_moved = other.address
+        self.stopped(w.prepare("agents_key: marketplace\n" + w.CONFIG), "no plugin", "could not be read at main")
+        self.assertEqual(other.requests, [])
 
     def test_a_plugin_that_is_not_there_or_not_whole(self):
         w = self.world
@@ -280,12 +468,22 @@ class TheMarketplace(Case):
 
         def tree(*entries):
             return store("tree", b"".join(f"{m} {n}\0".encode() + bytes.fromhex(oid) for m, n, oid in entries))
-        blob = store("blob", b"{}")
+        blob, asks = store("blob", b"{}"), store("blob", json.dumps(w.agent_json).encode())
         manifest = ("40000", ".claude-plugin", tree(("100644", "plugin.json", blob)))
-        climbing = tree(("40000", "..", tree(("40000", "..", tree(("100644", "escaped", blob))))), manifest, ("100644", "agent.json", blob))
-        top = tree(("40000", "plugins", tree(("40000", "common", tree(manifest)), ("40000", "helper", climbing))))
-        w.git("update-ref", "refs/tags/climb", w.git("commit-tree", top, "-m", "x"))
-        self.stopped(w.prepare(w.CONFIG.replace("agents: main", "agents: climb")), "no plugin")
+        for name, inside in (("..", tree(("40000", "..", tree(("100644", "escaped", blob))))), (".", tree(("100644", "escaped", blob)))):
+            with self.subTest(name=name):
+                helper = tree(("40000", name, inside), manifest, ("100644", "agent.json", asks))
+                top = tree(("40000", "plugins", tree(("40000", "common", tree(manifest)), ("40000", "helper", helper))))
+                w.git("update-ref", "refs/tags/climb", w.git("commit-tree", top, "-m", "x"))
+                # A plugin that is whole but for this. git refuses the tree when it is fetched...
+                self.stopped(w.prepare(w.CONFIG.replace("agents: main", "agents: climb")), "no plugin", "could not be read at climb")
+                # ...and if it did not, the file's name is refused.
+                market = Marketplace.__new__(Marketplace)
+                market.folder = w.market
+                market.tree = {"plugins/helper/.claude-plugin/plugin.json": ("100644", blob), f"plugins/helper/{name}/escaped": ("100644", blob)}
+                with self.assertRaises(Stop) as stop:
+                    market.write_plugin("helper", w.folder / f"plugin{len(name)}")
+                self.assertIn("plain names", str(stop.exception))
         self.assertEqual(list(w.folder.rglob("escaped")), [])
 
 
@@ -295,6 +493,16 @@ class FilesAreData(Case):
             with self.subTest(name=name):
                 self.stopped(self.world.prepare(agent=name), "no plugin", "not a name an agent can have")
         self.assertEqual(self.world.requests, [])
+
+    def test_a_command_line_that_is_wrong(self):
+        w = self.world
+        command, env = w.command()
+        for wrong in ([command[0], "--agent", "-x", *command[2:]], [command[0], "--agent", *command[2:]], command[:-3], [*command, "$(touch canary)"],
+                      [*command, "--marked"], command[:1]):
+            with self.subTest(arguments=wrong[1:]):
+                ran = subprocess.run(wrong, env=env, cwd=w.folder, capture_output=True, text=True, timeout=60)
+                self.stopped(ran, "no plugin", "the command line")
+                self.assertNotIn("marked", ran.stderr)
 
     def test_a_task_and_a_value_arrive_as_they_were_written(self):
         w = self.world
@@ -307,7 +515,7 @@ class FilesAreData(Case):
 
     def test_every_other_config_value(self):
         w = self.world
-        for field in ("agents: main", "kind: gcp", "project: example-agents", f'provider: "{PROVIDER}"', "github_app: Iv1.example", "cloud_login: true"):
+        for field in ("agents: main", "kind: gcp", "project: example-agents", f'provider: "{PROVIDER}"'):
             for text in HOSTILE:
                 with self.subTest(field=field, text=text):
                     self.stopped(w.prepare(w.CONFIG.replace(field, f"{field.split(':')[0]}: {json.dumps(text)}")),
@@ -324,33 +532,58 @@ class FilesAreData(Case):
     def test_the_definition(self):
         w = self.world
         # Whole runs for what could reach a path or a program, and one for each way to be refused.
-        bad = [{"keys": [text]} for text in HOSTILE] + [{"$(touch canary)": 1}, {"google": True}, "{", {"answer": "review"}]
+        bad = [{"secrets": [text]} for text in HOSTILE] + [{"$(touch canary)": 1}, {"keys": []}, "{", {"result": "artifact"}, {"id": "other"},
+                                                             {"identities": {"slack_bot": {}}}]
         for change in bad:
             with self.subTest(change=str(change)[:80]):
                 w.write_market(agent_json=change)
                 self.stopped(w.prepare(), "no plugin", "agent.json")
 
     def test_every_field_of_the_definition(self):
-        good = {"image": "base", "keys": ["claude"], "github": {"issues": "write"}, "answer": "artifact"}
-        self.assertEqual(tuple(settings.read_definition(json.dumps(good).encode(), "market")), tuple(good.values()))
-        bad = [{"image": x} for x in (*HOSTILE, 1, None)] + [{"answer": x} for x in (*HOSTILE, "review", None)]
-        bad += [{"keys": x} for x in (*[[text] for text in HOSTILE], "claude", None, [1], [["claude"]], ["claude", "claude"])]
-        bad += [{"keys": ["claude", x]} for x in ("github-app", "github", "cloud", "market")]
-        bad += [{"github": x} for x in ({}, None, [], {"issues": "admin"}, {"issues": True}, {"issues": ["read"]}, {"$(x)": "read"}, {"../x": "read"})]
-        bad += [{"google": True}, {"$(touch canary)": 1}, {"": 1}]
+        good = {"id": "helper", "identities": {"github_app": {"issues": "write"}, "gcp_service_account": {}, "zulip_bot": {}},
+                "secrets": ["claude"], "result": "github_workflow_artifact"}
+
+        def read(text):
+            return definition.read(text.encode("utf-8", "surrogateescape"), "helper", "market")
+        self.assertEqual(read(json.dumps(good)), (good["identities"], ["claude"], "github_workflow_artifact", "shokobo-agent"))
+        self.assertEqual(read(json.dumps(good | {"identities": {}, "secrets": [], "image": "web"})), ({}, [], "github_workflow_artifact", "web"))
+        bad = [{"image": x} for x in (*HOSTILE, 1, None)]
+        bad += [{"result": x} for x in (*HOSTILE, "artifact", "github_pull_request_review", None, ["github_workflow_artifact"], {})]
+        bad += [{"id": x} for x in (*HOSTILE, "other", "Helper", "helper ", None, 1)]
+        bad += [{"secrets": x} for x in (*[[text] for text in HOSTILE], "claude", None, [1], [["claude"]], ["claude", "claude"])]
+        bad += [{"secrets": ["claude", x]} for x in ("github-app", "zulip", "market")]
+        bad += [{"identities": x} for x in ([], None, "github_app", ["github_app"], {"google": {}}, {"$(touch canary)": {}}, {"": {}})]
+        bad += [{"identities": {"github_app": x}} for x in (
+            {}, None, [], {"issues": "admin"}, {"issues": True}, {"issues": ["read"]}, {"$(x)": "read"}, {"../x": "read"})]
+        bad += [{"identities": {kind: x}} for kind in ("gcp_service_account", "zulip_bot") for x in (None, [], True, {"role": "owner"}, "")]
+        bad += [{"keys": []}, {"$(touch canary)": 1}, {"": 1}]
         bad = [json.dumps(good | change) for change in bad]
-        bad += ["", "[]", "{", "null", "[" * 100_000, '{"image": "base", "image": "web", "keys": [], "answer": "artifact"}', "\udcff",
-                *[json.dumps({k: v for k, v in good.items() if k != gone}) for gone in ("image", "keys", "answer")]]
+        bad += ["", "[]", "{", "null", "[" * 100_000, json.dumps(good)[:-1] + ', "id": "helper"}', "\udcff",
+                *[json.dumps({k: v for k, v in good.items() if k != gone}) for gone in good]]
         for text in bad:
             with self.subTest(text=text[:80]), self.assertRaises(Stop) as stop:
-                settings.read_definition(text.encode("utf-8", "surrogateescape"), "market")
+                read(text)
             self.assertEqual(stop.exception.reason, "no plugin")
 
     def test_the_key_that_reads_the_marketplace_is_never_given(self):
         w = self.world
         w.keys["agent-helper-marketplace"] = b"marked-marketplace-key"
-        w.write_market(agent_json={"keys": ["marketplace"]})
-        self.stopped(w.prepare("agents_key: marketplace\n" + w.CONFIG), "no plugin", "marketplace never goes to an agent")
+        w.write_market(agent_json={"secrets": ["marketplace"]})
+        self.stopped(w.prepare("agents_key: marketplace\n" + w.CONFIG), "no plugin", "marketplace is not given this way")
+
+
+    def test_no_private_key_is_given_whatever_its_name(self):
+        w = self.world
+        key = w.app_file.read_bytes()
+        for value in (key, b"\n  " + key, json.dumps({"key": key.decode()}).encode(), base64.b64encode(key), base64.encodebytes(key)):
+            for name in ("github-app-reviewer", "reviewer", "chat"):
+                with self.subTest(name=name, value=value[:12]):
+                    w.keys[f"agent-helper-{name}"] = value
+                    w.write_market(agent_json={"secrets": ["claude", name]})
+                    self.stopped(w.prepare(), "no plugin", f"{name} is a private key")
+        w.keys["agent-helper-chat"], w.keys["agent-helper-zulip"] = b"marked-chat", key
+        w.write_market()
+        self.stopped(w.prepare(), "no plugin", "zulip_bot is a private key")
 
 
 class NothingIsSaid(Case):
@@ -388,23 +621,38 @@ class NothingIsSaid(Case):
 
 
 class AnotherStore(Case):
+    def put(self, script):
+        store = self.world.scripts / "stores/folder"
+        store.write_text("#!/bin/sh\n" + script)
+        store.chmod(0o755)
+
+    def test_gets_only_what_it_needs_of_the_jobs_environment(self):
+        w = self.world
+        self.put(f"env >{w.folder}/env; exit 1\n")
+        self.stopped(w.prepare("agents: main\nstore: { kind: folder, at: here }\n", environment={"SOMETHING_ELSE": "marked-something-else"}), "no key")
+        names = {line.split("=")[0] for line in (w.folder / "env").read_text().splitlines()} - {"PWD", "SHLVL", "_", "OLDPWD"}
+        self.assertEqual(names, {"PATH", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "STORE_FOLDER", "STORE_AGENT", "STORE_SETTINGS"})
+
+    def test_that_gives_no_login_for_the_agents_work(self):
+        self.put("[ $1 = login ] || echo x\n")
+        self.stopped(self.world.prepare("agents: main\nstore: { kind: folder }\n"),
+                     "no key", "no login for gcp_service_account")
+
     def test_takes_googles_place_without_a_change_elsewhere(self):
         w = self.world
         store = w.scripts / "stores/folder"
-        store.write_text("#!/bin/sh\nif [ $1 = login ]; then [ -z \"$2\" ] || printf cloud; else printf \"value of $2\"; fi\n")
+        store.write_text("#!/bin/sh\nif [ $1 = login ]; then [ -z \"$2\" ] || printf own; else printf \"value of $2\"; fi\n")
         store.chmod(0o755)
-        w.write_market(agent_json={"keys": ["claude"]})
-        w.agent_json.pop("github")
-        w.write_market(agent_json={"keys": ["claude"]})
-        self.ok(w.prepare("agents: main\nstore: { kind: folder, at: anywhere }\nsettings: { helper: { cloud_login: true } }\n"))
-        self.assertEqual({k: v for k, v in self.files(w.container).items() if k.startswith("keys/")},
-                         {"keys/claude": b"value of agent-helper-claude", "keys/cloud": b"cloud"})
+        w.write_market(agent_json={"identities": {"zulip_bot": {}, "gcp_service_account": {}}, "secrets": ["claude"]})
+        self.ok(w.prepare("agents: main\nstore: { kind: folder, at: anywhere }\n"))
+        self.assertEqual({k: v for k, v in self.files(w.container).items() if k.startswith("keys/")}, {
+            "keys/claude": b"value of agent-helper-claude", "keys/zulip_bot": b"value of agent-helper-zulip", "keys/gcp_service_account": b"own"})
         self.assertFalse([path for _, path, _ in w.requests if not path.startswith("/shokobo/")])
 
-    def test_google_is_named_in_one_file(self):
+    def test_google_is_called_in_one_file(self):
         named = [str(p.relative_to(ROOT)) for folder in ("lib", "stores") for p in (ROOT / "scripts" / folder).rglob("*")
-                 if p.is_file() and p.suffix != ".pyc" and "google" in p.read_text().lower()]
-        self.assertEqual((named, "google" in (ROOT / "scripts/prepare").read_text().lower()), (["scripts/stores/gcp"], False))
+                 if p.is_file() and p.suffix != ".pyc" and "googleapis" in p.read_text().lower()]
+        self.assertEqual((named, "googleapis" in (ROOT / "scripts/prepare").read_text().lower()), (["scripts/stores/gcp"], False))
 
     def test_a_kind_that_is_not_there(self):
         self.stopped(self.world.prepare(self.world.CONFIG.replace("kind: gcp", "kind: aws")), "no plugin", "no store of this kind")

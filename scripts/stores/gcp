@@ -1,9 +1,9 @@
 #!/usr/bin/env -S python3 -I
 """Google as the store of keys. The only file here that knows Google; README.md, "Another store".
 
-  gcp login           signs in as the agent's own account, which reads its keys
-  gcp login --cloud   the same, and prints a login of its second account, for its work
-  gcp read NAME       prints the key NAME
+  gcp login                       signs in as the account that reads the agent's keys
+  gcp login gcp_service_account   the same, and prints a login of the agent's own account, for its work
+  gcp read NAME                   prints the key NAME
 
 From the environment: STORE_FOLDER, where the first login is kept; STORE_AGENT; STORE_SETTINGS, the
 fields of `store` in the product's file, as JSON; and what GitHub gives a job that may ask for a
@@ -54,7 +54,7 @@ def login_as(account, login):
                         {"scope": [SCOPE], "lifetime": "3600s"}), "accessToken", what)
 
 
-def sign_in(agent, project, provider, kept, cloud):
+def sign_in(agent, project, provider, kept, own):
     what = "Google's trust in this workflow"
     run = text_of(call(what, "POST", STS, body={
         "audience": f"//iam.googleapis.com/{provider}",
@@ -66,7 +66,7 @@ def sign_in(agent, project, provider, kept, cloud):
     }), "access_token", what)
     login = login_as(f"agent-{agent}@{project}.iam.gserviceaccount.com", run)
     kept.write_text(login)
-    if cloud:
+    if own:
         sys.stdout.write(login_as(f"agent-{agent}-run@{project}.iam.gserviceaccount.com", login))
 
 
@@ -84,12 +84,12 @@ def main(args):
     os.umask(0o077)
     try:
         agent, kept = os.environ["STORE_AGENT"], Path(os.environ["STORE_FOLDER"]) / "login"
-        if args in (["login"], ["login", "--cloud"]) and NAME.fullmatch(agent):
-            sign_in(agent, **settings(), kept=kept, cloud=len(args) == 2)
+        if args in (["login"], ["login", "gcp_service_account"]) and NAME.fullmatch(agent):
+            sign_in(agent, **settings(), kept=kept, own=len(args) == 2)
         elif len(args) == 2 and args[0] == "read" and NAME.fullmatch(args[1]):
             read(args[1], settings()["project"], kept)
         else:
-            raise Refused("use: login, login --cloud, or read NAME")
+            raise Refused("this store knows login, login gcp_service_account, and read NAME")
         sys.stdout.flush()
         return 0
     except Refused as e:

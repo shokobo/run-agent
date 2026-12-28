@@ -1,19 +1,20 @@
 #!/usr/bin/env -S python3 -I
 """Prepares one agent's run: fills one folder for its container, and one that stays outside it.
 
-  prepare --agent NAME --config FILE --container FOLDER --outside FOLDER [--repository OWNER/NAME]
+  prepare --agent NAME --config FILE --container FOLDER --outside FOLDER
+          [--github-app CLIENT_ID] [--repository OWNER/NAME] [--owner-id NUMBER]
 
 The task, if any, is in the environment as AGENT_TASK. Both folders are new or empty, and should be in
-memory. Exit 0: filled; prints image=, answer= and marketplace=, one a line. Otherwise both are empty
-again, it prints reason=no key or reason=no plugin, and says more on the error output. README.md has
-the rest.
+memory. Exit 0: filled; prints image=, result= and marketplace=, one a line. Otherwise both are empty
+again, it prints reason=no key or reason=no plugin, and says more on the error output; a cancelled run
+gives no reason. README.md has the rest.
 """
 import argparse
+import base64
+import contextlib
 import json
 import os
 import re
-import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -22,11 +23,14 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "lib"))
-import github  # noqa: E402
+import definition  # noqa: E402
+import guard  # noqa: E402
 import settings  # noqa: E402
 from common import NAME, NO_KEY, NO_PLUGIN, Stop  # noqa: E402
+from identities import KINDS, Run  # noqa: E402
 from plugins import COMMON, Marketplace  # noqa: E402
 
+APP = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 REPOSITORY = re.compile(r"[A-Za-z0-9_-]+/(?!\.{1,2}$)[A-Za-z0-9._-]+")
 
 
@@ -52,8 +56,8 @@ class Store:
             raise Stop(NO_KEY, said[:300] or "the store's script failed")
         return ran.stdout
 
-    def login(self, cloud):
-        return self.run("login", *(["--cloud"] if cloud else []))
+    def login(self, *identity):
+        return self.run("login", *identity)
 
     def read(self, key):
         value = self.run("read", f"agent-{self.agent}-{key}")
@@ -62,10 +66,21 @@ class Store:
         return value
 
 
-def prepare(agent, config_file, repository, task, container, outside):
-    config = settings.load_config(config_file, agent)
+def is_private_key(value):
+    """A GitHub app's key among them, whatever its name in the store. GitHub gives it out in this
+    form; it is found inside other text too, and in base64."""
+    try:
+        decoded = base64.b64decode(b"".join(value.split()), validate=True)
+    except ValueError:
+        decoded = b""
+    return any(b"PRIVATE KEY-----" in text for text in (value, decoded))
+
+
+def prepare(args, task, container, outside):
+    agent = args.agent
+    config = settings.load_config(args.config, agent)
     store = Store(config, agent, outside)
-    cloud = store.login(config.cloud_login)
+    store.login()
     marketplace_key = store.read(config.marketplace_key) if config.marketplace_key else None
 
     plugins, keys = container / "plugins", container / "keys"
@@ -75,32 +90,31 @@ def prepare(agent, config_file, repository, task, container, outside):
         for name in (COMMON, agent):
             marketplace.write_plugin(name, plugins / name)
     try:
-        asked = (plugins / agent / "agent.json").read_bytes()
+        defined = (plugins / agent / definition.FILE).read_bytes()
     except OSError:
-        raise Stop(NO_PLUGIN, f"the plugin {agent} has no agent.json") from None
-    wants = settings.read_definition(asked, config.marketplace_key)
-    if wants.github and not config.github_app:
-        raise Stop(NO_PLUGIN, f"{settings.CONFIG}, settings.{agent}: github_app is missing, and agent.json asks for a GitHub login")
+        raise Stop(NO_PLUGIN, f"the plugin {agent} has no {definition.FILE}") from None
+    wants = definition.read(defined, agent, config.marketplace_key)
 
-    keys.mkdir()
-    for key in wants.keys:
-        (keys / key).write_bytes(store.read(key))
-    if config.cloud_login:
-        if not cloud.strip():
-            raise Stop(NO_KEY, "the store gave no login for the agent's work")
-        (keys / "cloud").write_bytes(cloud)
     if config.values:
         (container / "values").mkdir()
         for name, value in config.values.items():
             (container / "values" / name).write_text(value, encoding="utf-8")
     if task:
         (container / "task").write_bytes(os.fsencode(task))
-    # Last, so that no login is left alive at GitHub when something else stops the run.
-    if wants.github:
-        app_key = outside / settings.OUTSIDE_KEY
-        app_key.write_bytes(store.read(settings.OUTSIDE_KEY))
-        (keys / "github").write_text(github.login(config.github_app, app_key, repository, wants.github))
-    return {"image": wants.image, "answer": wants.answer, "marketplace": marketplace.commit}
+
+    keys.mkdir()
+
+    def give(name, value):
+        if is_private_key(value):
+            raise Stop(NO_PLUGIN, f"{name} is a private key, and none goes into a container")
+        (keys / name).write_bytes(value)
+    for secret in wants.secrets:
+        give(secret, store.read(secret))
+    run = Run(store, args.github_app, args.repository, args.owner_id, outside)
+    for kind in KINDS:
+        if kind in wants.identities:
+            give(kind, KINDS[kind].login(run, wants.identities[kind]))
+    return {"image": wants.image, "result": wants.result, "marketplace": marketplace.commit}
 
 
 def open_folders(*paths):
@@ -122,46 +136,54 @@ def open_folders(*paths):
     return folders
 
 
-def empty(folder):
-    for entry in folder.iterdir():
-        if entry.is_dir() and not entry.is_symlink():
-            shutil.rmtree(entry)
-        else:
-            entry.unlink()
+class Parser(argparse.ArgumentParser):
+    def error(self, _):  # argparse would repeat what was typed and end with 2
+        raise Stop(NO_PLUGIN, "the command line is not in the form that --help shows")
 
 
-def main():
-    ap = argparse.ArgumentParser(prog="prepare", description="Fill the two folders of one agent's run.")
+def read_arguments():
+    ap = Parser(prog="prepare", description="Fill the two folders of one agent's run.")
     ap.add_argument("--agent", required=True)
     ap.add_argument("--config", required=True, help="the product's .agents/config.yml")
     ap.add_argument("--container", required=True, help="the folder for the container")
     ap.add_argument("--outside", required=True, help="the folder that stays outside it")
     ap.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""), help="OWNER/NAME, for the GitHub login")
+    ap.add_argument("--owner-id", default=os.environ.get("GITHUB_REPOSITORY_OWNER_ID") or None, help="the number of its owner")
+    ap.add_argument("--github-app", help="the client id of the agent's GitHub app, if its definition has that identity")
     args = ap.parse_args()
+    # `<agent>-run` is the name of an agent's second account.
+    if not NAME.fullmatch(args.agent) or len(args.agent) > 20 or args.agent.endswith("-run") or args.agent == COMMON:
+        raise Stop(NO_PLUGIN, "--agent is not a name an agent can have")
+    if not REPOSITORY.fullmatch(args.repository):
+        raise Stop(NO_KEY, "--repository must be OWNER/NAME")
+    if args.owner_id is not None:
+        if not re.fullmatch("[0-9]{1,18}", args.owner_id):
+            raise Stop(NO_KEY, "--owner-id must be a number")
+        args.owner_id = int(args.owner_id)
+    if args.github_app is not None and not APP.fullmatch(args.github_app):
+        raise Stop(NO_KEY, "--github-app is not a client id")
+    return args
+
+
+def tell(out):
+    print("".join(f"{k}={v}\n" for k, v in out.items()), end="", flush=True)
+
+
+def main():
     os.umask(0o077)
-    # A cancelled run ends here too, and leaves nothing.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    folders, done = [], False
     try:
-        agent = args.agent
-        # `<agent>-run` is the name of an agent's second account.
-        if not NAME.fullmatch(agent) or len(agent) > 20 or agent.endswith("-run") or agent == COMMON:
-            raise Stop(NO_PLUGIN, "--agent is not a name an agent can have")
-        if not REPOSITORY.fullmatch(args.repository):
-            raise Stop(NO_KEY, "--repository must be OWNER/NAME")
+        args = read_arguments()
         folders = open_folders(args.container, args.outside)
-        out = prepare(agent, args.config, args.repository, os.environ.get("AGENT_TASK"), *folders)
-        print("".join(f"{k}={v}\n" for k, v in out.items()), end="", flush=True)
-        done = True
+        guard.run(lambda: prepare(args, os.environ.get("AGENT_TASK"), *folders), folders, tell)
         return 0
     except Stop as e:
         reason, text = e.reason, str(e)
+    except guard.Cancelled as e:
+        with contextlib.suppress(OSError):  # whoever read this may be gone
+            print("prepare: cancelled, and both folders are empty", file=sys.stderr)
+        return 128 + e.signal if e.signal else 1
     except Exception as e:  # noqa: BLE001 - its own text could repeat a key
         reason, text = NO_KEY, f"unexpected {type(e).__name__}"
-    finally:
-        if not done:
-            for folder in folders:
-                empty(folder)
     print(f"reason={reason}")
     print(f"prepare: {reason}: {text}", file=sys.stderr)
     return 1

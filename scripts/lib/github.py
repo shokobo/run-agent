@@ -1,4 +1,4 @@
-"""A GitHub login for one agent: one repository, the rights in agent.json, one hour."""
+"""A GitHub login for one agent: one repository, the rights in its definition, one hour."""
 import base64
 import contextlib
 import json
@@ -41,14 +41,18 @@ def exactly(made, repository, rights):
             and [str(name).lower() for name in names] == [repository.lower()])
 
 
-def login(app, key_file, repository, rights):
+def login(app, key_file, repository, owner, rights):
     signed = app_login(app, key_file)
     try:
         what = "the GitHub app's place in the repository"
-        installation = call(what, "GET", f"{API}/repos/{repository}/installation", signed, headers=HEADERS).get("id")
-        if type(installation) is not int:
+        # Asked for by the repository: anyone may install a public app, so there can be others.
+        place = call(what, "GET", f"{API}/repos/{repository}/installation", signed, headers=HEADERS)
+        installation, account = place.get("id"), place.get("account")
+        if type(installation) is not int or not isinstance(account, dict):
             raise Refused(f"{what}: no usable answer")
-        what = "a GitHub login with agent.json's rights"
+        if account.get("id") != owner:
+            raise Refused(f"{what}: it belongs to another owner than the repository of this run")
+        what = "a GitHub login with the definition's rights"
         made = call(what, "POST", f"{API}/app/installations/{installation}/access_tokens", signed,
                     {"repositories": [repository.split("/")[1]], "permissions": rights}, HEADERS)
         token = text_of(made, "token", what)
