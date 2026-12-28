@@ -13,6 +13,7 @@ here: the same attempt where nothing forbids it, which must succeed.
 import contextlib
 import importlib.machinery
 import importlib.util
+import ipaddress
 import json
 import os
 import pathlib
@@ -66,7 +67,7 @@ def until(what, seconds=60):
 class Started:
     """A run of the script that goes on beside the test."""
 
-    def __init__(self, test, task, *more, image="stand-in", keys=None, limit=60, script=(str(SCRIPT),), env=None, **options):
+    def __init__(self, test, task, *more, image="stand-in", keys=None, limit=60, script=(str(SCRIPT),), env=None, stdout=None, **options):
         self.dir = pathlib.Path(tempfile.mkdtemp(prefix="run-agent-test-"))
         self.memory = pathlib.Path(tempfile.mkdtemp(prefix="run-agent-test-", dir="/dev/shm"))
         test.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
@@ -84,7 +85,7 @@ class Started:
                  "out": self.out, "time-limit": limit, "image": HERE / f"run-agent-{image}" if isinstance(image, str) else image, **options}
         self.command = [*script, *(f"--{k}={v}" for k, v in given.items() if v is not None), *more]
         self.log = open(self.dir / "log", "w+")
-        self.process = subprocess.Popen(self.command, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True,
+        self.process = subprocess.Popen(self.command, stdout=stdout or self.log, stderr=subprocess.STDOUT, start_new_session=True,
                                         env={**os.environ, **(env or {})})
         test.addCleanup(self.stop)
 
@@ -107,7 +108,7 @@ class Started:
         return until(find)
 
     def end(self):
-        self.code = self.process.wait(timeout=600)
+        self.code = self.process.wait(timeout=240)
         return self
 
     def read(self, name):
@@ -124,6 +125,7 @@ class Case(unittest.TestCase):
     def answered(self, run):
         self.assertEqual(run.code, 0, run.logged)
         self.assertIsNone(run.read("reason"))
+        self.quiet(run)
         return run.read("answer.md")
 
     def failed(self, run, reason, detail=""):
@@ -132,6 +134,16 @@ class Case(unittest.TestCase):
         self.assertIsNone(run.read("answer.md"))
         self.assertIn(detail, run.read("reason"))
         self.assertIn(f"run-container: {reason}: ", run.logged)
+        self.quiet(run)
+
+    def quiet(self, run):
+        """The log is a few lines of the script's own words, whatever the agent did."""
+        for line in run.logged.splitlines():
+            self.assertRegex(line, "^run-container: (" + "|".join([
+                "preparing the image", "the containers and their network are named run-agent-[0-9a-f]{12}",
+                "the agent has started, with [0-9]+ seconds", "the agent has answered after [0-9]+ seconds",
+                "cancelled; nothing is left", "(" + "|".join(rc.EXIT) + "): [A-Za-z0-9 .,;:'()/_=-]*"]) + ")$")
+        self.assertLessEqual(run.logged.count("\n"), 5, run.logged)
 
     def nothing_left(self, run, names=()):
         self.assertFalse(run.keys.exists(), "the keys are still there")
@@ -209,8 +221,7 @@ class Image(Case):
                 fi
                 exec {shutil.which('docker')} "$@"\n""")
             wrapper.chmod(0o755)
-            node = next(line.split()[1] for line in (rc.BASE / "Dockerfile").read_text().split("\n") if line.startswith("FROM"))
-            docker("tag", node, "run-agent-test-other")
+            docker("tag", rc.Run(None).build(rc.BASE)[0], "run-agent-test-other")
             self.addCleanup(docker, "rmi", "run-agent-test-other")
             run = Started(self, "sleep 3; echo the stand-in", env={"PATH": f"{tmp}:{os.environ['PATH']}"})
             used = docker("inspect", "--format", "{{.Image}}", run.agent())
@@ -277,6 +288,23 @@ class Container(Case):
         self.assertEqual(self.answered(self.run_agent(count, processes=500)), "all\n")
         self.assertEqual(self.answered(self.run_agent(count, processes=100)), "Resource temporarily unavailable, at under 100: True\n")
 
+    def test_a_docker_that_cannot_hold_the_limits_is_refused(self):
+        for change, why in (("MemoryLimit=False", "MemoryLimit"), ("SwapLimit=False", "SwapLimit"), ("PidsLimit=False", "PidsLimit"),
+                            ("SecurityOptions=['name=rootless']", "seccomp"), ("SecurityOptions=None", "seccomp"),
+                            ("SecurityOptions=['name=seccomp,profile=unconfined']", "seccomp")):
+            with self.subTest(change), tempfile.TemporaryDirectory(prefix="run-agent-test-") as tmp:
+                wrapper = pathlib.Path(tmp, "docker")
+                wrapper.write_text(f"""#!{sys.executable}
+import json, os, subprocess, sys
+real = {shutil.which('docker')!r}
+if sys.argv[1] != "info":
+    os.execv(real, ["docker", *sys.argv[1:]])
+print(json.dumps({{**json.loads(subprocess.check_output([real, *sys.argv[1:]])), **dict({change})}}))\n""")
+                wrapper.chmod(0o755)
+                run = self.run_agent("true", env={"PATH": f"{tmp}:{os.environ['PATH']}"})
+                self.failed(run, rc.CRASH, why)
+                self.assertNotIn("preparing", run.logged)
+
     def test_a_checkout_closed_to_others_is_opened_to_the_agent_only(self):
         run = Started(self, "cat file folder/file", script=("bash", "-c", 'sleep 1; exec "$0" "$@"', str(SCRIPT)))
         (run.checkout / "folder").mkdir()
@@ -308,7 +336,7 @@ class Container(Case):
 
 class Keys(Case):
     def test_they_reach_the_agent_and_are_nowhere_else(self):
-        settings = f"[api]\nemail=a@example.com\nkey={MARK}-2\n"
+        settings = f"[api]\nemail=a@example.com\nkey=other-{MARK}\n"
         run = Started(self, """
             sleep 4
             [ "$(cat /run/agent/keys/claude)" = "$CLAUDE_CODE_OAUTH_TOKEN" ] && echo same; echo "[${ANTHROPIC_API_KEY-}]"
@@ -348,8 +376,57 @@ class Keys(Case):
             self.assertNotIn(MARK, text, place)
         self.assertEqual(said.split("\n"), [
             "same", "[]", "tmpfs", "tmpfs", "tmpfs", "/a-volume",  # the last from the test's own image
-            "[key claude removed]", "[key zulip_bot removed]", "[key zulip_bot removed]", "(1, 1)", "dumped False", ""])
+            "(key claude removed)", "[api]", "email=a@example.com", "key=(key zulip_bot removed)", "key=(key zulip_bot removed)", "(1, 1)", "dumped False", ""])
         self.nothing_left(run, [name])
+
+    def test_no_piece_of_one_is_in_the_answer_the_reason_or_the_log(self):
+        """However it is cut or wrapped, from 12 characters on."""
+        base, _ = rc.Run(None).build(rc.BASE)
+        made = docker("run", "--rm", "--network", "none", base, "openssl", "genpkey", "-quiet", "-algorithm", "RSA")
+        body = "".join(line for line in made.splitlines() if "-----" not in line)
+        self.assertGreater(len(body), 1000)
+        account = json.dumps({"private_key": made}, indent=2)
+        keys = {"claude": MARK, "gcp_service_account": account}
+
+        def clean(text, whole):
+            for n in range(len(whole) - 11):
+                self.assertNotIn(whole[n:n + 12], text)
+        run = self.run_agent("""
+            jq -r .private_key /run/agent/keys/gcp_service_account | tee /tmp/key
+            grep -v PRIVATE /tmp/key | tr -d '\\n' | fold -w 76; echo; cut -c1-20 /run/agent/keys/claude; cat /run/agent/keys/gcp_service_account
+            echo an ordinary sentence""", keys=keys)
+        said = self.answered(run)
+        clean(said, body)
+        self.assertNotIn(account, said)
+        clean(said, MARK)
+        self.assertIn("(key gcp_service_account removed)", said)
+        self.assertIn("an ordinary sentence\n", said)
+        # The reason keeps the last 600 characters of the last 64 KiB. Neither cut may leave a shorter piece.
+        for sign, after in (("-", 0), ("-", 5), ("-", 580), ("-", 592), ("-", 610), (" ", 65516), (" ", 65528), (" ", 65536)):
+            with self.subTest(sign=sign, after=after):
+                run = self.run_agent(f"cat /run/agent/keys/claude >&2; head -c {after} /dev/zero | tr '\\0' '{sign}' >&2; exit 1", keys=keys)
+                self.failed(run, rc.CRASH)
+                clean(run.read("reason") + run.logged, MARK)
+                self.assertNotIn(MARK[-8:], run.read("reason"))
+
+    def test_a_crash_of_the_script_stores_none(self):
+        """Whatever the machine's settings: here with no limit on core dumps."""
+        run = Started(self, "sleep 60", script=("bash", "-c", 'ulimit -S -c "$(ulimit -H -c)"; exec "$0" "$@"', str(SCRIPT)))
+        run.agent()
+        time.sleep(1)
+        self.assertEqual(pathlib.Path(f"/proc/{run.process.pid}/environ").stat().st_uid, 0, "it counts as not to be dumped")
+        pids = [run.process.pid, *map(int, subprocess.run(["pgrep", "-P", str(run.process.pid)], capture_output=True, text=True).stdout.split())]
+        self.assertGreater(len(pids), 2, "the script and its docker clients")
+        for pid in pids:
+            self.assertRegex(pathlib.Path(f"/proc/{pid}/limits").read_text(), r"Max core file size +1 +1 ")
+        os.kill(run.process.pid, signal.SIGABRT)
+        _, status = os.waitpid(run.process.pid, 0)
+        run.process.returncode = -signal.SIGABRT
+        self.assertTrue(os.WIFSIGNALED(status))
+        self.assertFalse(os.WCOREDUMP(status))
+        name = re.search("named (run-agent-[0-9a-f]+)", run.logged)[1]
+        until(lambda: docker("ps", "--all", "--quiet", "--filter", f"name={name}") == "", 15)
+        docker("network", "rm", name)
 
     def test_nothing_the_agent_writes_reaches_the_disk(self):
         base, _ = rc.Run(None).build(rc.BASE)
@@ -547,6 +624,41 @@ sys.exit(rc.main())"""
         run.end()
         self.assertEqual(within, {**dict.fromkeys(without, "refused"), "a public address": "open", "a public page": "open"})
 
+    def test_each_range_that_is_not_public_is_closed(self):
+        """One server with an address in each. 0.0.0.0/8, 127.0.0.0/8 and 224.0.0.0/3 are not tried: no
+        network can have an address there. 169.254.0.0/16 is tried with the metadata address."""
+        ranges = [ipaddress.ip_network(n) for n in """10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24
+            192.88.99.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24""".split()]
+        server, plain, tcp, nets = f"{self.me}-ranges", f"{self.me}-ranges-plain", {}, []
+        self.addCleanup(lambda: [docker("network", "rm", net, check=False) for net in nets])
+        self.addCleanup(lambda: [docker("rm", "--force", name, check=False) for name in (server, plain)])
+        docker("create", "--name", server, "--user", "0", self.base, "python3", "-c", SERVER)
+        docker("create", "--name", plain, "--cap-drop", "ALL", self.base, "sleep", "300")
+        for n, whole in enumerate(ranges):
+            net = f"{self.me}-range-{n}"
+            for part in (0.6, 0.7, 0.8, 0.3):  # another place if this machine uses the first
+                first = int(whole.network_address) + (int(whole.num_addresses * part) & ~15)
+                if subprocess.run(["docker", "network", "create", "--subnet", f"{ipaddress.ip_address(first)}/28", net],
+                                  capture_output=True).returncode == 0:
+                    break
+            nets.append(net)
+            tcp[str(whole)] = (4, str(ipaddress.ip_address(first + 10)), 80)
+            docker("network", "connect", "--ip", tcp[str(whole)][1], net, server)
+            docker("network", "connect", net, plain)
+        docker("start", server, plain)
+        time.sleep(2)
+        probe = ["python3", "-c", PROBE, json.dumps(tcp), "{}"]
+        everywhere = {**dict.fromkeys(tcp, "open"), "a public page": "open"}
+        self.assertEqual(json.loads(docker("exec", plain, *probe)), everywhere)
+        run = Started(self, "until [ -e /tmp/go ]; do sleep 0.1; done; echo done")
+        name = run.agent()
+        for net in nets:
+            docker("network", "connect", net, name + "-wall")
+        within = json.loads(docker("exec", name, *probe))
+        docker("exec", name, "touch", "/tmp/go")
+        self.answered(run.end())
+        self.assertEqual(within, {**everywhere, **dict.fromkeys(tcp, "refused")})
+
     def test_the_session_itself_is_behind_the_wall(self):
         """The same from a command of the agent's session, on the run's own network only, with the real
         metadata address."""
@@ -624,6 +736,11 @@ class Reasons(Case):
             manifest.parent.mkdir()
             manifest.write_text('{ "name": "x", ')
             self.failed(self.run_agent("true", plugin=tmp), rc.NO_PLUGIN, "not a JSON object")
+            manifest.write_text('{ "name": "x" }')
+            for link, target in (("folder", "/etc"), ("file", "/etc/hostname")):
+                pathlib.Path(tmp, link).symlink_to(target)
+                self.failed(self.run_agent("true", plugin=tmp), rc.NO_PLUGIN, "link")
+                pathlib.Path(tmp, link).unlink()
             manifest.write_text('{ "name": 5 }')  # only Claude Code itself can tell
             self.failed(self.run_agent("stand-in: answer", image="real-claude", plugin=tmp), rc.NO_PLUGIN, "Claude Code")
 
@@ -636,7 +753,7 @@ class Reasons(Case):
         self.assertLess(time.monotonic() - began, 40)
 
     def test_crash(self):
-        self.failed(self.run_agent("echo what went wrong >&2; exit 3"), rc.CRASH, "exit code 3: what went wrong")
+        self.failed(self.run_agent("echo what went wrong >&2; exit 3"), rc.CRASH, "exit code 3\nIt said: what went wrong")
         self.failed(self.run_agent("kill -9 $PPID; sleep 5"), rc.CRASH)
         run = self.run_agent("true", env={"DOCKER_HOST": "unix:///nonexistent"})
         self.failed(run, rc.CRASH, "Cannot connect to the Docker daemon")
@@ -645,10 +762,135 @@ class Reasons(Case):
     def test_ended_without_an_answer(self):
         self.failed(self.run_agent("stand-in: nothing", image="real-claude"), rc.NO_ANSWER)
 
-    def test_what_the_agent_prints_is_no_command_to_the_log(self):
-        run = self.run_agent("printf '\\n::error::x\\r\\n::set-output name=a::b\\n' >&2; exit 1")
-        self.failed(run, rc.CRASH, "::error::x")
-        self.assertFalse([line for line in run.logged.split("\n") if line and not line.startswith("run-container: ")])
+
+# Writes to Claude Code's own output, as an agent can: it is the same user.
+FORGE = "import json, os, sys, time; out = open(f'/proc/{os.getppid()}/fd/1', 'wb', 0)\n"
+
+
+class Hostile(Case):
+    """An agent that writes whatever it likes where the script reads."""
+
+    def forge(self, code, *args, then="sleep 30", **options):
+        return Started(self, f"python3 - $PPID <<'END'\n{FORGE.replace('os.getppid()', 'sys.argv[1]')}{code}\nEND\n{then}", *args, **options)
+
+    def test_nothing_of_it_is_a_command_to_who_reads_the_log(self):
+        words = ["##[set-output name=reason]owned", "x ##[add-matcher]/etc/hostname", "::error::owned", "\n::set-output name=a::owned",
+                 "##vso[task.setvariable]owned", "\x1b]0;owned\x07", "%0A::warning::owned"]
+        code = f"""
+for word in {words!r}:
+    out.write(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "name": word}}]}}}}).encode() + b"\\n")
+    out.write(b"\\n" + word.encode() + b"\\n")
+    print(word, file=sys.stderr)
+out.write(json.dumps({{"type": "result", "is_error": True, "api_error_status": STATUS, "result": " ".join({words!r})}}).encode() + b"\\n")
+"""
+        for status, reason in ((401, rc.NO_KEY), (429, rc.USAGE_LIMIT), (500, rc.CRASH)):
+            run = self.forge(code.replace("STATUS", str(status)), then="exit 1").end()
+            self.failed(run, reason, "owned")
+            self.assertNotIn("owned", run.logged)
+            self.assertNotRegex(run.read("reason"), r"##|\[|%|(?m:^::)")
+        run = self.forge(code.replace('"is_error": True', '"is_error": False').replace("STATUS", "None"), then="exit 1").end()
+        self.failed(run, rc.CRASH, "owned")
+        self.assertNotIn("owned", run.logged)
+
+    def memory(self, run):
+        """The most memory that the script and its docker clients had, in MB."""
+        most = 0
+        while run.process.poll() is None:
+            total = 0
+            for status in pathlib.Path("/proc").glob("[0-9]*/status"):
+                with contextlib.suppress(OSError, ValueError, StopIteration):
+                    lines = dict(line.split(":", 1) for line in status.read_text().splitlines())
+                    if str(run.process.pid) in (lines["Pid"].strip(), lines["PPid"].strip()):
+                        total += int(lines.get("VmRSS", "0").split()[0])  # none: it has ended
+            most = max(most, total // 1024)
+            time.sleep(0.1)
+        return most
+
+    FLOODS = {
+        "results that grow when parsed": 'line = b\'{"type": "result", "result": [\' + b"[0]," * 250000 + b"0]}\\n"',
+        "one endless line": 'line = b"x" * 1000000',
+        "many events": 'line = json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use"}]}}).encode() + b"\\n"\nline *= 5000',
+        "many first events": 'line = b\'{"type": "system", "subtype": "init", "x": [\' + b"[0]," * 250000 + b"\\n"',
+    }
+
+    def test_a_flood_costs_little_and_ends_in_time(self):
+        for name, line in self.FLOODS.items():
+            with self.subTest(name):
+                run = self.forge(f"{line}\nwhile True: out.write(line)", limit=8, memory="512m")
+                self.assertLess(self.memory(run), 200)
+                self.failed(run.end(), rc.TIME_LIMIT)
+                self.assertLess(len(run.logged), 1000)
+
+    def test_little_is_kept_of_a_line_without_end(self):
+        events, tail, most = rc.Events(), rc.Tail(), 0
+        for _ in range(500):  # 32 MB
+            events.take(b"x" * 65536)
+            tail.take(b"x" * 65536)
+            most = max(most, sys.getsizeof(events.line), sys.getsizeof(tail.kept))
+        self.assertLess(most, 3 << 20)
+        events.take(b'\n{"type": "result", "result": "found"}')
+        self.assertEqual(events.result()["result"], "found", "what comes after it is read")
+
+    def test_a_flood_of_errors_costs_little(self):
+        run = Started(self, "yes 'an error' >&2", limit=6)
+        self.assertLess(self.memory(run), 200)
+        self.failed(run.end(), rc.TIME_LIMIT)
+
+    def test_a_cancel_is_heard_in_a_flood(self):
+        for name, line in self.FLOODS.items():
+            with self.subTest(name):
+                run = self.forge(f"{line}\nwhile True: out.write(line)")
+                run.agent()
+                time.sleep(3)
+                began = time.monotonic()
+                run.process.send_signal(signal.SIGTERM)
+                self.assertEqual(run.end().code, 128 + signal.SIGTERM)
+                self.assertLess(time.monotonic() - began, 5, "GitHub gives a cancelled step 7.5 seconds")
+
+    def test_a_log_that_nobody_reads_holds_nothing_up(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        os.set_blocking(writer, False)
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                os.write(writer, b"x" * 4096)
+        os.set_blocking(writer, True)
+        run = self.forge(f"{self.FLOODS['many events']}\nwhile True: out.write(line)", limit=6, stdout=writer)
+        os.close(writer)
+        self.assertEqual(run.end().code, rc.EXIT[rc.TIME_LIMIT])
+        self.assertEqual(run.read("reason").split("\n")[0], rc.TIME_LIMIT)
+
+    def test_a_log_that_is_closed_changes_nothing(self):
+        reader, writer = os.pipe()
+        os.close(reader)
+        run = Started(self, "echo done", stdout=writer)
+        os.close(writer)
+        self.assertEqual((run.end().code, run.read("answer.md")), (0, "done\n"))
+
+    def test_whatever_the_result_is_there_is_an_answer_or_a_reason(self):
+        odd = ["\ud800", "\0", "\u202e", [], {}, 5, None, True, [["x"]], "x" * 100000, float("inf")]
+        for value in odd:
+            for field in ("result", "is_error", "api_error_status", "api_error_type", "subtype", "type"):
+                for code in (0, 1, 137):
+                    events = rc.Events()
+                    events.take(json.dumps({"type": "result", "result": "x", field: value}).encode())
+                    try:
+                        text = rc.Run.verdict(code, events, "")
+                        self.assertIsInstance(text, str)
+                    except rc.Failed as e:
+                        self.assertIn(e.reason, rc.EXIT)
+                        rc.plain(rc.Keys({"claude": b"x"}).out_of(e.said)).encode("ascii")
+            events = rc.Events()
+            events.take(json.dumps(value).encode() + b"\n")
+            self.assertIsNone(events.result())
+        code = """out.write(json.dumps({"type": "result", "is_error": ERROR, "result": chr(0xd800) + "odd"}).encode() + b"\\n")
+os.kill(int(sys.argv[1]), 9)"""
+        run = self.forge(code.replace("ERROR", "True")).end()
+        self.failed(run, rc.CRASH, "odd")
+
+    def test_a_result_larger_than_the_limit(self):
+        self.failed(self.run_agent("head -c 1100000 /dev/zero | tr '\\0' x"), rc.NO_ANSWER, "larger than 1,048,576 bytes")
+        self.assertEqual(len(self.answered(self.run_agent("head -c 1000000 /dev/zero | tr '\\0' x"))), 1000000)
 
 
 class NothingLeft(Case):

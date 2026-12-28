@@ -41,25 +41,32 @@ The agent finds each key in `/run/agent/keys/<name>`, such as `github_app`, `gcp
 | 2 | (no file) | Called wrongly. Nothing was started, and the keys were not touched |
 | 130, 143 | (no file) | Cancelled |
 
-The log has no text of the agent's, only the names of the tools it uses and, on a failure, the last error, on one line.
+**The log** is at most a few lines, all of them the script's own words. Nothing from inside the container is in it, so an agent cannot give a command to what reads the log, as GitHub's runner does. A log that nobody reads is not waited for.
+
+**`reason`** has three lines at most: the reason, the script's detail, and after `It said:` up to 600 characters of the last error from inside, on that one line, with any sign but the plainest replaced by `?`.
+
+**`answer.md`** is the agent's own text, unchanged but for keys. Do not print it to a log.
 
 ## What holds
 
 1. **The agent has no rights:** not root, no capability, `no-new-privileges`, Docker's seccomp profile, no Docker socket, limits on memory and processes. A Docker that cannot hold these limits is refused. Claude Code itself asks nothing before it uses a tool: the container is the wall.
 2. **Nothing it writes reaches the disk.** The image and the checkout are read-only, the rest is memory that is never swapped, and a crash is not handed to the machine's crash handler. An image of your own with a `VOLUME` breaks this.
-3. **Keys go in through a pipe.** They are in no argument, environment setting, image or log that Docker keeps. In `answer.md` and in the log, a key is replaced by its name.
+3. **Keys go in through a pipe.** They are in no argument, environment setting, image or log that Docker keeps. In `answer.md` and `reason`, a key is replaced by its name, and so is any piece of its secret part from 12 characters on. A long word with a digit from a key file counts as secret too, so a name or an address from there can be missing from an answer.
 4. **The network is closed before the agent's container is made.** A second container holds the network and refuses, in one step or not at all, every address that is not public, every address of this machine and all of IPv6. Names are asked through Docker's resolver. Nothing from outside can open a port of the agent.
 5. **The end of the script is the end of the agent.** The second container stops when the script does, however that ends, and the agent's processes stop with it.
-6. **Nothing is left** after success, a failure, the time limit or a cancel: no container, network, volume or key. A cancel takes about a second. Images stay.
+6. **Nothing is left** after success, a failure, the time limit or a cancel: no container, network, volume or key. A cancel takes about a second, also while the agent prints without end. Images stay.
 7. **A run uses the image it built,** by the id that `docker build` returned. Docker's cache decides by the files' content whether there is anything to build.
+8. **What the agent prints costs the script little.** It reads in small steps and keeps at most a few lines of 1 MB each. A last message in a longer line is not read: that is "ended without an answer".
+9. **A crash of the script stores no key.** The script and the docker clients that it starts are kept out of core dumps, whatever the machine's settings. Where the limit on core dumps is 0 and cannot be raised to 1, and crashes go to a program, the script refuses to start: with 0, the kernel would still hand the memory over.
 
 ## What does not
 
 - **The agent can send out what it can read:** all public addresses are open to it, and so are names. It can also write a key in another form (encoded, or in parts), which is then not recognised in the answer.
+- **Building `--image` is not behind these walls.** Its `RUN` lines run as root in an ordinary build container, on Docker's normal network: they reach the internet, this machine and what is around it. They get no key. Give only a Dockerfile that you would run yourself, never one that an agent or a stranger can change.
 - **A flaw in the kernel** is not stopped by a container.
 - **A key that was given can be misused** as long as it is valid.
 - **When the script is killed outright** (SIGKILL), its network stays, empty: `docker network ls --filter label=run-agent`.
-- **The memory of the script and of Docker** holds the keys for a moment or for the run. Whether that may be swapped is the machine's setting.
+- **The memory of the script and of Docker** holds the keys for a moment or for the run. Whether that may be swapped, and what a crash of Docker's own service stores, are the machine's settings.
 - **A port that your router forwards** to this machine is at the router's public address, which this machine does not know as its own.
 - **An address this machine gets during a run** is not closed if it is public.
 
@@ -73,4 +80,4 @@ The log has no text of the agent's, only the names of the tools it uses and, on 
 python3 -m unittest discover -s tests/container -v
 ```
 
-They take about six minutes, need no key, and run on the Docker that `docker` reaches. What they make is named `run-agent-...` and removed, but for three images. They open one connection each to this machine, its router, the metadata address and example.com.
+They take about seven minutes, need no key, and run on the Docker that `docker` reaches. What they make is named `run-agent-...` and removed, but for three images. They open one connection each to this machine, its router, the metadata address and example.com.
