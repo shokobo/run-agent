@@ -1,0 +1,335 @@
+#!/usr/bin/env -S python3 -I
+"""Makes what an agent's definition names real, with the person who owns it. README.md has the rest.
+
+  agent setup NAME --repository OWNER/NAME [--check]
+
+Makes the agent's own GitHub app by that person's clicks, and proves with GitHub's answers that it is
+what the definition says. Run again, it does only what is missing. --check opens and changes nothing.
+Exit 0: all is right. 1: something differs or is missing. 2: it stopped. It says what to do next.
+"""
+import argparse
+import contextlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from pathlib import Path
+from typing import NamedTuple
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "lib"))
+import definition  # noqa: E402
+import settings  # noqa: E402
+from app import MENU, ORGANIZATION, SITE, App, field  # noqa: E402
+from browser import Manifest, show  # noqa: E402
+from common import NO_KEY, REPOSITORY, Refused, Stop  # noqa: E402
+from plugins import Marketplace  # noqa: E402
+
+WAIT = 15 * 60  # seconds for a person's click
+EVERY = 5  # seconds between two looks at GitHub
+EVERY_PUBLIC = 30  # without a login GitHub answers 60 times an hour
+TRIES = 12  # looks at an app made a moment ago, which may take a while to show
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+AGAIN = "Run the same command again: it goes on from here."
+
+
+class Product(NamedTuple):
+    name: str
+    number: int
+    owner: str
+    owner_number: int
+    others: dict  # the person's other accounts, by number
+    others_known: bool
+
+
+def say(*lines):
+    print(*lines, sep="\n", flush=True)
+
+
+# --- The product, read with the person's own login ----------------------------------------------------
+
+def gh(what, path, accept="application/vnd.github+json"):
+    """Only ever reads."""
+    try:
+        ran = subprocess.run(["gh", "api", "--hostname", "github.com", "--method", "GET", "-H", f"Accept: {accept}", path],
+                             stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Stop(NO_KEY, "gh, GitHub's command line, could not be run. Install it, and sign in with: gh auth login") from None
+    if ran.returncode:
+        raise Refused(f"{what}: your login of gh cannot read it")
+    return ran.stdout
+
+
+def gh_json(what, path, form=dict):
+    try:
+        answer = json.loads(gh(what, path))
+    except ValueError:
+        answer = None
+    if not isinstance(answer, form):
+        raise Refused(f"{what}: no usable answer")
+    return answer
+
+
+def person():
+    """The number and name of whose login gh has. An app's login gets no answer here, or is a Bot."""
+    what = "who you are on GitHub"
+    try:
+        user = gh_json(what, "user")
+        if user.get("type") != "User":
+            raise Refused("")
+        return field(user, "id", int, what), field(user, "login", str, what)
+    except Refused:
+        raise Stop(NO_KEY, "gh has no login of a person here. Look at: gh auth status. If GH_TOKEN or GITHUB_TOKEN is set, unset it") from None
+
+
+def other_accounts(me):
+    """The accounts on which this person could have installed the app by mistake, and whether that is all."""
+    found, what = dict([me]), "your organizations"
+    try:
+        for row in gh_json(what, "user/memberships/orgs?state=active&per_page=100", list):
+            if row["role"] == "admin":
+                found[field(row["organization"], "id", int, what)] = field(row["organization"], "login", str, what)
+        return found, True
+    except (Refused, KeyError, TypeError, AttributeError):  # a login may lack the right to list them
+        return found, False
+
+
+def read_product(repository, agent, me):
+    """The product, its file and the commit it was read at."""
+    what = f"the repository {repository}"
+    found = gh_json(what, f"repos/{repository}")
+    name, owner = field(found, "full_name", str, what), field(found, "owner", dict, what)
+    if not REPOSITORY.fullmatch(name):
+        raise Refused(f"{what}: no usable answer")
+    others, known = other_accounts(me)
+    product = Product(name, field(found, "id", int, what), field(owner, "login", str, what), field(owner, "id", int, what), others, known)
+    commit = field(gh_json(f"{name}, main", f"repos/{name}/commits/main"), "sha", str, what)
+    data = gh(f"{settings.CONFIG} on main of {name}", f"repos/{name}/contents/{settings.CONFIG}?ref={urllib.parse.quote(commit)}",
+              "application/vnd.github.raw+json")
+    return product, settings.read_config(data, agent), commit
+
+
+def read_definition(agent, config):
+    with tempfile.TemporaryDirectory(prefix="agent-", ignore_cleanup_errors=True) as folder:
+        (Path(folder) / "git").mkdir()
+        marketplace = Marketplace(config.version, None, Path(folder) / "git")
+        return definition.read_plugin(marketplace, agent, Path(folder) / "plugin", config.marketplace_key), marketplace.commit
+
+
+# --- The person's steps ---------------------------------------------------------------------------------
+
+class Setup:
+    """Works through what differs. `next` is always what to do if it stops now."""
+
+    def __init__(self, app):
+        self.app, self.next = app, AGAIN
+
+    def look(self):
+        """Asks GitHub for everything and prints a line for each."""
+        found = []
+        for check in self.app.all():
+            found.append(check)
+            say(("ok        " if check.ok else "MISSING   " if check.missing else "DIFFERS   " if check.asked else "NOT READ  ") + check.says,
+                *(f"            {line}" for line in check.differs))
+        if len(found) == 1:
+            say("            The rest cannot be asked before this is right.")
+        return found
+
+    def work(self):
+        app = self.app
+        first = app.key()
+        if first.missing:
+            self.create()
+            self.appear()
+        elif not first.ok and not first.page:
+            return
+        renamed = not app.key().ok
+        if not self.settle(app.key):
+            return
+        if renamed:
+            self.appear()
+        for check, every in ((app.public, EVERY_PUBLIC), (app.app_rights, EVERY), (app.installed, EVERY),
+                             (app.place_rights, EVERY), (app.reaches, EVERY)):
+            if not self.settle(check, every):
+                return
+
+    def create(self):
+        app = self.app
+        self.next = "No key arrived, and nothing was stored. Run the same command again: it starts here again."
+        try:
+            app.open_folder()
+            with Manifest(ORGANIZATION, app.manifest()) as page:
+                say("", "Make the app:", f"  Open: {page.address} (your browser opens it now)",
+                    f"  It leads to {SITE}/organizations/{ORGANIZATION}/settings/apps/new ({MENU} > New GitHub App)",
+                    "  Do:   Click \"Continue to GitHub\". There, leave the name as it is and click \"Create GitHub App\".",
+                    f"  If GitHub says that the name is taken, press Ctrl-C. If {ORGANIZATION} has a private app of that name, delete it there. "
+                    "If not, it is somebody else's: choose another `product`.", f"Waiting, at most {WAIT // 60} minutes.")
+                show(page.address)
+                code = page.wait(WAIT)
+            if code is None:
+                raise Stop(NO_KEY, "GitHub sent nothing in time")
+            self.keep_key(code)
+        finally:
+            app.close_folder()
+
+    def keep_key(self, code):
+        """GitHub gives the key once, so nothing the person presses breaks this off."""
+        app = self.app
+        self.next = (f"If GitHub made the app, delete it: {SITE}/organizations/{ORGANIZATION}/settings/apps ({MENU}), "
+                     "its name, Advanced, \"Delete GitHub App\". Then run the same command again.")
+        before = {s: signal.signal(s, signal.SIG_IGN) for s in SIGNALS}
+        try:
+            app.keep_key(code)
+        except OSError:
+            raise Stop(NO_KEY, f"the key could not be written to {app.key_file}") from None
+        finally:
+            for s, handler in before.items():
+                signal.signal(s, handler)
+        self.next = f"The key is stored. {AGAIN}"
+        say("", f"Received. The key is stored in {app.key_file}")
+
+    def appear(self):
+        """GitHub may need a moment before it shows an app that is new, or its new name."""
+        for n in range(TRIES):
+            key = self.app.key()
+            if key.page or key.ok and self.app.public().ok:
+                return
+            if n < TRIES - 1:
+                time.sleep(EVERY)
+
+    def settle(self, check, every=EVERY):
+        """Opens the page that corrects what differs, and asks GitHub until it is right. Says so when
+        what differs changes. Whether it became right."""
+        shown, end = None, time.monotonic() + WAIT
+        while True:
+            found = check()
+            if found.ok:
+                if shown:
+                    say("  Done.")
+                return True
+            if found.asked and (found.differs, found.page) != shown:
+                if not found.page:
+                    return False
+                self.next = f"The key is stored. {found.differs[0][:1].upper()}{found.differs[0][1:]}. {AGAIN}"
+                say("", "This is not right yet:", *(f"  {line}" for line in found.differs), f"  Open: {found.page.address}",
+                    f"        ({found.page.menu})", f"  Do:   {found.page.do}", f"Waiting, at most {WAIT // 60} minutes.")
+                if shown is None or shown[1].address != found.page.address:
+                    show(found.page.address)
+                shown = (found.differs, found.page)
+            if shown is None or time.monotonic() > end:
+                return False
+            time.sleep(every)
+
+
+def ending(setup, found, product, agent):
+    """The last words, and the exit code."""
+    app = setup.app
+    not_read = [(f"whether the app's webhook is off, and that it has no callback address: {SITE}/organizations/{ORGANIZATION}/settings/apps/"
+                 f"{app.name} ({MENU} > {app.name} > Edit)")]
+    if not product.others_known:
+        not_read.append(f"whether it is installed on an organization of yours: {SITE}/apps/{app.name}/installations/new")
+    if len(found) > 1:
+        say("", "Not read, because GitHub does not say it here. Look yourself:", *(f"  {line}" for line in not_read))
+    wrong = [c for c in found if not c.ok]
+    if not wrong:
+        say("", "GitHub is ready.", f"{agent} does not run yet: its keys, a test run and its schedule are not part of this command yet.")
+        return 0
+    first = wrong[0]
+    say("", f"NOT READY: {len(wrong)} of these {'is' if len(wrong) == 1 else 'are'} not right.",
+        "Next: " + (first.then or (f"{first.page.do} {first.page.address}\n      Or run the command without --check, which opens the page."
+                                   if first.page else "Run the command without --check: it makes the app." if first.missing else AGAIN)))
+    return 1
+
+
+def without_app(app):
+    """The definition names no GitHub app, so there must be none."""
+    page = app.settings_page(app.name, "/advanced", " > Edit > Advanced", "")
+    there = app.seen_by_anyone(app.name)
+    exists, key = there is not None and app.ours(there), os.path.lexists(app.key_file)
+    if not exists and not key:
+        say("Its definition has no github_app, so there is nothing to make on GitHub.")
+        return 0
+    say(f"DIFFERS   its definition has no github_app, but {'the app ' + app.name + ' exists' if exists else 'a key of its app is on this machine'}",
+        f"Next: Delete the app, if it is there, at {page.address} ({page.menu}, \"Delete GitHub App\")"
+        + (f", then the folder {app.folder}, which holds its key." if key else "."))
+    return 1
+
+
+def setup(args, state):
+    if not args.check and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise Stop(NO_KEY, "this needs a terminal and a person. Only --check runs without")
+    me = person()
+    product, config, product_commit = read_product(args.repository, args.agent, me)
+    wants, commit = read_definition(args.agent, config)
+    rights = wants.identities.get("github_app")
+    app = App(config.product, args.agent, rights or {}, product)
+    say(f"{args.agent}, defined in {ORGANIZATION}/agents at {commit[:12]} ({config.version})",
+        f"for {product.name}, {settings.CONFIG} at {product_commit[:12]}", "")
+    if rights is None:
+        return without_app(app)
+    say(f"Its GitHub app: {app.name}, owned by {ORGANIZATION}, installed on {product.name} only, with these rights:",
+        *(f"  {k}: {v}" for k, v in sorted(rights.items())), "")
+    state.setup = Setup(app)
+    found = state.setup.look()
+    if args.check or all(c.ok for c in found):
+        return ending(state.setup, found, product, args.agent)
+    first = found[0]
+    if first.missing:
+        say("", f"Missing: the app {app.name} and its installation on {product.name}.")
+    if not first.missing and not any(c.page for c in found):
+        return ending(state.setup, found, product, args.agent)
+    say("", "Your browser opens a page for each step. Ctrl-C stops at any time.")
+    print("Press Enter to begin. ", end="", flush=True)
+    if not sys.stdin.readline():
+        raise KeyboardInterrupt
+    state.setup.work()
+    say("", "Reading all of it back:")
+    return ending(state.setup, state.setup.look(), product, args.agent)
+
+
+def read_arguments():
+    ap = argparse.ArgumentParser(prog="agent", description="Make what an agent's definition names real.")
+    s = ap.add_subparsers(dest="command", required=True).add_parser("setup", help="make the agent's own GitHub app, and check it")
+    s.add_argument("agent", metavar="NAME", help="the agent: its plugin's folder in the marketplace")
+    s.add_argument("--repository", required=True, metavar="OWNER/NAME", help="the product's repository")
+    s.add_argument("--check", action="store_true", help="open and change nothing, list what differs")
+    args = ap.parse_args()
+    if not definition.is_agent(args.agent):
+        ap.error("NAME is not a name an agent can have")
+    if not REPOSITORY.fullmatch(args.repository):
+        ap.error("--repository must be OWNER/NAME")
+    return args
+
+
+class State:
+    setup = None  # once there is something to go on with
+
+
+def main():
+    os.umask(0o077)
+    args, state = read_arguments(), State()
+    for s in SIGNALS:  # one way to stop, also where the caller had switched a signal off
+        signal.signal(s, signal.default_int_handler)
+    try:
+        return setup(args, state)
+    except KeyboardInterrupt:
+        said = "by Ctrl-C or another signal"
+    except (Stop, Refused) as e:
+        said = str(e)
+    except OSError as e:
+        said = f"a file could not be read or written: {e.strerror}"
+    except Exception as e:  # noqa: BLE001 - its own text could repeat a key
+        said = f"unexpected {type(e).__name__}"
+    with contextlib.suppress(OSError):
+        print(f"\nStopped: {said}.\nNext: {state.setup.next if state.setup else 'Correct this, then run the same command again.'}",
+              file=sys.stderr, flush=True)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

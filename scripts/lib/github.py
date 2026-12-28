@@ -41,6 +41,10 @@ def exactly(made, repository, rights):
             and [str(name).lower() for name in names] == [repository.lower()])
 
 
+def end(token):
+    call("ending the login", "DELETE", f"{API}/installation/token", token, headers=HEADERS)
+
+
 def login(app, key_file, repository, owner, rights):
     signed = app_login(app, key_file)
     try:
@@ -60,6 +64,6 @@ def login(app, key_file, repository, owner, rights):
         raise Stop(NO_KEY, str(e)) from None
     if not exactly(made, repository, rights):
         with contextlib.suppress(Refused):  # then it ends by itself, within the hour
-            call("ending the login", "DELETE", f"{API}/installation/token", token, headers=HEADERS)
+            end(token)
         raise Stop(NO_KEY, "GitHub gave a login with other rights or repositories than asked for; it was not used")
     return token

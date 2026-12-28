@@ -1,0 +1,317 @@
+"""A stand-in for GitHub's API and pages, and for the person who clicks in them.
+
+`answers.json` holds what the real GitHub answered to an app that asked for its own record, its
+installations, a login, the repositories it reaches, and without a valid login; names and numbers are
+replaced. What GitHub answers to the one-time code of a new app is as its documentation says.
+"""
+import copy
+import fcntl
+import html.parser
+import json
+import os
+import re
+import secrets
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import NamedTuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "prepare"))
+from standins import World, mark  # noqa: E402
+
+ANSWERS = json.loads((Path(__file__).parent / "answers.json").read_text())
+CLIENT = "Iv1.example"  # what World takes a signed note from
+ORG, ORG_ID, OWNER_ID, REPO_ID = "shokobo", 900, 4242, 5150
+RIGHTS = {"issues": "write", "contents": "read"}
+FULL = {**RIGHTS, "metadata": "read"}
+
+
+def answer(name, /, **values):
+    return {**copy.deepcopy(ANSWERS[name]), **values}
+
+
+def account(login, number, kind):
+    return answer("app")["owner"] | {"login": login, "id": number, "type": kind}
+
+
+class Result(NamedTuple):
+    code: int
+    text: str
+    opened: list
+
+
+class Form(html.parser.HTMLParser):
+    def __init__(self, page):
+        super().__init__()
+        self.fields = {}
+        self.feed(page)
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "form":
+            self.method, self.action = attrs["method"], attrs["action"]
+        if tag == "input":
+            self.fields[attrs["name"]] = attrs["value"]
+
+
+class Site(World):
+    def __init__(self):
+        self.app, self.is_public, self.places, self.codes = None, True, [], {}
+        self.strangers_apps, self.fails, self.lag = {}, {}, 0
+        self.other_secrets, self.pages_seen, self.new_owner = [], [], (ORG, ORG_ID, "Organization")
+        self.me = {"login": "example", "id": OWNER_ID, "type": "User"}
+        self.owner_kind = "User"
+        self.memberships = [(ORG, ORG_ID, "admin"), ("others-org", 901, "member")]
+        self.product_config = World.CONFIG
+        super().__init__()
+        self.home = self.folder / "home"
+        self.home.mkdir()
+        self.key = self.home / ".config/example-agents/helper/app.pem"
+        self.agent_json["identities"] = {"github_app": dict(RIGHTS)}
+        self.write_market()
+
+    def _scripts(self):
+        super()._scripts()
+        self.times()
+
+    def times(self, wait=20.0):
+        at = self.scripts / "agent"
+        text = at.read_text()
+        for name, value in (("WAIT", wait), ("EVERY", 0.05), ("EVERY_PUBLIC", 0.05), ("TRIES", 5)):
+            text, n = re.subn(rf"^{name} = .*$", f"{name} = {value}", text, flags=re.M)
+            assert n == 1, name
+        at.write_text(text)
+
+    def _shims(self):
+        super()._shims()
+        self.opened = self.folder / "opened"
+        self.opened.touch()
+        self.browser = self.folder / "browser"
+        self.browser.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$1\" >>{self.opened}\n")
+        gh = self.shims / "gh"
+        gh.write_text(f"""#!{sys.executable}
+import json, sys, urllib.request
+assert sys.argv[1:6] == ["api", "--hostname", "github.com", "--method", "GET"], sys.argv
+try:
+    said = json.load(urllib.request.urlopen("{self.address}/gh/" + sys.argv[-1]))
+except Exception:
+    print('{{"message": "no", "status": "403"}}')
+    sys.exit("gh: no (HTTP 403)")
+print(said["raw"] if "raw" in said else json.dumps(said["json"]))
+""")
+        for shim in (self.browser, gh):
+            shim.chmod(0o755)
+
+    # --- What is there
+
+    def make_app(self, name="example-helper", rights=None, **values):
+        owner = account(*self.new_owner)
+        self.app = answer("app", id=31, client_id=CLIENT, slug=name.lower().replace(" ", "-"), name=name, owner=owner,
+                          permissions={"metadata": "read", **(RIGHTS if rights is None else rights)}, **values)
+        return self.app
+
+    def install(self, login="example", number=OWNER_ID, kind="User", rights=None, repositories=(("example/product", REPO_ID),), **values):
+        self.places.append(answer("installation", id=77 + len(self.places), account=account(login, number, kind), target_id=number, target_type=kind,
+                                  permissions=dict(self.app["permissions"] if rights is None else rights), **values) | {"reaches": list(repositories)})
+        return self.places[-1]
+
+    def keep_key(self):
+        self.key.parent.mkdir(parents=True, mode=0o700)
+        self.key.parent.chmod(0o700)
+        self.key.write_bytes(self.app_file.read_bytes())
+        self.key.chmod(0o600)
+        (self.key.parent / "app.json").write_text(json.dumps({"client_id": CLIENT}))
+
+    def finished(self):
+        """All as it should be."""
+        self.make_app()
+        self.install()
+        self.keep_key()
+
+    # --- What the API answers
+
+    def answer(self, method, url, login, body):
+        path = url.path
+        for form, status in self.fails.items():
+            if re.fullmatch(form, f"{method} {path}"):
+                return status, None
+        if path.startswith("/gh/"):
+            return self.gh_answer(path[4:])
+        if m := re.fullmatch(r"/apps/([^/]+)", path):
+            if login:
+                return 400, None
+            if m[1] in self.strangers_apps:
+                return 200, self.strangers_apps[m[1]]
+            if self.app and self.is_public and m[1] == self.app["slug"]:
+                if self.lag:
+                    self.lag -= 1
+                    return 404, None
+                return 200, {k: v for k, v in self.app.items() if k != "installations_count"}
+            return 404, None
+        if m := re.fullmatch(r"/app-manifests/([^/]+)/conversions", path):
+            made = self.codes.pop(m[1], None)
+            return (201, made) if made and method == "POST" else (404, None)
+        if path == "/installation/repositories":
+            if login not in self.github_logins:
+                return 401, None
+            place = self.github_logins[login]
+            rows = [{**answer("repositories")["repositories"][0], "full_name": n, "id": i} for n, i in place["reaches"]]
+            return 200, answer("repositories", total_count=len(rows), repositories=rows[:100])
+        if (method, path) == ("DELETE", "/installation/token"):
+            if self.github_logins.pop(login, None) is None:
+                return 401, None
+            self.ended.append(login)
+            return 204, None
+        if not self.app or not login or not self.is_app(login):
+            return 401, None
+        if path == "/app":
+            return 200, self.app
+        places = [{k: v for k, v in p.items() if k != "reaches"} for p in self.places]
+        if path == "/app/installations":
+            query = urllib.parse.parse_qs(url.query)
+            size, page = int(query["per_page"][0]), int(query["page"][0])
+            return 200, places[(page - 1) * size:page * size]
+        if path == "/repos/example/product/installation":
+            return next(((200, p) for p in places if p["account"] and p["account"]["id"] == OWNER_ID), (404, None))
+        if m := re.fullmatch(r"/app/installations/(\d+)/access_tokens", path):
+            place = next(p for p in self.places if p["id"] == int(m[1]))
+            wants = body["permissions"]
+            if place["suspended_at"] or any(place["permissions"].get(k) not in (v, "write") for k, v in wants.items()):
+                return 403 if place["suspended_at"] else 422, None
+            token = mark("github")
+            self.other_secrets.append(token)
+            self.github_logins[token] = place
+            made = answer("made", token=token, permissions={**wants, "metadata": "read"}, repository_selection=place["repository_selection"])
+            if "repositories" in body:
+                made |= {"repository_selection": "selected", "repositories": [{"full_name": n} for n, _ in place["reaches"] if n.split("/")[1] in body["repositories"]]}
+            return 201, self.change(made)
+        return 404, None
+
+    def gh_answer(self, path):
+        def found(value):
+            return 200, {"json": value}
+        if path == "user" and self.me:
+            return found(self.me)
+        if path == "user/memberships/orgs" and self.memberships is not None:
+            return found([{"role": r, "state": "active", "organization": {"login": n, "id": i}} for n, i, r in self.memberships])
+        if path == "repos/example/product":
+            return found({"id": REPO_ID, "full_name": "example/product", "owner": {"login": "example", "id": OWNER_ID, "type": self.owner_kind}})
+        if path == "repos/example/product/commits/main":
+            return found({"sha": "c0ffee" * 6 + "c0ff"})
+        if path == "repos/example/product/contents/.agents/config.yml":
+            return 200, {"raw": self.product_config}
+        return 403, None
+
+    # --- What the person does on a page
+
+    def click(self, address):
+        """Does what the terminal asks for on that page."""
+        url = urllib.parse.urlsplit(address)
+        if url.hostname == "127.0.0.1":
+            return self.create(address)
+        assert (url.scheme, url.netloc) == ("https", "github.com"), address
+        if m := re.fullmatch(r"/apps/(.+)/installations/new/permissions", url.path):
+            query = urllib.parse.parse_qs(url.query)
+            assert m[1] == self.app["slug"]
+            assert query == {"suggested_target_id": [str(OWNER_ID)], "repository_ids[]": [str(REPO_ID)]}, query
+            return self.install()
+        if m := re.fullmatch(rf"/organizations/{ORG}/settings/apps/([^/]+)(/permissions|/advanced|)", url.path):
+            assert m[1] == self.app["slug"]
+            if m[2] == "/permissions":
+                self.app["permissions"], self.app["events"] = dict(FULL), []
+                for place in self.places:  # GitHub takes a right away at once; a new one waits for a yes
+                    place["permissions"] = {k: FULL[k] if (v, FULL[k]) == ("write", "read") else v for k, v in place["permissions"].items() if k in FULL}
+            elif m[2]:
+                self.is_public = True
+            else:
+                self.app |= {"name": "example-helper", "slug": "example-helper"}
+            return None
+        m = re.fullmatch(r"(?:/organizations/([^/]+))?/settings/installations/(\d+)", url.path)
+        place = next(p for p in self.places if p["id"] == int(m[2]))
+        assert (m[1] or "") == (place["account"]["login"] if place["target_type"] == "Organization" else "")
+        if place["account"]["id"] != OWNER_ID:
+            self.places.remove(place)
+        else:
+            place |= {"permissions": dict(self.app["permissions"]), "suspended_at": None, "repository_selection": "selected",
+                      "reaches": [("example/product", REPO_ID)]}
+        return None
+
+    def read(self, address, host=None):
+        request = urllib.request.Request(address, headers={"Host": host} if host else {})
+        try:
+            with urllib.request.urlopen(request, timeout=10) as page:
+                status, text = page.status, page.read().decode()
+        except urllib.error.HTTPError as e:
+            status, text = e.code, e.read().decode()
+        self.pages_seen.append(text)
+        return status, text
+
+    def create(self, address, name=None, state=None, answers=None):
+        """Our page, GitHub's page, and back again with the one-time code."""
+        status, page = self.read(address)
+        assert status == 200
+        form = Form(page)
+        target = urllib.parse.urlsplit(form.action)
+        assert (form.method, target.netloc, target.path) == ("post", "github.com", f"/organizations/{ORG}/settings/apps/new"), form.action
+        self.manifest = json.loads(form.fields["manifest"])
+        made = self.make_app(name or self.manifest["name"], self.manifest["default_permissions"], description=self.manifest["description"],
+                             external_url=self.manifest["url"], events=self.manifest["default_events"])
+        self.is_public = self.manifest["public"]
+        code = secrets.token_hex(20)
+        others = {"client_secret": mark("client-secret"), "webhook_secret": mark("webhook-secret")}
+        self.other_secrets += [code, *others.values()]
+        self.codes[code] = answers if answers is not None else {**made, **others, "pem": self.app_file.read_text()}
+        state = state if state is not None else urllib.parse.parse_qs(target.query)["state"][0]
+        return self.read(self.manifest["redirect_url"] + "?" + urllib.parse.urlencode({"code": code, "state": state}))
+
+    # --- The command, in a terminal
+
+    def environment(self, **more):
+        return {"PATH": f"{self.shims}:{os.environ['PATH']}", "HOME": str(self.home), "BROWSER": str(self.browser), **more}
+
+    def setup(self, *args, person=None, stop_at=None, sent=signal.SIGINT, enter=True, environment=None, agent="helper", seconds=60):
+        """Runs it to its end in a terminal of its own. `person` gets each address that the browser is
+        given; `stop_at` is the text after which the run gets a signal."""
+        person = person or self.click
+        master, slave = os.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 500, 0, 0))
+        before = len(self.opened.read_text().splitlines())
+        run = subprocess.Popen([str(self.scripts / "agent"), "setup", agent, "--repository", "example/product", *args], cwd=self.folder,
+                               env=self.environment(**(environment or {})), stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        os.close(slave)
+        text, done, end = "", 0, time.monotonic() + seconds
+        try:
+            while True:
+                assert time.monotonic() < end, f"it did not end:\n{text}"
+                if select.select([master], [], [], 0.02)[0]:
+                    try:
+                        text += os.read(master, 65536).decode()
+                    except OSError:  # nobody has the terminal open any more
+                        break
+                if enter and "Press Enter" in text:
+                    os.write(master, b"\n")
+                    enter = False
+                if stop_at and re.search(stop_at, text):
+                    run.send_signal(sent)
+                    stop_at = None
+                opened = self.opened.read_text().splitlines()[before:]
+                while done < len(opened):
+                    done += 1
+                    person(opened[done - 1])
+            code = run.wait(timeout=10)
+        finally:
+            run.kill()
+            run.wait()
+            os.close(master)
+        return Result(code, text.replace("\r\n", "\n"), self.opened.read_text().splitlines()[before:])
+
+    def secret_values(self):
+        return [line for line in self.app_file.read_text().splitlines() if line] + self.other_secrets

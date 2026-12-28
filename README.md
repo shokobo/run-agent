@@ -4,7 +4,7 @@ A GitHub action that starts one agent in a container, and the images it runs in.
 
 `main` changes only when the owner merges a pull request. Issues are switched off, and pull requests are open to collaborators only.
 
-**State:** `scripts/prepare` makes a run ready: logins, keys and plugins. The action itself is not here yet.
+**State:** `scripts/prepare` makes a run ready: logins, keys and plugins. `scripts/agent setup` makes an agent's GitHub app. The action itself is not here yet.
 
 ## Preparing a run
 
@@ -57,6 +57,7 @@ Everything written can be opened by the caller only. On success it prints `image
 ## The product's file, `.agents/config.yml`
 
 ```yaml
+product: example             # your product's short name
 agents: main                 # the version of the marketplace: main, or a tag such as v3
 agents_key: marketplace      # only if the marketplace is private: the key that reads it
 store: { kind: gcp, project: example-agents, provider: "projects/123/locations/global/workloadIdentityPools/agents/providers/github" }
@@ -66,7 +67,8 @@ settings:                    # for each agent, what its plugin takes from the pr
       PRODUCT_CHANNEL: "team updates"
 ```
 
-- `agents` and `store` are required. An unknown field stops the run.
+- `product`, `agents` and `store` are required. An unknown field stops the run.
+- **`product`** begins the names of what belongs to this product's agents, such as the GitHub app `example-helper`. Lower-case words of letters and digits, joined by single hyphens; at most 13 characters. Choose it once: another name means new apps.
 - **`agents`** is the version of the marketplace, `shokobo/agents`.
 - **`agents_key`** names a key with the right to read the marketplace's contents and no other right. It cannot be a key that an agent gets, or one of an identity.
 - **`values`** are what an agent's plugin takes from the product, and never secret. A name starts with `PRODUCT_`, so that a value cannot replace a setting of a program in the container. The plugin's text says which it uses.
@@ -128,10 +130,44 @@ A key is called `agent-<agent>-<key>`, such as `agent-helper-claude`. The privat
 
 It finds the agent's name in `STORE_AGENT`, the other fields of `store` as JSON in `STORE_SETTINGS`, and GitHub's `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`. If it fails, it exits with 1 and says why in one line on the error output, without a secret: that line is shown. It leaves no process behind, and starts none in a session of its own.
 
+## Setting an agent up
+
+`scripts/agent setup` makes the agent's own GitHub app with you, one click after the other, and then asks GitHub whether the app is what the agent's definition says. You need Python 3.10 or later, git, openssl, a browser on the same machine, and `gh` signed in as you, the owner of the product's repository and of the organization `shokobo`. Run it in a terminal, from a fresh copy:
+
+```sh
+d=$(mktemp -d) && gh api repos/shokobo/run-agent/tarball/main | tar -xz -C "$d" --strip-components=1
+"$d"/scripts/agent setup helper --repository example/product
+```
+
+It reads `.agents/config.yml` from the product's `main`, and the definition from the marketplace at the version named there. Then it lists what is missing, and opens a page for each step:
+
+| Page | You do |
+|---|---|
+| One from your own machine, which leads to GitHub's "Create GitHub App" | "Continue to GitHub". Leave the name as it is, "Create GitHub App" |
+| "Install" | Check that only the product's repository is selected, "Install" |
+| When the definition's rights have changed: the app's "Permissions & events", then its installation | Set what the terminal lists, save, then accept it |
+
+**You can stop at any time.** Run the same command again and it goes on with what is missing. When all is right, it opens nothing and changes nothing. `--check` never opens or changes anything, and needs no terminal.
+
+| Exit code | |
+|---|---|
+| 0 | GitHub is ready. Each line that says "ok" was asked of GitHub in this run |
+| 1 | Something is missing or differs |
+| 2 | It stopped: by you, or because something could not be read or made |
+
+After 1 and 2 it says what to do next.
+
+- **The private key** is only in `~/.config/<product>-agents/<agent>/app.pem` (`$XDG_CONFIG_HOME` in place of `~/.config` if it is set), which only you can open. GitHub gives it out once. The app's client secret and webhook secret are thrown away. Beside the key, `app.json` holds the app's client id, which is public.
+- **The app is public,** because the product's repository can belong to another account than `shokobo`. So anyone can see its name and rights, and install it on their own repositories. That gives them nothing of yours. The command passes over such installations.
+- **Your `gh` login only reads.** Every change is a click of yours.
+- **What GitHub's API does not show** is listed as "not read", with the page to look at.
+
+It does not yet store the agent's keys, test it or start its schedule.
+
 ## Tests
 
 ```sh
-python3 -m unittest discover -s tests/prepare
+python3 -m unittest discover -s tests
 ```
 
-They take a minute or two, use stand-ins for Google and GitHub on the same machine, and need no key and no network. One test compares the reader of `.agents/config.yml` with PyYAML and is skipped where that is missing.
+They take a few minutes, use stand-ins for Google and GitHub on the same machine, and need no key and no network. One test compares the reader of `.agents/config.yml` with PyYAML and is skipped where that is missing.

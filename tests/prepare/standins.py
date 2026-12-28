@@ -138,6 +138,7 @@ class World:
 
     CONFIG = f"""\
 # What this product says.
+product: example
 agents: main
 store: {{ kind: gcp, project: {PROJECT}, provider: "{PROVIDER}" }}
 settings:
