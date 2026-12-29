@@ -6,6 +6,7 @@ import urllib.error
 import urllib.request
 
 NO_KEY, NO_PLUGIN = "no key", "no plugin"
+LIFETIME = 3600  # seconds: how long GitHub's logins last, and Google's are asked to
 # An agent's or a key's name. It becomes part of paths, accounts and addresses, so nothing else passes.
 NAME = re.compile(r"(?=.{1,64}$)[a-z][a-z0-9]*(-[a-z0-9]+)*")
 REPOSITORY = re.compile(r"[A-Za-z0-9_-]+/(?!\.{1,2}$)[A-Za-z0-9._-]+")

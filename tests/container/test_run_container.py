@@ -11,6 +11,7 @@ A refusal alone proves little, as what was tried may not work anywhere. So each 
 here: the same attempt where nothing forbids it, which must succeed.
 """
 import contextlib
+import fcntl
 import importlib.machinery
 import importlib.util
 import ipaddress
@@ -142,8 +143,10 @@ class Case(unittest.TestCase):
             self.assertRegex(line, "^run-container: (" + "|".join([
                 "preparing the image", "the containers and their network are named run-agent-[0-9a-f]{12}",
                 "the agent has started, with [0-9]+ seconds", "the agent has answered after [0-9]+ seconds",
-                "cancelled; nothing is left", "(" + "|".join(rc.EXIT) + "): [A-Za-z0-9 .,;:'()/_=-]*"]) + ")$")
-        self.assertLessEqual(run.logged.count("\n"), 5, run.logged)
+                r"the login \w+ has ended and is not renewed yet: [A-Za-z0-9 .,;:'()/_=?-]*", "cancelled; nothing is left", "(" + "|".join(rc.EXIT) + "): [A-Za-z0-9 .,;:'()/_=-]*"]) + ")$")
+        ended = re.findall(r"the login (\w+) has ended", run.logged)
+        self.assertEqual(len(ended), len(set(ended)), "each is named once")
+        self.assertLessEqual(run.logged.count("\n"), 5 + len(ended), run.logged)
 
     def nothing_left(self, run, names=()):
         self.assertFalse(run.keys.exists(), "the keys are still there")
@@ -158,7 +161,10 @@ def images():
 
 
 def setUpModule():
-    global kept
+    """One suite at a time for each user: they share Docker's names, and one test moves them."""
+    global kept, alone
+    alone = open(pathlib.Path(tempfile.gettempdir(), f"run-agent-tests-{os.getuid()}"), "a")
+    fcntl.flock(alone, fcntl.LOCK_EX)
     kept = images()
     _, base = rc.Run(None).build(rc.BASE)
     kept |= {base, *(rc.Run(None).build(HERE / f"run-agent-{i}", "--build-arg", f"BASE={base}")[1] for i in ("stand-in", "real-claude"))}
@@ -167,6 +173,7 @@ def setUpModule():
 def tearDownModule():
     for tag in images() - kept:
         docker("rmi", tag, check=False)
+    alone.close()
 
 
 class Image(Case):
@@ -879,7 +886,7 @@ out.write(json.dumps({{"type": "result", "is_error": True, "api_error_status": S
                         self.assertIsInstance(text, str)
                     except rc.Failed as e:
                         self.assertIn(e.reason, rc.EXIT)
-                        rc.plain(rc.Keys({"claude": b"x"}).out_of(e.said)).encode("ascii")
+                        rc.plain(rc.Keys([("claude", b"x")]).out_of(e.said)).encode("ascii")
             events = rc.Events()
             events.take(json.dumps(value).encode() + b"\n")
             self.assertIsNone(events.result())

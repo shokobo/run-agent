@@ -23,7 +23,8 @@ class Kind(NamedTuple):
     says: str  # what it may hold, for a refusal
     login: Callable  # (Run, what the definition holds, the key) -> the login for the container
     secret: str | None = None  # the key that the store keeps for it; no agent can list it
-    given: bool = False  # whether that key is itself the login. Otherwise it never goes in
+    given: bool = False  # whether that key is itself the login, which then does not end. Otherwise it
+    # never goes in, and the login that is made with it ends LIFETIME later and is renewed
 
 
 def rights(holds):
@@ -40,7 +41,8 @@ def github_login(run, holds, key):
     if not run.app or run.owner is None:
         raise Stop(NO_KEY, "the definition has the identity github_app, so --github-app and --owner-id are needed")
     file = run.outside / "github-app"
-    file.write_bytes(key)
+    if key is not None:  # a renewal finds it there
+        file.write_bytes(key)
     return github.login(run.app, file, run.repository, run.owner, holds).encode()
 
 
@@ -66,10 +68,10 @@ def check(kinds):
             raise Stop(NO_PLUGIN, f"the identity {name} gives a key that it does not declare")
 
 
-def bring(name, holds, run, store):
-    """The login of one identity, for the container."""
+def bring(name, holds, run, store=None):
+    """The login of one identity, for the container. A renewal reads no key, and gives no `store`."""
     kind = KINDS[name]
-    key = None if kind.secret is None else store.read(kind.secret, given=kind.given)
+    key = None if kind.secret is None or store is None else store.read(kind.secret, given=kind.given)
     login = kind.login(run, holds, key)
     if not login.strip():
         raise Stop(NO_KEY, f"there is no login for {name}")

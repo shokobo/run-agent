@@ -10,14 +10,13 @@ again, it prints reason=no key or reason=no plugin, and says more on the error o
 gives no reason. README.md has the rest.
 """
 import argparse
-import base64
 import contextlib
 import json
 import os
 import re
-import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -28,69 +27,17 @@ import guard  # noqa: E402
 import settings  # noqa: E402
 from common import NO_KEY, NO_PLUGIN, REPOSITORY, Stop  # noqa: E402
 from identities import KINDS, Run, bring  # noqa: E402
+from keys import Store, refuse_unfit  # noqa: E402
 from plugins import COMMON, Marketplace  # noqa: E402
+from renewal import write_plan  # noqa: E402
 
 APP = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 
 
-class Store:
-    """The script that knows where keys are. It gets what it needs and nothing of the container's."""
-
-    def __init__(self, config, agent, folder):
-        self.script = HERE / "stores" / config.store
-        if not self.script.is_file():
-            raise Stop(NO_PLUGIN, f"{settings.CONFIG}, store: there is no store of this kind")
-        passed = ("PATH", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN")
-        self.env = {**{k: os.environ[k] for k in passed if k in os.environ}, "STORE_FOLDER": str(folder),
-                    "STORE_AGENT": agent, "STORE_SETTINGS": json.dumps(config.store_settings)}
-        self.agent = agent
-        self.uses, self.kept_back = {}, []  # each key read, and whether it is given; the values that are not
-
-    def run(self, *args):
-        try:
-            ran = subprocess.run([str(self.script), *args], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=180)
-        except (OSError, subprocess.TimeoutExpired):
-            raise Stop(NO_KEY, "the store's script did not run to its end") from None
-        if ran.returncode:
-            said = "".join(c if c.isprintable() else " " for c in ran.stderr.decode("utf-8", "replace").strip())
-            raise Stop(NO_KEY, said[:300] or "the store's script failed")
-        return ran.stdout
-
-    def login(self, *identity):
-        return self.run("login", *identity)
-
-    def read(self, key, given):
-        """The key. `given` says whether it is for the container; no key is both, whoever names it."""
-        if self.uses.setdefault(key, given) != given:
-            raise Stop(NO_PLUGIN, f"the key {key} is used outside the container, so it cannot be given to it as well")
-        value = self.run("read", f"agent-{self.agent}-{key}")
-        if not value.strip():
-            raise Stop(NO_KEY, f"the key agent-{self.agent}-{key} is empty")
-        if not given:
-            self.kept_back.append(value)
-        return value
-
-
-def is_private_key(value):
-    """A GitHub app's key among them, whatever its name in the store. GitHub gives it out in this
-    form; it is found inside other text too, and in base64."""
-    try:
-        decoded = base64.b64decode(b"".join(value.split()), validate=True)
-    except ValueError:
-        decoded = b""
-    return any(b"PRIVATE KEY-----" in text for text in (value, decoded))
-
-
-def holds(value, kept):
-    """Whether what goes in is what is kept back, or has it inside. A few letters can be in anything."""
-    value, kept = value.strip(), kept.strip()
-    return value == kept or len(kept) >= 16 and kept in value
-
-
 def prepare(args, task, container, outside):
-    agent = args.agent
+    agent, began = args.agent, time.time()  # no login is older than this
     config = settings.load_config(args.config, agent)
-    store = Store(config, agent, outside)
+    store = Store(config.store, config.store_settings, agent, outside)
     store.login()
     marketplace_key = store.read(config.marketplace_key, given=False) if config.marketplace_key else None
 
@@ -110,16 +57,9 @@ def prepare(args, task, container, outside):
 
     keys.mkdir()
 
-    def keep_back(name, value):
-        for kept in (*store.kept_back, *(p.read_bytes() for p in outside.iterdir() if p.is_file())):
-            if holds(value, kept):
-                raise Stop(NO_PLUGIN, f"{name} would give the container what only the action may use")
-
     def give(name, value):
         """The only way into `keys`."""
-        keep_back(name, value)
-        if is_private_key(value):
-            raise Stop(NO_PLUGIN, f"{name} is a private key, and none goes into a container")
+        refuse_unfit(name, value, outside, store.kept_back)
         with open(keys / name, "xb") as file:  # never in another's place
             file.write(value)
     for secret in wants.secrets:
@@ -129,7 +69,8 @@ def prepare(args, task, container, outside):
         if kind in wants.identities:
             give(kind, bring(kind, wants.identities[kind], run, store))
     for file in keys.iterdir():  # again, now that every key that stays outside has been read
-        keep_back(file.name, file.read_bytes())
+        refuse_unfit(file.name, file.read_bytes(), outside, store.kept_back)
+    write_plan(outside, began, config, run, agent, wants.identities)
     return {"image": wants.image, "result": wants.result, "marketplace": marketplace.commit}
 
 

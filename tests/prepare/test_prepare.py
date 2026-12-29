@@ -83,7 +83,7 @@ class TwoFolders(Case):
         w.keys["agent-helper-marketplace"] = b"marked-marketplace-key\n"
         self.ok(w.prepare("agents_key: marketplace\n" + w.CONFIG, task="t"))
         outside = self.files(w.outside)
-        self.assertEqual(sorted(outside), ["github-app", "login"])
+        self.assertEqual(sorted(outside), ["github-app", "login", "renew"])
         self.assertEqual(w.logins[outside["login"].decode()], "agent-helper")
         own = [login for login, account in w.logins.items() if account == "agent-helper"]
         kept_back = [w.ask, *w.notes, *w.runs, *own, w.marketplace_key, w.basic(), "PRIVATE KEY",
@@ -108,7 +108,7 @@ class TwoFolders(Case):
         w.write_market()
         self.assertEqual(self.ok(w.prepare(w.CONFIG.split("settings:")[0]))["image"], "tiny")
         self.assertEqual([p for p in self.files(w.container) if not p.startswith("plugins/")], ["keys/claude"])
-        self.assertEqual(list(self.files(w.outside)), ["login"])
+        self.assertEqual(list(self.files(w.outside)), ["login", "renew"])
         self.assertEqual(w.github_logins, {})
         self.assertNotIn("agent-helper-run", w.logins.values())
 

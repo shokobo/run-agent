@@ -4,7 +4,7 @@ A GitHub action that starts one agent in a container, and the images it runs in.
 
 `main` changes only when the owner merges a pull request. Issues are switched off, and pull requests are open to collaborators only.
 
-**State:** `scripts/prepare` makes a run ready: logins, keys and plugins. `scripts/agent setup` makes an agent's GitHub app. The action itself is not here yet.
+**State:** `scripts/prepare` makes a run ready: logins, keys and plugins. `scripts/run-container` runs the agent and keeps its logins alive. `scripts/agent setup` makes an agent's GitHub app. The action itself is not here yet.
 
 ## Preparing a run
 
@@ -37,8 +37,11 @@ flowchart LR
 |---|---|
 | `login` | The login that reads the agent's keys |
 | `github-app` | The private key of the agent's GitHub app |
+| `renew` | What the logins that end are made from again: names and rights, no secret |
 
 GitHub's signed note about the run, which opens the first login, is only passed on in memory. The key that reads a private marketplace is in neither folder.
+
+Then [`scripts/run-container`](scripts/run-container.md) runs the agent with what is in `container/`. Given `outside/` with `--renew`, it has the logins that last an hour renewed for as long as the agent works. `scripts/renew` does that, outside the container; its first lines say how it is called.
 
 Everything written can be opened by the caller only. On success it prints `image=`, `result=` and `marketplace=` (the commit it read), one a line. Otherwise it exits with 1, prints one reason, and explains it in one line on the error output. A cancelled run gives no reason.
 
@@ -110,7 +113,7 @@ All but `image` are required, and `identities` and `secrets` may be empty. An un
 | `gcp_service_account` | `{}`. Its rights are set in Google Cloud | A login for an hour as the service account `agent-<id>-run` |
 | `zulip_bot` | `{}`. Its rights are set in Zulip | The bot's `zuliprc` file, from the key `zulip` |
 
-Another system is one more entry in `scripts/lib/identities.py`. It declares the one key it needs, if any, and whether that key goes into the container. Every run checks the entries.
+Another system is one more entry in `scripts/lib/identities.py`. It declares the one key it needs, if any, and whether that key goes into the container. Every run checks the entries. A login made with a key that stays outside, or with none, has to last an hour: it is renewed. One that is itself the key is not.
 
 A link in a plugin may lead only to files in the marketplace's `skills/`.
 
@@ -128,7 +131,7 @@ A key is called `agent-<agent>-<key>`, such as `agent-helper-claude`. The privat
 | `login <identity>` | Does the same and prints a login for the agent's own work in that system. An identity it does not know is a failure |
 | `read <name>` | Prints the key, and nothing else |
 
-It finds the agent's name in `STORE_AGENT`, the other fields of `store` as JSON in `STORE_SETTINGS`, and GitHub's `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`. If it fails, it exits with 1 and says why in one line on the error output, without a secret: that line is shown. It leaves no process behind, and starts none in a session of its own.
+Both logins last an hour, and are asked for again while the agent works. `login` replaces the one in the folder in one step. The program finds the agent's name in `STORE_AGENT`, the other fields of `store` as JSON in `STORE_SETTINGS`, and GitHub's `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`. If it fails, it exits with 1 and says why in one line on the error output, without a secret: that line is shown. It leaves no process behind, and starts none in a session of its own.
 
 ## Setting an agent up
 
@@ -172,4 +175,4 @@ It does not yet store the agent's keys, test it or start its schedule.
 python3 -m unittest discover -s tests
 ```
 
-They take a few minutes, use stand-ins for Google and GitHub on the same machine, and need no key and no network. One test compares the reader of `.agents/config.yml` with PyYAML and is skipped where that is missing.
+They take 20 to 40 minutes, need no key, and use stand-ins for Google and GitHub on the same machine. Those of the container need Docker and the internet: [what they do](scripts/run-container.md#tests). `-s tests/prepare` and `-s tests/setup` run without either. One test compares the reader of `.agents/config.yml` with PyYAML and is skipped where that is missing.

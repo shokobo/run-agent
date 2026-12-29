@@ -28,7 +28,7 @@ ARG GH=2.108.0
 ARG GH_SHA256=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
 RUN curl -fsSL --retry 3 -o /tmp/gh.tgz "https://github.com/cli/cli/releases/download/v${GH}/gh_${GH}_linux_amd64.tar.gz" \
  && echo "${GH_SHA256}  /tmp/gh.tgz" | sha256sum -c - \
- && tar -xzf /tmp/gh.tgz -C /usr/local --strip-components=1 "gh_${GH}_linux_amd64/bin/gh" && rm /tmp/gh.tgz
+ && mkdir /opt/gh && tar -xzf /tmp/gh.tgz -C /opt/gh --strip-components=1 "gh_${GH}_linux_amd64/bin/gh" && rm /tmp/gh.tgz
 
 # Google publishes no SHA-256 for a version: this one was taken from the file, whose MD5 was the one
 # that Google's storage gives.
@@ -54,12 +54,13 @@ RUN python3 -m venv /opt/zulipmcp \
  && cd / && rm -rf /tmp/zulipmcp /tmp/requirements.txt
 
 # The checkout belongs to another user than the agent, which git refuses unless told.
-RUN git config --system safe.directory /checkout
+RUN git config --system safe.directory /checkout \
+ && git config --system credential.https://github.com.helper /usr/local/bin/git-login
 
-# No update of itself, and none of the connectors of the account whose login is used.
-ENV DISABLE_AUTOUPDATER=1 ENABLE_CLAUDEAI_MCP_SERVERS=false CLOUDSDK_CORE_DISABLE_PROMPTS=1 LANG=C.UTF-8
+# No update of itself, none of the connectors of the account whose login is used, and no questions.
+ENV DISABLE_AUTOUPDATER=1 ENABLE_CLAUDEAI_MCP_SERVERS=false CLOUDSDK_CORE_DISABLE_PROMPTS=1 GIT_TERMINAL_PROMPT=0 LANG=C.UTF-8
 
 # chmod: a checkout made under a strict umask has them closed to the agent's user.
-COPY close-network start-agent /usr/local/bin/
-RUN chmod 755 /usr/local/bin/close-network /usr/local/bin/start-agent
+COPY close-network start-agent gh git-login /usr/local/bin/
+RUN cd /usr/local/bin && chmod 755 close-network start-agent gh git-login
 USER node
