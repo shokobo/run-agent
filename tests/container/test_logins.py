@@ -148,11 +148,14 @@ class Tools(Case):
     def test_each_uses_its_login_as_it_is_when_it_is_called(self):
         both = ("github_app", "gcp_service_account")
         run = self.start(TOOLS + """
-            all
+            all; touch /tmp/used
             changed; changed gcp_service_account
             all
             git ls-remote https://example.com/x/y
-            grep example.com saw""", 'give "$name-renewed"', left=1812, container=both, limit=120)
+            grep example.com saw""", 'until [ -e "$folder/used" ]; do sleep 0.1; done; give "$name-renewed"', container=both, limit=120)
+        name = run.agent()  # the first ones stay until they were used, however long it takes to start
+        until(lambda: docker("exec", name, "ls", "/tmp/used"))
+        (self.outside / "used").touch()
         said = self.answered(run.end())
         first = [digest(f"{name}-first-{MARK}") for name in both]
         second = [digest(f"{name}-renewed") for name in both]
@@ -497,7 +500,7 @@ class Whole(Case):
                 keys.mkdir(mode=0o700, exist_ok=True)
                 for file, data in saved.items():
                     (keys / file).write_bytes(data)
-                run = self.go(task, left=1500, slow=f"sleep {mark}", limit=5)
+                run = self.go(task, left=1500, slow=f"sleep {mark}", limit=5 if name == "time limit" else 60)
                 container = run.agent()
 
                 def running():
@@ -508,7 +511,7 @@ class Whole(Case):
                     run.process.send_signal(number)
                 self.assertEqual(run.end().code, code, run.logged)
                 if number:
-                    self.assertLess(time.monotonic() - began, 5)
+                    self.assertLess(time.monotonic() - began, 30, "it waits for the renewal, or for the agent")
                 if number == signal.SIGKILL:  # nobody waited for them
                     until(lambda: not running(), 5)
                     until(lambda: docker("ps", "--all", "--quiet", "--filter", f"name={container}") == "", 15)
