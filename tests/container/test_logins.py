@@ -182,13 +182,13 @@ class Renewed(Case):
         """Also out of the reason, and those of a run with several renewals."""
         script = CHANGED + """
             : >/tmp/had
-            until grep -q -e -5- /tmp/had; do echo "$(now)" >>/tmp/had; sleep 0.1; done
+            until [ "$(sort -u /tmp/had | wc -l)" -ge 4 ]; do echo "$(now)" >>/tmp/had; sleep 0.1; done
             sort -u /tmp/had; echo "these were $(sort -u /tmp/had | wc -l)"
             ls /run/agent/keys; cat /run/agent/keys/zulip_bot; echo; readlink -f /run/agent/keys/github_app
             """
         change_seconds(self.scripts, 1800, 600, 240, 1)
         how = f'[ $name = store ] && give x || give "ghs-$count-{MARK}-tail" 1801'
-        made = [f"github_app-first-{MARK}", *(f"ghs-{n}-{MARK}-tail" for n in range(1, 9))]
+        made = [f"github_app-first-{MARK}", *(f"ghs-{n}-{MARK}-tail" for n in range(1, 200))]  # how many come before the agent reads is up to the machine
         run = self.start(script, how, keys={"zulip_bot": "bot-" + MARK})
         name = run.agent()
         until(lambda: self.asked().count("github_app") >= 2)
