@@ -138,6 +138,7 @@ class World:
 
     CONFIG = f"""\
 # What this product says.
+product: example
 agents: main
 store: {{ kind: gcp, project: {PROJECT}, provider: "{PROVIDER}" }}
 settings:
@@ -191,8 +192,10 @@ settings:
                     self.send_header("Location", f"{world.address}/elsewhere")
                     self.end_headers()
                     return None
-                status, answer = world.answer(self.command, url, login, json.loads(body or b"null"))
+                status, answer, *headers = world.answer(self.command, url, login, json.loads(body or b"null"))
                 self.send_response(status)
+                for name, value in (headers[0] if headers else {}).items():
+                    self.send_header(name, value)
                 self.end_headers()
                 # A refusal repeats what was sent, as a real one may.
                 self.wfile.write(json.dumps(answer if status < 300 else {"message": f"no: {login} {body.decode()}"}).encode())

@@ -1,6 +1,6 @@
 """What `scripts/prepare` promises, against stand-ins for Google and GitHub, with no real key.
 
-Run all of it: python3 -m unittest discover -s tests/prepare
+Run all tests: python3 -m unittest discover -s tests
 """
 import base64
 import contextlib
@@ -169,7 +169,7 @@ case "$1 $2" in
 esac
 """)
         store.chmod(0o755)
-        self.config = "agents: main\nstore: { kind: slow }\n"
+        self.config = "product: example\nagents: main\nstore: { kind: slow }\n"
 
     def start(self, wrap=None, until="keys/claude", config=None):
         """`prepare`, as a step's own command or under a shell, when it is in the middle of its work."""
@@ -572,7 +572,7 @@ class FilesAreData(Case):
 
     def test_every_other_config_value(self):
         w = self.world
-        for field in ("agents: main", "kind: gcp", "project: example-agents", f'provider: "{PROVIDER}"'):
+        for field in ("product: example", "agents: main", "kind: gcp", "project: example-agents", f'provider: "{PROVIDER}"'):
             for text in HOSTILE:
                 with self.subTest(field=field, text=text):
                     self.stopped(w.prepare(w.CONFIG.replace(field, f"{field.split(':')[0]}: {json.dumps(text)}")),
@@ -734,13 +734,13 @@ class AnotherStore(Case):
     def test_gets_only_what_it_needs_of_the_jobs_environment(self):
         w = self.world
         self.put(f"env >{w.folder}/env; exit 1\n")
-        self.stopped(w.prepare("agents: main\nstore: { kind: folder, at: here }\n", environment={"SOMETHING_ELSE": "marked-something-else"}), "no key")
+        self.stopped(w.prepare("product: example\nagents: main\nstore: { kind: folder, at: here }\n", environment={"SOMETHING_ELSE": "marked-something-else"}), "no key")
         names = {line.split("=")[0] for line in (w.folder / "env").read_text().splitlines()} - {"PWD", "SHLVL", "_", "OLDPWD"}
         self.assertEqual(names, {"PATH", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "STORE_FOLDER", "STORE_AGENT", "STORE_SETTINGS"})
 
     def test_that_gives_no_login_for_the_agents_work(self):
         self.put("[ $1 = login ] || echo x\n")
-        self.stopped(self.world.prepare("agents: main\nstore: { kind: folder }\n"),
+        self.stopped(self.world.prepare("product: example\nagents: main\nstore: { kind: folder }\n"),
                      "no key", "no login for gcp_service_account")
 
     def test_takes_googles_place_without_a_change_elsewhere(self):
@@ -749,7 +749,7 @@ class AnotherStore(Case):
         store.write_text("#!/bin/sh\nif [ $1 = login ]; then [ -z \"$2\" ] || printf own; else printf \"value of $2\"; fi\n")
         store.chmod(0o755)
         w.write_market(agent_json={"identities": {"zulip_bot": {}, "gcp_service_account": {}}, "secrets": ["claude"]})
-        self.ok(w.prepare("agents: main\nstore: { kind: folder, at: anywhere }\n"))
+        self.ok(w.prepare("product: example\nagents: main\nstore: { kind: folder, at: anywhere }\n"))
         self.assertEqual({k: v for k, v in self.files(w.container).items() if k.startswith("keys/")}, {
             "keys/claude": b"value of agent-helper-claude", "keys/zulip_bot": b"value of agent-helper-zulip", "keys/gcp_service_account": b"own"})
         self.assertFalse([path for _, path, _ in w.requests if not path.startswith("/shokobo/")])

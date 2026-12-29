@@ -1,12 +1,14 @@
 """What the scripts share: how a run stops, names, and calls to an API."""
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 
 NO_KEY, NO_PLUGIN = "no key", "no plugin"
 # An agent's or a key's name. It becomes part of paths, accounts and addresses, so nothing else passes.
 NAME = re.compile(r"(?=.{1,64}$)[a-z][a-z0-9]*(-[a-z0-9]+)*")
+REPOSITORY = re.compile(r"[A-Za-z0-9_-]+/(?!\.{1,2}$)[A-Za-z0-9._-]+")
 
 
 class Stop(Exception):
@@ -19,7 +21,31 @@ class Stop(Exception):
 
 
 class Refused(Exception):
-    """An API said no. Its text is safe to print."""
+    """An API said no. Its text is safe to print. `status` is None when there was no usable answer;
+    `until` is when a limit of the API's ends, if that is why."""
+
+    def __init__(self, text, status=None, until=None):
+        super().__init__(text)
+        self.status, self.until = status, until
+
+
+def limited_until(status, headers):
+    """When the limit ends that a refusal is about, or None if it is about something else."""
+    # https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
+    if status in (403, 429):
+        after, end = headers.get("retry-after") or "", headers.get("x-ratelimit-reset") or ""
+        if re.fullmatch("[0-9]{1,6}", after):
+            return time.time() + int(after)
+        if headers.get("x-ratelimit-remaining") == "0" and re.fullmatch("[0-9]{1,12}", end):
+            return int(end)
+    return None
+
+
+def refusal(what, status, until):
+    limit = ""
+    if until:
+        limit = f": too many calls. The limit ends at {time.strftime('%H:%M', time.localtime(until))}, in {max(1, round((until - time.time()) / 60))} min"
+    return Refused(f"{what}: refused with status {status}{limit}", status, until)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -27,8 +53,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def call(what, method, url, login=None, body=None, headers=None):
-    """The JSON answer. `what` names the call in a message; the address could hold more than it should."""
+def call(what, method, url, login=None, body=None, headers=None, form=dict):
+    """The JSON answer, which must be a `form`. `what` names the call in a message; the address could hold more than it should."""
     try:
         request = urllib.request.Request(url, method=method, data=None if body is None else json.dumps(body).encode(),
                                          headers={"Accept": "application/json", "Content-Type": "application/json",
@@ -37,13 +63,13 @@ def call(what, method, url, login=None, body=None, headers=None):
             request.add_unredirected_header("Authorization", "Bearer " + login)
         with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as answer:
             data = answer.read()
-        answered = json.loads(data) if data else {}
+        answered = json.loads(data) if data else form()
     except urllib.error.HTTPError as e:
         # The status only: an answer's text can repeat what was sent.
-        raise Refused(f"{what}: refused with status {e.code}") from None
+        raise refusal(what, e.code, limited_until(e.code, {k.lower(): v for k, v in e.headers.items()})) from None
     except Exception:  # noqa: BLE001 - Python's own message can repeat a header, and so a login
         raise Refused(f"{what}: no usable answer") from None
-    if not isinstance(answered, dict):
+    if not isinstance(answered, form):
         raise Refused(f"{what}: no usable answer")
     return answered
 

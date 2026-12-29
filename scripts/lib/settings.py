@@ -9,6 +9,8 @@ from identities import KINDS
 
 CONFIG = ".agents/config.yml"
 VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+# `<product>-<agent>` is the name of a GitHub app, which has 34 characters at most.
+PRODUCT = re.compile(r"(?=.{1,13}$)[a-z0-9]+(-[a-z0-9]+)*")
 # With this start a value cannot take the place of a variable that a program in the container obeys,
 # such as one that says where to send the key.
 VALUE_NAME = re.compile(r"PRODUCT_[A-Z0-9_]{1,80}")
@@ -130,6 +132,7 @@ def check_text(where, value, form, says):
 
 
 class Config(NamedTuple):
+    product: str
     version: str  # of the marketplace
     marketplace_key: str | None  # the name of the key that reads it
     store: str
@@ -141,13 +144,22 @@ def load_config(path, agent):
     try:
         with open(path, "rb") as file:
             data = file.read(MAX_SIZE + 1)
+    except OSError:
+        raise wrong(CONFIG, "it cannot be read as text") from None
+    return read_config(data, agent)
+
+
+def read_config(data, agent):
+    try:
         text = data.decode("utf-8")
-    except (OSError, ValueError):
+    except ValueError:
         raise wrong(CONFIG, "it cannot be read as text") from None
     if len(data) > MAX_SIZE:
         raise wrong(CONFIG, "it is too large")
     top = read_yaml(text)
-    check_fields(CONFIG, top, ("agents", "store"), ("agents_key", "settings"))
+    check_fields(CONFIG, top, ("product", "agents", "store"), ("agents_key", "settings"))
+    product = check_text(f"{CONFIG}, product", top["product"], PRODUCT,
+                         "it must be lower-case words of letters and digits, joined by single hyphens, at most 13 characters")
     version = check_text(f"{CONFIG}, agents", top["agents"], VERSION, "it must be main or a tag")
     key = top.get("agents_key")
     if key is not None:
@@ -168,4 +180,4 @@ def load_config(path, agent):
     if not isinstance(values, dict) or not all(
             VALUE_NAME.fullmatch(k) and isinstance(v, str) and "\0" not in v for k, v in values.items()):
         raise wrong(f"{where}.values", "each must be a name such as PRODUCT_CHANNEL, with text")
-    return Config(version, key, kind, {k: v for k, v in store.items() if k != "kind"}, values)
+    return Config(product, version, key, kind, {k: v for k, v in store.items() if k != "kind"}, values)

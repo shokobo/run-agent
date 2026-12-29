@@ -2,13 +2,29 @@
 import json
 from typing import NamedTuple
 
-from common import NAME
+from common import NAME, NO_PLUGIN, Stop
 from identities import KINDS, check
+from plugins import COMMON
 from settings import check_fields, check_text, wrong
 
 FILE = "agent.json"
 IMAGE = "shokobo-agent"
 RESULTS = ("github_workflow_artifact",)
+
+
+def is_agent(name):
+    # `<agent>-run` is the name of an agent's second account.
+    return bool(NAME.fullmatch(name)) and len(name) <= 20 and not name.endswith("-run") and name != COMMON
+
+
+def read_plugin(marketplace, agent, folder, marketplace_key):
+    """Writes the agent's plugin into `folder`, which is new, and gives its definition."""
+    marketplace.write_plugin(agent, folder)
+    try:
+        data = (folder / FILE).read_bytes()
+    except OSError:
+        raise Stop(NO_PLUGIN, f"the plugin {agent} has no {FILE}") from None
+    return read(data, agent, marketplace_key)
 
 
 class Definition(NamedTuple):
