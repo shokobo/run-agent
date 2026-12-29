@@ -92,6 +92,14 @@ class Renew(Case):
         self.assertEqual(w.logins[now["login"].decode()], "agent-helper")
         self.assertEqual(len(w.notes), notes + 1)
 
+    def test_the_login_outside_is_replaced_in_one_step(self):
+        """Who has the old one open still reads it, whole: it is another file, not the same one written again."""
+        w = self.world
+        with open(w.outside / "login", "rb") as old:
+            self.renewed("store")
+            self.assertEqual(old.read(), self.outside["login"])
+        self.assertNotEqual((w.outside / "login").read_bytes(), self.outside["login"])
+
     def test_no_key_file_or_definition_is_read_again(self):
         w = self.world
         w.config.unlink()

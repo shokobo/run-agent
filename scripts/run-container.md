@@ -24,6 +24,8 @@ It needs Python 3.9, Docker on Linux (x86-64, cgroup v2), and `setfacl` if the c
 | `--memory`, `--processes` | Limits. All that the agent writes is in memory, so it counts too |
 | `--image` | Optional. A folder with a Dockerfile that starts with `ARG BASE` and `FROM $BASE`; it is built on `shokobo-agent` |
 
+The folders of `--keys` and `--renew` may not be inside anything that the agent is given (`--checkout`, `--plugin`, `--values`, `--task`, `--image`), nor around it, nor one inside the other. Links are followed. The script then starts nothing.
+
 The agent finds each key in `/run/agent/keys/<name>`, such as `github_app`, `gcp_service_account` and `zulip_bot`. These are put to use for it:
 
 | Key | Used by |
@@ -54,7 +56,7 @@ flowchart LR
 
 - **Each login has at least 10 minutes left at any moment,** as long as GitHub and Google answer. The agent does not start with less, unless a renewal has failed.
 - **A renewed login is as narrow as the first:** made and checked by the same code as in `prepare`, from what `prepare` wrote down. Neither the product's file nor the definition is read again, and no key that does not end is fetched again.
-- **A renewal that fails is tried again** every minute, and so is one without an answer after 4 minutes. If a login ends before it worked, the run goes on, and the log says once which one and why.
+- **A renewal that fails is tried again** every minute, and so is one without an answer after 4 minutes. If a login ends before it worked, the run goes on, and the log says which one and why. It says so once each time that happens, and at most 20 times in a run.
 - **Whoever calls the script gives it what `prepare` had:** in a GitHub job, `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` in the environment. They do not reach the container.
 
 ## Out
@@ -106,6 +108,7 @@ flowchart LR
 - **A flaw in the kernel** is not stopped by a container.
 - **A key that was given can be misused** as long as it is valid.
 - **When the script is killed outright** (SIGKILL), its network stays, empty: `docker network ls --filter label=run-agent`. So does the folder of `--keys` with the logins that are renewed, which end within the hour.
+- **"In memory" is not "never on a disk".** A machine that swaps can write the folders of `--keys` and `--renew` to its swap space. With `--renew` they hold, for the whole run, the app's private key, the login that reads the agent's keys and the logins that are renewed. The script checks only that both are in memory. What keeps them off the disk is a machine without swap, a tmpfs mounted with `noswap` (Linux 6.4), or a ramfs. Where none of these holds, whoever can read the swap space can find them there, also later.
 - **The memory of the script and of Docker** holds the keys for a moment or for the run. Whether that may be swapped, and what a crash of Docker's own service stores, are the machine's settings.
 - **A port that your router forwards** to this machine is at the router's public address, which this machine does not know as its own.
 - **An address this machine gets during a run** is not closed if it is public.

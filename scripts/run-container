@@ -41,6 +41,7 @@ READ, MAX_LINE, LAST_LINES, MAX_TAIL, MAX_SAID = 64 << 10, 1 << 20, 4, 64 << 10,
 # Seconds. A login is renewed when it has RENEW_AT left, and the agent does not start with less than
 # LEAST. A renewal may take ATTEMPT, and one that failed is tried again after RETRY.
 RENEW_AT, LEAST, ATTEMPT, RETRY = 30 * 60, 10 * 60, 240, 60
+MAX_ENDED = 20  # lines in the log about logins that ended, however long the run
 
 
 class Wrong(Exception):
@@ -92,7 +93,27 @@ def read_flat(folder, limit, name_form):
 def check_in_memory(option, folder):
     kind = subprocess.run(["stat", "--file-system", "--format=%T", "--", folder], capture_output=True, text=True)
     if kind.stdout.strip() not in ("tmpfs", "ramfs"):
-        raise Wrong(f"{option}: must be in memory (tmpfs), so that no key is ever written to disk")
+        raise Wrong(f"{option}: must be in memory (tmpfs), not on a disk")
+
+
+def check_apart(secret, given):
+    """Stops if a folder that holds keys is inside something that is opened or copied to the agent, or
+    around it. Both are lists of (option, path). Folders are compared by what they are and not by
+    name, so that a link or a second mount of the same folder counts too."""
+    def upwards(path):
+        real, out = pathlib.Path(os.path.realpath(path)), []
+        for at in (real, *real.parents):
+            try:
+                info = os.stat(at)
+            except FileNotFoundError:
+                return []  # not there: refused later, by its own name
+            out.append((info.st_dev, info.st_ino))
+        return out
+    for one, folder in secret:
+        for other, path in given:
+            a, b = upwards(folder), upwards(path)
+            if a and b and one != other and (a[0] in b or b[0] in a):
+                raise Wrong(f"{one} and {other}: one is inside the other, so the agent could read what must stay outside")
 
 
 def take_keys(folder, renewed=()):
@@ -310,7 +331,7 @@ class Logins:
         self.run, self.outside = run, outside
         self.home = self.folder = None  # `folder` is what the container sees. `home` is closed to others
         self.ends, self.inside, self.next = {}, [], {}
-        self.tried, self.said = {}, set()  # why each failed last, if it did; which were reported as ended
+        self.tried, self.said, self.lines = {}, set(), 0  # why each failed last, if it did; which ends were logged
         self.child = self.name = self.until = self.out = self.errors = None
         if outside is None:
             return
@@ -351,8 +372,9 @@ class Logins:
         """Called again and again while the run waits; never waits itself."""
         now = time.time()
         for name in self.ends:
-            if self.ends[name] <= now and name in self.tried and name not in self.said:
+            if self.ends[name] <= now and name in self.tried and name not in self.said and self.lines < MAX_ENDED:
                 self.said.add(name)
+                self.lines += 1
                 log(f"the login {name} has ended and is not renewed yet: {self.tried[name]}")
         if self.child:
             if self.run.ended(self.child):
@@ -395,6 +417,7 @@ class Logins:
             return self.failed(f"the new login cannot be written: {e.strerror}")
         self.ends[name], self.name = ends, None
         self.tried.pop(name, None)
+        self.said.discard(name)
         self.next[name] = time.monotonic() + RETRY
 
     def failed(self, why):
@@ -775,6 +798,9 @@ def main():
         for option, path in (("--checkout", args.checkout), ("--keys", keys)):
             if re.search(r"[\r\n]", path):
                 raise Wrong(f"{option}: its path has a line break")
+        keys_in = [("--keys", args.keys), *([("--renew", args.renew)] if args.renew else [])]
+        check_apart(keys_in, [("--keys", args.keys), ("--checkout", args.checkout), ("--task", args.task), *(("--plugin", p) for p in args.plugin),
+                              *((option, path) for option, path in (("--values", args.values), ("--image", args.image)) if path)])
         check_checkout(args.checkout)
         args.task_text = read_file(args.task, MAX_TASK)
         if not args.task_text.strip():

@@ -53,7 +53,7 @@ Everything written can be opened by the caller only. On success it prints `image
 **However it ends before it has printed its success, nothing more is fetched, both folders are empty again, and nothing that it started runs on.** That holds for a failure, for a signal to `prepare` or to any process above it, such as the step's shell when GitHub cancels a run, for a caller that is gone before `prepare` has begun, and for more signals during the clean-up. It ends too when one of its own processes is killed. Two limits:
 
 - After a success the folders are the caller's to empty, also when the run is cancelled later.
-- If everything is killed in the same instant, or the machine stops, nobody is left to clean up. So put both folders in memory. On a system without `/proc` it notices only that its direct parent ended, and that has to be the caller.
+- If everything is killed in the same instant, or the machine stops, nobody is left to clean up. So put both folders in memory, and [where it is not swapped](scripts/run-container.md#what-does-not). On a system without `/proc` it notices only that its direct parent ended, and that has to be the caller.
 
 **Files are data.** Whatever is not in the forms below stops the run. No key or login is in an argument, in the output or in a message.
 

@@ -297,13 +297,51 @@ class Renewed(Case):
         self.assertEqual(run.code, 2)
         self.assertIn("in memory", run.logged)
 
+    def test_folders_with_keys_are_apart_from_all_that_the_agent_gets(self):
+        """Also by a link, and whichever is around the other. Nothing is started, opened or deleted."""
+        given = self.folder / "given"
+        shutil.copytree(HERE / "plugin", given / "in")
+        (given / "in/task").write_text("true")
+        (self.outside / "github-app").write_text(MARK)
+        (self.outside / "github-app").chmod(0o600)
+        (self.folder / "link").symlink_to(given)
+        (self.folder / "deep").symlink_to(given / "in/deeper/k")
+        for option in ("checkout", "plugin", "values", "image", "task"):
+            for secret in ("renew", "keys"):
+                for name, place, path in (("inside", given / "in/deeper/k", given / "in"), ("around", given / "in", given / "in/deeper"),
+                                          ("the same", given / "in", given / "in"), ("by a link", given / "in/deeper/k", self.folder / "link/in"),
+                                          ("itself a link", self.folder / "deep", given / "in")):
+                    if option == "task":
+                        if name not in ("around", "the same"):
+                            continue  # a file has nothing in it
+                        path = given / "in/task"
+                    with self.subTest(option=option, secret=secret, name=name):
+                        place.resolve().mkdir(parents=True, exist_ok=True)
+                        place.chmod(0o700)
+                        (self.outside / "list").write_text(json.dumps({"ends": time.time() + 3600, "container": [], "outside": ["store"]}))
+                        run = base.Started(self, "true", f"--renew={self.outside}", f"--{secret}={place}", f"--{option}={path}",
+                                           script=(str(self.scripts / "run-container"),)).end()
+                        self.assertEqual(run.code, 2, run.logged)
+                        self.assertIn("one is inside the other", run.logged)
+                        self.assertNotIn("preparing", run.logged)
+                        self.assertTrue((given / "in/task").exists() and place.exists())
+                        self.assertEqual(subprocess.check_output(["getfacl", "--skip-base", "--absolute-names", place], text=True), "")
+        for keys, renew in ((self.outside, self.outside), (self.outside / "keys", self.outside), (self.outside, self.outside / "keys")):
+            with self.subTest(keys=keys.name, renew=renew.name):
+                (self.outside / "keys").mkdir(exist_ok=True, mode=0o700)
+                run = base.Started(self, "true", f"--renew={renew}", f"--keys={keys}", script=(str(self.scripts / "run-container"),)).end()
+                self.assertEqual(run.code, 2)
+                self.assertIn("--renew and --keys: one is inside the other", run.logged.replace("--keys and --renew", "--renew and --keys"))
+                self.assertTrue((self.outside / "github-app").exists())
+
 
 class Schedule(unittest.TestCase):
     """The times, on a clock of the test's own: a day in a moment."""
 
-    def lowest(self, attempt, works):
-        """The least that any login ever had left. `attempt`: seconds one renewal takes; `works`: which do."""
-        clock = 1_000_000.0
+    def lowest(self, attempt, works, days=1):
+        """The least that any login ever had left, and how many lines were logged. `attempt`: seconds one
+        renewal takes; `works`: which do, by their number and the time since the start."""
+        clock = start = 1_000_000.0
         with unittest.mock.patch.object(rc, "time") as fake, unittest.mock.patch.object(rc, "log") as log:
             fake.time.side_effect = fake.monotonic.side_effect = lambda: clock
             run = rc.Run(None)
@@ -317,31 +355,36 @@ class Schedule(unittest.TestCase):
             logins.ask, logins.stop = ask, lambda: setattr(logins, "child", None)
             run.ended = lambda child: clock - began >= attempt
 
+            taken = logins.take
+
             def take():
                 nonlocal asked
                 asked += 1
-                logins.child = None
-                if not works(asked):
-                    return logins.failed("no")
-                name, logins.name = logins.name, None
-                logins.ends[name], logins.next[name] = began + 3600, clock + rc.RETRY
-            logins.take = take
-            for _ in range(24 * 3600):
+                logins.child = unittest.mock.Mock(returncode=0 if works(asked, clock - start) else 1)
+                logins.out, logins.errors = rc.Tail(), rc.Tail()
+                logins.out.take(json.dumps({"ends": began + 3600, "login": "x"}).encode())
+                taken()
+            logins.take, logins.put = take, lambda name, data: None
+            for _ in range(days * 24 * 3600):
                 logins.step()
                 least = min(least, *(ends - clock for ends in logins.ends.values()))
                 clock += 1
         return least, log.call_count
 
     def test_each_login_has_ten_minutes_left_at_any_moment(self):
-        for attempt, works in ((1, lambda n: True), (rc.ATTEMPT - 1, lambda n: True), (5, lambda n: n % 5 == 0), (60, lambda n: n % 3 == 0)):
+        for attempt, works in ((1, lambda n, t: True), (rc.ATTEMPT - 1, lambda n, t: True), (5, lambda n, t: n % 5 == 0), (60, lambda n, t: n % 3 == 0)):
             least, said = self.lowest(attempt, works)
             self.assertGreaterEqual(least, 600)
             self.assertEqual(said, 0)
 
-    def test_the_log_says_once_that_one_has_ended(self):
-        least, said = self.lowest(1, lambda n: False)
+    def test_the_log_says_once_each_time_that_one_has_ended(self):
+        least, said = self.lowest(1, lambda n, t: False)
         self.assertLess(least, 0)
         self.assertEqual(said, 3)
+        # Each of the three ends, is renewed late, and ends again.
+        self.assertEqual(self.lowest(1, lambda n, t: 5400 < t < 6000)[1], 6)
+        # However long it goes on, the log stays small.
+        self.assertEqual(self.lowest(1, lambda n, t: t % 10800 < 600, days=2)[1], rc.MAX_ENDED)
 
 
 class Hostile(Case):
