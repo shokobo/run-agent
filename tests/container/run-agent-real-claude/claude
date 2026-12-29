@@ -1,0 +1,5 @@
+#!/bin/bash
+stand-in-api 8099 2>/dev/null &
+until curl -s -o /dev/null http://127.0.0.1:8099/; do sleep 0.1; done
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8099
+/usr/local/bin/claude "$@"
