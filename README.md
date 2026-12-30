@@ -2,18 +2,77 @@
 
 A GitHub action that starts one agent in a container, and the images it runs in. It works for any product: the workflow that calls it, the facts an agent needs and every key stay with the product.
 
-`main` changes only when the owner merges a pull request. Issues are switched off, and pull requests are open to collaborators only.
+`main` changes only when the owner approves a pull request. Issues are switched off, and pull requests are open to collaborators only.
 
-**State:** `scripts/prepare` makes a run ready: logins, keys and plugins. `scripts/run-container` runs the agent and keeps its logins alive. `scripts/agent setup` makes an agent's GitHub app. The action itself is not here yet.
+**State:** the action runs an agent. `scripts/agent setup` makes an agent's GitHub app; its keys are still stored by hand. There is one image and one kind of result, and no version tag yet: name a commit.
+
+## Running an agent
+
+```yaml
+name: "Agent: helper"
+on:
+  schedule: [{ cron: "40 12 * * *" }]
+  workflow_dispatch: { inputs: { task: { type: string } } }
+permissions: { contents: read, id-token: write }
+jobs:
+  helper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: shokobo/run-agent@<commit>
+        with: { agent: helper, task: "${{ inputs.task || 'Daily check' }}" }
+```
+
+That is the whole workflow. The action checks out the repository itself, over what is in the job's workspace, and leaves no login in it. It reads [`.agents/config.yml`](#the-products-file-agentsconfigyml) there, [prepares the run](#preparing-a-run), and [runs the agent in a container](scripts/run-container.md).
+
+| Input | |
+|---|---|
+| `agent` | Required. The agent's name in the marketplace |
+| `task` | Required. What it is asked, at most 100 KB |
+| `time-limit` | Minutes for the whole action, from its start to the agent's end, building the image included. `25` unless given, `9999` at most |
+
+**Keep `time-limit` at least 5 minutes below the job's `timeout-minutes`.** When it is over, the action ends the agent, cleans up and says "time limit". When the job's own time is over first, GitHub cancels the job, and all that can be said is "cancelled". The 5 minutes are for keeping the answer and cleaning up. The action cannot see the job's number, so change both together.
+
+### How it ended
+
+| Output | |
+|---|---|
+| `state` | `answered` or `failed`. The step is green only for `answered`: the agent ended normally, its answer is not empty, and the answer is kept |
+| `reason` | Empty for `answered`, otherwise one of these |
+
+| `reason` | |
+|---|---|
+| `no key` | A login or a key is missing or was refused |
+| `no plugin` | What was asked for cannot be used: an input, the product's file, the marketplace, a plugin, its definition or its image |
+| `usage limit` | Anthropic refused to go on, for the plan's limit, a rate or the balance |
+| `time limit` | `time-limit` was over |
+| `crash` | Anything else: the checkout, the runner, Docker, Claude Code, keeping the answer, or cleaning up |
+| `ended without an answer` | The agent's last message was empty |
+| `cancelled` | Somebody cancelled the run, or the job's `timeout-minutes` was over |
+
+A later step reads them with `if: always()` and `steps.<id>.outputs.reason`. A job that ends before the action's first step has no outputs.
+
+- **The answer** is the agent's last message. It is the file `answer.md` in the run's artifact `answer-<agent>`, for as long as the repository keeps artifacts. It is in neither the log nor the summary. One agent can run once in a workflow run: a second artifact of the same name is refused, and that run says `crash`.
+- **The run's summary** shows the state, the reason with its detail, and the commits of the action and of the marketplace. After a failure in the container it also shows the last error from inside, without keys, at most 600 plain characters. Whoever can see the run can read that. If the workflow names a branch or tag of the action, its commit is asked of GitHub when the run starts.
+
+### What it needs
+
+- **A runner** with Linux on x86-64, Docker, Python 3.10 or later, git and openssl, and `setfacl` if its files are closed to other users.
+- **`contents: read`** for the checkout, and **`id-token: write`** for the store of keys.
+- **A folder in memory** for all that the run holds: keys, logins, plugins and the answer. It is `/dev/shm`, as on GitHub's own runners. A runner of your own can name another in the environment variable `AGENT_JOB_DIR`: a full path, letters, digits and `. _ -` only. If that folder, or `/dev/shm` without one, is not in memory, the run stops before any key is read. Docker must see the folder too. Nothing is started from it, so it may be mounted `noexec`. [In memory is not "never on a disk"](scripts/run-container.md#what-does-not): GitHub's runners may swap, and are thrown away after the job.
+
+**The last step always runs,** after success, a failure and a cancel at any step, and removes the folder with everything in it. Only when GitHub ends the job without its last steps, by "force cancel" or because the machine is gone, does nobody clean up. So a runner of your own has to empty that folder between jobs.
 
 ## Preparing a run
 
+The action does this; you need it only to call the script yourself.
+
 ```sh
 AGENT_TASK="Daily check" scripts/prepare --agent helper --config .agents/config.yml \
-  --container "$MEMORY/container" --outside "$MEMORY/outside" --caller $$ --github-app Iv1.example
+  --container "$MEMORY/container" --outside "$MEMORY/outside" --caller $$
 ```
 
-It needs Python 3.10 or later, git and openssl, and a GitHub Actions job with `permissions: id-token: write`. Give it two folders in memory, new or empty, neither inside the other. `--caller` is the process whose end ends the run, `$$` in a shell. `--github-app` is the client id of the agent's own GitHub app, for an agent that has one. The app must be installed on the repository, by its owner: another installation is never used. `--repository` and `--owner-id`, the owner's number, are the job's own unless given.
+It needs Python 3.10 or later, git and openssl, and a GitHub Actions job with `permissions: id-token: write`. Give it two folders in memory, new or empty, neither inside the other. `--caller` is the process whose end ends the run, `$$` in a shell. An agent's own GitHub app is looked up by its name, `<product>-<agent>`, with the job's login in `GITHUB_TOKEN`; it must belong to `shokobo`. `--github-app` gives its client id instead. The app must be installed on the repository, by its owner: another installation is never used. `--repository` and `--owner-id`, the owner's number, are the job's own unless given.
 
 ```mermaid
 flowchart LR
@@ -175,4 +234,4 @@ It does not yet store the agent's keys, test it or start its schedule.
 python3 -m unittest discover -s tests
 ```
 
-They take 20 to 40 minutes, need no key, and use stand-ins for Google and GitHub on the same machine. Those of the container need Docker and the internet: [what they do](scripts/run-container.md#tests). `-s tests/prepare` and `-s tests/setup` run without either. One test compares the reader of `.agents/config.yml` with PyYAML and is skipped where that is missing.
+They take 20 to 45 minutes, need no key, and use stand-ins for Google and GitHub on the same machine. Those of the action need PyYAML and read `action.yml` as GitHub's runner does, as far as this action uses it. Those of the container need Docker and the internet: [what they do](scripts/run-container.md#tests). `-s tests/action`, `-s tests/prepare` and `-s tests/setup` run without either. One test compares the reader of `.agents/config.yml` with PyYAML and is skipped where that is missing.

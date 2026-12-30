@@ -420,8 +420,8 @@ class GitHubLogin(Case):
 
     def test_without_the_apps_id_or_the_owners(self):
         w = self.world
-        self.stopped(w.prepare(app=None), "no key", "--github-app and --owner-id are needed")
-        self.stopped(w.prepare(environment={"GITHUB_REPOSITORY_OWNER_ID": None}), "no key", "--github-app and --owner-id are needed")
+        self.stopped(w.prepare(app=None), "no key", "GITHUB_TOKEN is needed to look it up, or --github-app")
+        self.stopped(w.prepare(environment={"GITHUB_REPOSITORY_OWNER_ID": None}), "no key", "--owner-id is needed")
         for app in HOSTILE:
             with self.subTest(app=app):
                 self.stopped(w.prepare(app=app), "no key", "not a client id")
@@ -431,6 +431,38 @@ class GitHubLogin(Case):
         # An agent without that identity needs neither.
         w.write_market(agent_json={"identities": {}})
         self.ok(w.prepare(app=None, environment={"GITHUB_REPOSITORY_OWNER_ID": None}))
+
+    def test_the_app_is_found_by_its_name_with_the_jobs_own_login(self):
+        w = self.world
+        job = {"GITHUB_TOKEN": w.job}
+        ran = w.prepare(app=None, environment=job)
+        self.ok(ran)
+        self.nothing_said(ran)
+        self.assertEqual([(path, login) for _, path, login in w.requests if path.startswith("/apps/")], [("/apps/example-helper", w.job)])
+        self.assertEqual(json.loads((w.outside / "renew").read_text())["github_app"], "Iv1.example")
+        for name in ("git", "openssl"):
+            self.assertNotIn(w.job.encode(), w.seen_by("environment", name))
+        for folder in (w.container, w.outside):
+            for path, content in self.files(folder).items():
+                self.assertNotIn(w.job.encode(), content, path)
+
+    def test_no_app_is_looked_up_for_an_agent_without_one(self):
+        w = self.world
+        w.write_market(agent_json={"identities": {"zulip_bot": {}}})
+        self.ok(w.prepare(app=None, environment={"GITHUB_TOKEN": w.job}))
+        self.assertEqual([path for _, path, _ in w.requests if path.startswith("/apps/")], [])
+
+    def test_an_app_that_is_not_ours_is_not_used(self):
+        w = self.world
+        good = w.apps["example-helper"]
+        for change, says in (({"owner": {"login": "somebody"}}, "does not belong to shokobo"), ({"owner": None}, "does not belong to shokobo"),
+                             ({"slug": "example-other"}, "does not belong to shokobo"), ({"client_id": None}, "no usable answer"),
+                             ({"client_id": "$(touch canary)"}, "no usable answer"), (None, "there is none that everybody can see")):
+            with self.subTest(change=change):
+                w.apps = {} if change is None else {"example-helper": good | change}
+                before = len(w.requests)
+                self.stopped(w.prepare(app=None, environment={"GITHUB_TOKEN": w.job}), "no key", says)
+                self.assertFalse([p for _, p, _ in w.requests[before:] if "secrets/" in p], "a key was read before it was known")
 
     def test_an_installation_of_another_owner_is_not_used(self):
         w = self.world

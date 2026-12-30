@@ -1,0 +1,87 @@
+#!/usr/bin/env -S python3 -I
+"""The action's last step, which always runs: removes all that the run had in memory, and says how it
+ended. It is green only if the agent answered and its answer was kept."""
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from step import CANCELLED, CRASH, REASONS, output, plain  # noqa: E402
+
+from definition import is_agent  # noqa: E402
+
+given = os.environ.get
+
+
+def removed(folder):
+    """Whether the folder is gone. What was killed a moment ago may still be writing there."""
+    if not folder:
+        return True  # there was none yet
+    if not re.fullmatch("run-agent-[0-9a-f]{16}", Path(folder).name):
+        return False
+    until = time.monotonic() + 10
+    while os.path.lexists(folder) and time.monotonic() < until:
+        shutil.rmtree(folder, ignore_errors=True)
+        time.sleep(0.05)
+    return not os.path.lexists(folder)
+
+
+def last_error():
+    try:
+        return Path(given("MEMORY", ""), "answer/said").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return ""
+
+
+def verdict():
+    """The reason and its detail, or None if the agent answered."""
+    if given("KEPT") == "success" and given("ARTIFACT"):
+        return None
+    if given("REASON") in REASONS:
+        return given("REASON"), given("DETAIL", "")
+    if given("JOB") == "cancelled":
+        return CANCELLED, "by somebody, or by the job's own timeout-minutes"
+    if given("CHECKED_OUT") == "failure":
+        return CRASH, "the repository could not be checked out, and the log says why. The job needs contents: read"
+    if given("RESULT"):
+        return CRASH, "the agent answered, but its answer could not be kept, and the log says why"
+    return CRASH, "a step ended without saying why, and the log may show it"
+
+
+def summary(agent, failed, said):
+    def code(text):
+        return f"`{plain(text) or 'not known'}`"
+    rows = [("State", code("failed" if failed else "answered"))]
+    if failed:
+        rows += [("Reason", code(failed[0])), ("Detail", code(failed[1]))]
+        if said:
+            rows.append(("Last error", code(said)))
+    else:
+        rows.append(("Answer", f"the artifact `answer-{agent}` of this run"))
+    rows += [("Commit of the action", code(given("ACTION", ""))), ("Commit of the marketplace", code(given("MARKETPLACE", "")))]
+    return f"### Agent {agent}\n\n| | |\n|---|---|\n" + "".join(f"| {name} | {text} |\n" for name, text in rows) + "\n"
+
+
+def main():
+    said = last_error()
+    clean = removed(given("MEMORY"))
+    failed = verdict()
+    if not clean:
+        failed = CRASH, "what the run had in memory could not be removed" + (f", after: {failed[0]}, {failed[1]}" if failed else "")
+    output(state="failed" if failed else "answered", reason=failed[0] if failed else "")
+    agent = given("AGENT", "") if is_agent(given("AGENT", "")) else "(not a name an agent can have)"
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as file:
+        file.write(summary(agent, failed, said))
+    if failed:
+        print(f"::error::Agent {agent} failed: {failed[0]}: {plain(failed[1])}" + (" (the run's summary has the last error)" if said else ""))
+        return 1
+    print(f"Agent {agent} answered. The answer is the artifact answer-{agent} of this run.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

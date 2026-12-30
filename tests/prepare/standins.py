@@ -49,6 +49,9 @@ class World:
         self.ask = mark("ask")  # what a job asks GitHub for its note with
         self.notes, self.runs, self.logins = {}, set(), {}  # note -> audience; Google's first logins; login -> account
         self.github_logins, self.ended = {}, []  # login -> what it was made with
+        self.job = mark("job")  # the job's own login at GitHub
+        self.apps = {"example-helper": {"slug": "example-helper", "client_id": "Iv1.example", "owner": {"login": "shokobo"}}}
+        self.commits = {}  # a branch or tag of this repository -> its commit
         self.owner = 4242  # whose installation GitHub names
         self.change = lambda made: made  # what GitHub answers instead
         self.marketplace_key = None  # what reading the marketplace needs
@@ -166,7 +169,7 @@ settings:
         """Every value that may not be in an argument or a log."""
         app = [line for line in self.app_file.read_text().splitlines() if "-----" not in line]
         keys = [v.decode().split("\n")[0].strip() for k, v in self.keys.items() if not k.endswith("github-app")]
-        return [self.ask, *self.notes, *self.runs, *self.logins, *self.github_logins, *app, *filter(None, keys),
+        return [self.ask, self.job, *self.notes, *self.runs, *self.logins, *self.github_logins, *app, *filter(None, keys),
                 *([self.marketplace_key, self.basic()] if self.marketplace_key else [])]
 
     def basic(self):
@@ -268,6 +271,10 @@ settings:
         if (method, path) == ("DELETE", "/installation/token") and login in self.github_logins:
             self.ended.append(login)
             return 200, {}
+        if (m := re.fullmatch(r"/apps/([a-z0-9-]+)", path)) and m[1] in self.apps and login in ("", self.job):
+            return 200, self.apps[m[1]]
+        if (m := re.fullmatch(r"/repos/shokobo/run-agent/commits/(.+)", path)) and m[1] in self.commits and login == self.job:
+            return 200, {"sha": self.commits[m[1]]}
         return 404, None
 
     def is_app(self, note):

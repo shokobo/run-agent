@@ -3,13 +3,40 @@ import base64
 import contextlib
 import json
 import os
+import re
 import subprocess
 import time
+import urllib.parse
 
 from common import NO_KEY, Refused, Stop, call, text_of
 
 API = "https://api.github.com"
+ORGANIZATION = "shokobo"  # it owns the app of every agent
+CLIENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 HEADERS = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+
+
+def ours(record):
+    owner = record.get("owner")
+    return isinstance(owner, dict) and str(owner.get("login")).lower() == ORGANIZATION.lower()
+
+
+def client_of(name, login):
+    """The client id of an agent's app, which GitHub gives for its name. `login` is the run's own: without
+    one, GitHub answers 60 times an hour for the whole machine."""
+    what = f"the GitHub app {name}"
+    if not login:
+        raise Stop(NO_KEY, f"{what}: the job's GITHUB_TOKEN is needed to look it up, or --github-app")
+    try:
+        record = call(what, "GET", f"{API}/apps/{urllib.parse.quote(name, safe='')}", login, headers=HEADERS)
+    except Refused as e:
+        raise Stop(NO_KEY, f"{what}: there is none that everybody can see; `scripts/agent setup` makes it" if e.status == 404 else str(e)) from None
+    if record.get("slug") != name or not ours(record):
+        raise Stop(NO_KEY, f"{what}: it does not belong to {ORGANIZATION}, so it is not used")
+    client = record.get("client_id")
+    if not isinstance(client, str) or not CLIENT.fullmatch(client):
+        raise Stop(NO_KEY, f"{what}: no usable answer")
+    return client
 
 
 def app_login(app, key_file):

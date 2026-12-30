@@ -56,7 +56,7 @@ flowchart LR
 
 - **Each login has at least 10 minutes left at any moment,** as long as GitHub and Google answer. The agent does not start with less, unless a renewal has failed.
 - **A renewed login is as narrow as the first:** made and checked by the same code as in `prepare`, from what `prepare` wrote down. Neither the product's file nor the definition is read again, and no key that does not end is fetched again.
-- **A renewal that fails is tried again** every minute, and so is one without an answer after 4 minutes. If a login ends before it worked, the run goes on, and the log says which one and why. It says so once each time that happens, and at most 20 times in a run.
+- **A renewal that fails is tried again** every minute, and so is one without an answer after 4 minutes. If a login ends before it worked, the run goes on, and the log says which one and why. It says so once each time that happens, and at most 20 times in a run, so the whole log has at most 25 lines.
 - **Whoever calls the script gives it what `prepare` had:** in a GitHub job, `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` in the environment. They do not reach the container.
 
 ## Out
@@ -75,7 +75,7 @@ flowchart LR
 | 2 | (no file) | Called wrongly. Nothing was started, and the keys were not touched |
 | 130, 143 | (no file) | Cancelled |
 
-**The log** is at most a few lines, all of them the script's own words, or those of `renew` on why it failed. Nothing from inside the container is in it, so an agent cannot give a command to what reads the log, as GitHub's runner does. A log that nobody reads is not waited for.
+**The log** is at most 25 lines, all of them the script's own words, or those of `renew` on why it failed. Nothing from inside the container is in it, so an agent cannot give a command to what reads the log, as GitHub's runner does. A log that nobody reads is not waited for.
 
 **`reason`** has three lines at most: the reason, the script's detail, and after `It said:` up to 600 characters of the last error from inside, on that one line, with any sign but the plainest replaced by `?`.
 

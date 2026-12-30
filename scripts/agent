@@ -25,7 +25,7 @@ sys.path.insert(0, str(HERE / "lib"))
 import definition  # noqa: E402
 import person  # noqa: E402
 import settings  # noqa: E402
-from app import APPS, HIDDEN, MENU, ORGANIZATION, SITE, App, Unanswered, field  # noqa: E402
+from app import APPS, HIDDEN, MENU, ORGANIZATION, SITE, App, Unanswered, field, ours  # noqa: E402
 from browser import Manifest, show  # noqa: E402
 from common import NO_KEY, REPOSITORY, Refused, Stop  # noqa: E402
 from plugins import Marketplace  # noqa: E402
@@ -263,7 +263,7 @@ def without_app(app):
     """The definition names no GitHub app, so there must be none."""
     page = app.settings_page(app.name, "/advanced", " > Edit > Advanced", "")
     there = app.named(app.name)
-    exists, key = there is HIDDEN or there is not None and app.ours(there), os.path.lexists(app.key_file)
+    exists, key = there is HIDDEN or there is not None and ours(there), os.path.lexists(app.key_file)
     if not exists and not key:
         say("Its definition has no github_app, so there is nothing to make on GitHub, and no app is to be seen.",
             f"A private one would not show here. {APPS} ({MENU}) must not list {app.name}.")

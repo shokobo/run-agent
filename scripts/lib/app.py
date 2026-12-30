@@ -13,8 +13,8 @@ from typing import NamedTuple
 import github
 import person
 from common import NO_KEY, Refused, Stop, call
+from github import ORGANIZATION, ours
 
-ORGANIZATION = "shokobo"  # it owns the app of every agent
 SITE = "https://github.com"
 MENU = f"{ORGANIZATION} > Settings > Developer settings > GitHub Apps"
 ACCOUNTS = ("User", "Organization")
@@ -134,7 +134,7 @@ class App:
 
     def named_client(self):
         there = self.named(self.name)
-        return field(there, "client_id", str, f"the app {self.name}") if there and self.ours(there) else None
+        return field(there, "client_id", str, f"the app {self.name}") if there and ours(there) else None
 
     def client_id(self):
         """Which app the key belongs to: what was kept beside it, else the app of this name."""
@@ -154,11 +154,6 @@ class App:
         for part, name, form in ((record, "slug", str), (record, "id", int), (owner, "login", str), (owner, "id", int)):
             field(part, name, form, what)
         return record
-
-    @staticmethod
-    def ours(record):
-        owner = record.get("owner")
-        return isinstance(owner, dict) and str(owner.get("login")).lower() == ORGANIZATION.lower()
 
     def installations(self):
         """[(account's number, installation)]. Anyone may install a public app, so a stranger's is only
@@ -237,13 +232,13 @@ class App:
             record = self.signed_in()
             if record is None:
                 return self.another_key(f"GitHub does not accept the key in {self.key_file}")
-            if not self.ours(record):
+            if not ours(record):
                 return [f"the app belongs to another owner than {ORGANIZATION}"], \
                     f"Delete the app and the folder {self.folder}, then run the same command again."
             if record["slug"] != self.name:
                 if self.taken is False:
                     self.taken = self.named(self.name)
-                if self.taken is not None and not self.ours(self.taken):
+                if self.taken is not None and not ours(self.taken):
                     return self.name_taken(self.taken)
                 return [f"the app is called {plain(record['slug'])}, and must be called {self.name}"], self.settings_page(
                     record["slug"], "", " > Edit", f"Set \"GitHub App name\" to {self.name}, then \"Save changes\".")
@@ -282,7 +277,7 @@ class App:
             there = self.named(self.name)
             if there is None:
                 return [f"there is no app {self.name} to be seen"], ""
-            if not self.ours(there):
+            if not ours(there):
                 return self.name_taken(there)
             page = self.settings_page(self.name, "/advanced", " > Edit > Advanced", "")
             return [f"the app {self.name} exists, but its key is not on this machine"], (
@@ -455,7 +450,7 @@ class App:
         made = self.exchange(code, wait)
         if made is None:
             return False
-        if not self.ours(made):
+        if not ours(made):
             raise Halt(f"the new app does not belong to {ORGANIZATION}, so its key was not stored",
                        "Delete that app where you made it, then run the same command again.")
         key, client = made.get("pem"), made.get("client_id")

@@ -1,0 +1,66 @@
+#!/usr/bin/env -S python3 -I
+"""The action's first step: checks the call, and makes the folder in memory for all that the run holds.
+It reads no key."""
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from step import CRASH, NO_PLUGIN, Failed, main, output  # noqa: E402
+
+import github  # noqa: E402
+from common import REPOSITORY, Refused, call  # noqa: E402
+from definition import is_agent  # noqa: E402
+
+
+def commit(repository, ref, login):
+    """The commit of this action. GitHub tells a step only the name that the workflow used."""
+    if re.fullmatch("[0-9a-f]{40}", ref):
+        return ref
+    if not REPOSITORY.fullmatch(repository) or not ref:
+        return ""
+    try:
+        sha = call("the action's commit", "GET", f"{github.API}/repos/{repository}/commits/{urllib.parse.quote(ref, safe='')}",
+                   login, headers=github.HEADERS).get("sha")
+    except Refused:
+        return ""  # worth a line in the summary, not the run
+    return sha if isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha) else ""
+
+
+def memory():
+    """The runner's own folder for a job's keys, if it names one. Never another in its place."""
+    folder = os.environ.get("AGENT_JOB_DIR") or "/dev/shm"
+    # GitHub's action that uploads the answer reads its path as a pattern, so only plain ones will do.
+    if not re.fullmatch(r"(/[A-Za-z0-9_-][A-Za-z0-9._-]*)+/?", folder):
+        raise Failed(CRASH, "AGENT_JOB_DIR of this runner is not a full path of plain letters and digits")
+    kind = subprocess.run(["stat", "--file-system", "--format=%T", "--", folder], capture_output=True, text=True)
+    if kind.stdout.strip() not in ("tmpfs", "ramfs"):
+        raise Failed(CRASH, f"this runner has no folder in memory for keys: {folder} is not one. No key was read")
+    return Path(folder) / f"run-agent-{secrets.token_hex(8)}"
+
+
+def begin():
+    output(began=time.monotonic(), action=commit(os.environ["ACTION_REPOSITORY"], os.environ["ACTION_REF"], os.environ["GITHUB_TOKEN"]))
+    if not is_agent(os.environ["AGENT"]):
+        raise Failed(NO_PLUGIN, "the input agent is not a name an agent can have")
+    if not os.environ["AGENT_TASK"].strip():
+        raise Failed(NO_PLUGIN, "the input task is empty")
+    if not re.fullmatch("[1-9][0-9]{0,3}", os.environ["TIME_LIMIT"]):
+        raise Failed(NO_PLUGIN, "the input time-limit is not a number of minutes from 1 to 9999")
+    folder = memory()
+    output(memory=folder)  # first, so that the last step knows of it whenever this one is ended
+    try:
+        folder.mkdir(mode=0o700)
+        (folder / "answer").mkdir()
+    except OSError as e:
+        raise Failed(CRASH, f"the folder in memory cannot be made: {e.strerror}") from None
+
+
+if __name__ == "__main__":
+    sys.exit(main(begin))
