@@ -278,4 +278,4 @@ It does not yet test the agent or start its schedule.
 python3 -m unittest discover -s tests
 ```
 
-They take 20 to 45 minutes, need no key, and use stand-ins for Google, GitHub and Zulip on the same machine. Those of the action need PyYAML and read `action.yml` as GitHub's runner does, as far as this action uses it. Those of the container need Docker and the internet: [what they do](scripts/run-container.md#tests). `-s tests/action`, `-s tests/prepare` and `-s tests/setup` run without either. One test compares the reader of `.agents/config.yml` with PyYAML and is skipped where that is missing.
+They take up to an hour, need no key, and use stand-ins for Google, GitHub and Zulip on the same machine. Those of the action need PyYAML and read `action.yml` as GitHub's runner does, as far as this action uses it. Those of the container need Docker and the internet: [what they do](scripts/run-container.md#tests). `-s tests/action`, `-s tests/prepare` and `-s tests/setup` run without either. One test compares the reader of `.agents/config.yml` with PyYAML and is skipped where that is missing.

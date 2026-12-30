@@ -423,7 +423,7 @@ class WhatItSaysHelps(Whole):
         return re.search(r"^Next: (.*)$", ran.text, re.M)[1]
 
     def test_a_right_that_is_missing_for_a_part(self):
-        accounts, keys = "Service Account Viewer (roles/iam.serviceAccountViewer)", "Secret Manager Admin (roles/secretmanager.admin)"
+        accounts, keys = "View Service Accounts (roles/iam.serviceAccountViewer)", "Secret Manager Admin (roles/secretmanager.admin)"
         for part, says, role in (("service-accounts", "NOT READ  the accounts", accounts), (f"list {CLAUDE}", f"NOT READ  the key {CLAUDE}", keys),
                                  (f"--secret {BOT}", f"NOT READ  the key {BOT}", keys), (f"list {APP}", f"NOT READ  the key {APP}", keys), ("secrets versions", "NOT READ  the key", keys)):
             for args in ((), ("--check",)):

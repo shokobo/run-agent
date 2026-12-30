@@ -113,7 +113,7 @@ OTHERS = ("impersonate_service_account", "access_token_file", "credential_file_o
 
 
 # What a person needs to see an account, and for a key all that this command does with it.
-SEE_ACCOUNTS = "Service Account Viewer (roles/iam.serviceAccountViewer)"
+SEE_ACCOUNTS = "View Service Accounts (roles/iam.serviceAccountViewer)"
 USE_KEYS = "Secret Manager Admin (roles/secretmanager.admin)"
 
 
