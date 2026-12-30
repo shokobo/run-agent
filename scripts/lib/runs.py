@@ -336,7 +336,7 @@ class Runs:
                 run = max(rows, key=lambda r: r.began, default=run)
             if run is None:
                 return Check(says, (f"{self.agent} was not tested yet, as far as this machine knows",), None, missing=True, ours=True, does=f"it tests {self.agent}")
-            self.last, about = run, f"{'its test run' if run.event != 'schedule' else 'its last run'} of {clock(run.began)}"
+            self.last, about = run, f"{'its test run' if run.event != 'schedule' else 'the scheduled run'} of {clock(run.began)}"
             if not run.done:
                 return Check(says, (f"{about} is still going: {self.link(run)}",), None, missing=True, ours=True, does="it waits for that run, and starts no second one")
             if why := self.stale(run):

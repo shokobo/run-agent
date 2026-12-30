@@ -590,7 +590,7 @@ class TheSchedule(Ready):
         self.actions.add("schedule", at=time.time() - 60, states=(), conclusion="failure", reason="usage limit: x")
         self.actions.add("schedule", at=time.time() - 30, states=(), conclusion="skipped")
         ran = self.site.setup("--check")
-        self.not_ready(ran, "its last run of ", "did not pass: usage limit: x", "The schedule is on, and stays on", "Next: Anthropic refused to go on.")
+        self.not_ready(ran, "the scheduled run of ", "did not pass: usage limit: x", "The schedule is on, and stays on", "Next: Anthropic refused to go on.")
         ran = self.site.setup()
         self.right(ran)
         self.assertNotIn(QUESTION, ran.text)
