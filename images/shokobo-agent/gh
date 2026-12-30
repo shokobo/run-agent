@@ -1,0 +1,6 @@
+#!/bin/sh
+# gh with the agent's login as it is at this moment: it is renewed while the agent works. Without one,
+# gh itself says that nobody is logged in.
+key=/run/agent/keys/github_app
+[ ! -s "$key" ] || export GH_TOKEN="$(cat "$key")"
+exec /opt/gh/bin/gh "$@"

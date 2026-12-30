@@ -1,0 +1,55 @@
+#!/usr/bin/env -S python3 -I
+"""Renews the logins of a run that `prepare` made ready. It runs outside the container.
+
+  renew --outside FOLDER --list                          which logins there are, and when they end
+  renew --outside FOLDER --login NAME --caller PROCESS   makes one of them again
+
+FOLDER is the one that `prepare` filled and that stays outside. Both print one line of JSON: `ends` is
+a time in seconds since 1970, `container` and `outside` are names, and `login` is the new login, which is
+left out for one that stays outside. Exit 0, or 1 with one line on the error output that says why and
+holds no login. PROCESS is as for `prepare`: when it ends, so does this, and nothing it started runs on.
+"""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+import guard  # noqa: E402
+import renewal  # noqa: E402
+from common import Stop  # noqa: E402
+
+
+def main():
+    os.umask(0o077)
+    ap = argparse.ArgumentParser(prog="renew", description="Renew a login of a run, outside its container.")
+    ap.add_argument("--outside", required=True, type=Path, help="the folder that prepare filled and that stays outside")
+    what = ap.add_mutually_exclusive_group(required=True)
+    what.add_argument("--list", action="store_true", help="which logins there are, and when they end")
+    what.add_argument("--login", metavar="NAME", help="the one to make again")
+    ap.add_argument("--caller", type=int, default=os.getppid(), help="the process whose end ends this one")
+    args = ap.parse_args()
+
+    def tell(out):
+        print(json.dumps(out), flush=True)
+    try:
+        if args.list:
+            tell(renewal.names(args.outside))
+        else:
+            # No folder to empty: what is there is still needed when a renewal fails.
+            guard.run(lambda: renewal.renew(args.login, args.outside), (), tell, args.caller)
+        return 0
+    except guard.Cancelled:
+        text = "cancelled"
+    except Stop as e:
+        text = str(e)
+    except Exception as e:  # noqa: BLE001 - its own text could repeat a login
+        text = f"unexpected {type(e).__name__}"
+    print(f"renew: {text}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

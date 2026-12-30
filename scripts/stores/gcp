@@ -19,7 +19,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
-from common import NAME, Refused, call, text_of  # noqa: E402
+from common import LIFETIME, NAME, Refused, call, text_of  # noqa: E402
 
 STS = "https://sts.googleapis.com/v1/token"
 ACCOUNTS = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts"
@@ -51,7 +51,7 @@ def github_note(provider):
 def login_as(account, login):
     what = f"a login as {account.split('@')[0]}"
     return text_of(call(what, "POST", f"{ACCOUNTS}/{account}:generateAccessToken", login,
-                        {"scope": [SCOPE], "lifetime": "3600s"}), "accessToken", what)
+                        {"scope": [SCOPE], "lifetime": f"{LIFETIME}s"}), "accessToken", what)
 
 
 def sign_in(agent, project, provider, kept, own):
@@ -65,7 +65,10 @@ def sign_in(agent, project, provider, kept, own):
         "scope": SCOPE,
     }), "access_token", what)
     login = login_as(f"agent-{agent}@{project}.iam.gserviceaccount.com", run)
-    kept.write_text(login)
+    # In one step: a renewal that is broken off leaves the login before it.
+    new = kept.with_name(kept.name + ".new")
+    new.write_text(login)
+    new.replace(kept)
     if own:
         sys.stdout.write(login_as(f"agent-{agent}-run@{project}.iam.gserviceaccount.com", login))
 

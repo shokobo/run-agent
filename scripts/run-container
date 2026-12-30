@@ -13,6 +13,7 @@ import resource
 import secrets
 import select
 import selectors
+import shutil
 import signal
 import stat
 import subprocess
@@ -21,9 +22,11 @@ import tarfile
 import tempfile
 import time
 
-BASE = pathlib.Path(__file__).resolve().parent.parent / "images" / "shokobo-agent"
+HERE = pathlib.Path(__file__).resolve().parent
+BASE = HERE.parent / "images" / "shokobo-agent"
 AGENT_UID = 1000  # the user `node` of the image
 IN_CONTAINER = "/run/agent"  # in memory; start-agent unpacks everything there
+LOGINS = "/run/logins"  # in the container, read-only: the logins that are renewed
 
 NO_KEY, NO_PLUGIN, USAGE_LIMIT = "no key", "no plugin", "usage limit"
 TIME_LIMIT, CRASH, NO_ANSWER = "time limit", "crash", "ended without an answer"
@@ -34,6 +37,11 @@ MAX_KEYS, MAX_VALUES, MAX_PLUGIN, MAX_TASK = 64 << 10, 1 << 20, 32 << 20, 4 << 2
 # and the last MAX_TAIL of its errors are kept, and few lines are parsed: so whatever it prints, and
 # however much, this program stays small and hears a signal at once.
 READ, MAX_LINE, LAST_LINES, MAX_TAIL, MAX_SAID = 64 << 10, 1 << 20, 4, 64 << 10, 600
+
+# Seconds. A login is renewed when it has RENEW_AT left, and the agent does not start with less than
+# LEAST. A renewal may take ATTEMPT, and one that failed is tried again after RETRY.
+RENEW_AT, LEAST, ATTEMPT, RETRY = 30 * 60, 10 * 60, 240, 60
+MAX_ENDED = 20  # lines in the log about logins that ended, however long the run
 
 
 class Wrong(Exception):
@@ -82,18 +90,46 @@ def read_flat(folder, limit, name_form):
     return out
 
 
-def take_keys(folder):
-    """Reads the keys and deletes them with their folder, so that from here on they are in no file."""
+def check_in_memory(option, folder):
+    kind = subprocess.run(["stat", "--file-system", "--format=%T", "--", folder], capture_output=True, text=True)
+    if kind.stdout.strip() not in ("tmpfs", "ramfs"):
+        raise Wrong(f"{option}: must be in memory (tmpfs), not on a disk")
+
+
+def check_apart(secret, given):
+    """Stops if a folder that holds keys is inside something that is opened or copied to the agent, or
+    around it. Both are lists of (option, path). Folders are compared by what they are and not by
+    name, so that a link or a second mount of the same folder counts too."""
+    def upwards(path):
+        real, out = pathlib.Path(os.path.realpath(path)), []
+        for at in (real, *real.parents):
+            try:
+                info = os.stat(at)
+            except FileNotFoundError:
+                return []  # not there: refused later, by its own name
+            out.append((info.st_dev, info.st_ino))
+        return out
+    for one, folder in secret:
+        for other, path in given:
+            a, b = upwards(folder), upwards(path)
+            if a and b and one != other and (a[0] in b or b[0] in a):
+                raise Wrong(f"{one} and {other}: one is inside the other, so the agent could read what must stay outside")
+
+
+def take_keys(folder, renewed=()):
+    """Reads the keys and deletes them with their folder, so that from here on they are in no file.
+    The folder stays, empty, if it is needed for logins that are renewed."""
     info = os.lstat(folder)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise Wrong("--keys: must be a folder of your own that is closed to others (mode 0700)")
-    kind = subprocess.run(["stat", "--file-system", "--format=%T", "--", folder], capture_output=True, text=True)
-    if kind.stdout.strip() not in ("tmpfs", "ramfs"):
-        raise Wrong("--keys: must be in memory (tmpfs), so that no key is ever written to disk")
+    check_in_memory("--keys", folder)
     keys = read_flat(folder, MAX_KEYS, r"[A-Za-z0-9][A-Za-z0-9._-]*")
+    if not set(renewed) <= set(keys):
+        raise Wrong("--renew: names a login that is not in --keys")
     for name in keys:
         os.unlink(os.path.join(folder, name))
-    os.rmdir(folder)
+    if not renewed:
+        os.rmdir(folder)
     return keys
 
 
@@ -158,7 +194,7 @@ class Keys:
 
     def __init__(self, keys):
         self.pieces, self.short = {}, {}
-        for name, data in keys.items():
+        for name, data in keys:  # a name can come again, with another login
             text = data.decode("utf-8", "replace").replace("\\n", "\n").strip()
             secret = [w for w in re.findall(r"[A-Za-z0-9+/_-]{16,}=*", text) if re.search("[0-9]", w)]
             if "\n" not in text and not text.startswith("{") and len(text) >= 8:
@@ -284,6 +320,136 @@ def keep_out_of_core_dumps():
                     "raise it to 1 (ulimit -c, LimitCORE)") from None
 
 
+# --- Logins that end before a long run does ------------------------------------------------------
+
+class Logins:
+    """Has the logins renewed by the program `renew`, beside this one, and puts each new one where the
+    agent reads it: in a folder in memory that is mounted read-only in its container. So nothing is
+    asked of the agent or read from it, and nothing it does can hold up or change what is put there."""
+
+    def __init__(self, run, outside):
+        self.run, self.outside = run, outside
+        self.home = self.folder = None  # `folder` is what the container sees. `home` is closed to others
+        self.ends, self.inside, self.next = {}, [], {}
+        self.tried, self.said, self.lines = {}, set(), 0  # why each failed last, if it did; which ends were logged
+        self.child = self.name = self.until = self.out = self.errors = None
+        if outside is None:
+            return
+        check_in_memory("--renew", outside)
+        try:
+            done = subprocess.run([str(HERE / "renew"), "--outside", outside, "--list"], capture_output=True, timeout=30,
+                                  stdin=subprocess.DEVNULL, start_new_session=True)
+            listed = json.loads(done.stdout)
+            self.inside = list(listed["container"])
+            self.ends = dict.fromkeys([*self.inside, *listed["outside"]], float(listed["ends"]))
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+            raise Wrong("--renew: must be the folder that prepare filled to stay outside the container") from None
+        self.next = dict.fromkeys(self.ends, 0.0)
+
+    def open(self, home):
+        """Where the logins are from now on. Closed to others: `home`, not the folder in it, as the
+        agent's user is another one."""
+        self.home, self.folder = home, os.path.join(home, "logins")
+        os.mkdir(self.folder)
+        os.chmod(self.folder, 0o755)
+        for name, data in self.run.keys.items():
+            if name in self.inside:
+                self.put(name, data)
+
+    def put(self, name, data):
+        """In one step: who reads it gets the old one or the new one, whole."""
+        new = os.path.join(self.home, "new")
+        with open(new, "wb") as file:
+            os.fchmod(file.fileno(), 0o644)
+            file.write(data)
+        os.replace(new, os.path.join(self.folder, name))
+
+    def ready(self):
+        """Whether each login of the agent lasts a while, or could not be renewed."""
+        return all(self.ends[name] - time.time() >= LEAST or name in self.tried for name in self.inside)
+
+    def step(self):
+        """Called again and again while the run waits; never waits itself."""
+        now = time.time()
+        for name in self.ends:
+            if self.ends[name] <= now and name in self.tried and name not in self.said and self.lines < MAX_ENDED:
+                self.said.add(name)
+                self.lines += 1
+                log(f"the login {name} has ended and is not renewed yet: {self.tried[name]}")
+        if self.child:
+            if self.run.ended(self.child):
+                self.take()
+            elif time.monotonic() > self.until:
+                self.stop()
+                self.failed(f"no answer in {ATTEMPT} seconds")
+            return
+        due = [name for name in self.ends if self.ends[name] - now < RENEW_AT and self.next[name] <= time.monotonic()]
+        if due:
+            self.ask(min(due, key=self.next.get))
+
+    def ask(self, name):
+        self.name, self.until, self.out, self.errors = name, time.monotonic() + ATTEMPT, Tail(), Tail()
+        try:
+            self.child = subprocess.Popen([str(HERE / "renew"), "--outside", self.outside, "--login", name, "--caller", str(os.getpid())],
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+                                          start_new_session=True)
+        except OSError as e:
+            return self.failed(f"renew cannot be started: {e.strerror}")
+        self.run.read(self.child.stdout, self.out.take)
+        self.run.read(self.child.stderr, self.errors.take)
+
+    def take(self):
+        code, name, self.child = self.child.returncode, self.name, None
+        if code:
+            return self.failed(self.errors.text())
+        try:
+            answer = json.loads(self.out.kept)
+            ends = float(answer["ends"])
+            if name in self.inside:
+                login = answer["login"].encode()
+                if not 0 < len(login) <= MAX_KEYS:
+                    raise ValueError
+                self.run.given.append((name, login))  # first, so that it is taken out of the answer whatever follows
+                self.put(name, login)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return self.failed("renew gave no login")
+        except OSError as e:
+            return self.failed(f"the new login cannot be written: {e.strerror}")
+        self.ends[name], self.name = ends, None
+        self.tried.pop(name, None)
+        self.said.discard(name)
+        self.next[name] = time.monotonic() + RETRY
+
+    def failed(self, why):
+        """`why` is of this program or of `renew`, both of which say no login."""
+        self.tried[self.name] = plain(Keys(self.run.given).out_of(why))[:300]
+        self.next[self.name], self.name = time.monotonic() + RETRY, None
+
+    def stop(self):
+        """Ends a renewal that is under way, with all it started. `renew` does that when it is told to;
+        when it is killed, its own watcher does."""
+        child, self.child = self.child, None
+        if not child:
+            return
+        for stream in (child.stdout, child.stderr):
+            if not stream.closed:
+                self.run.streams.unregister(stream.fileno())
+                stream.close()
+        child.terminate()
+        try:
+            child.wait(3)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+    def remove(self):
+        if self.home:
+            try:
+                shutil.rmtree(self.home)
+            except OSError as e:
+                raise Failed(CRASH, f"could not be removed: the folder with the logins, {e.strerror}") from None
+
+
 # --- Docker --------------------------------------------------------------------------------------
 
 def docker(*args, timeout=60):
@@ -330,6 +496,8 @@ class Run:
         self.network = None
         self.children = []
         self.keys = {}
+        self.given = []  # (name, key) of all that the agent ever had, the renewed logins too
+        self.logins = Logins(self, None)
         self.streams = selectors.DefaultSelector()
 
     # Signals only leave a note. It is read where the run waits, so never between making something
@@ -347,6 +515,7 @@ class Run:
         end = time.monotonic() + seconds
         while not done():
             self.check()
+            self.logins.step()
             left = end - time.monotonic()
             if left <= 0:
                 return False
@@ -506,7 +675,7 @@ class Run:
         if not self.keys.get("claude", b"").strip():
             raise Failed(NO_KEY, "there is no key named claude, or it is empty")
         files = {"task": (args.task_text, False)}
-        files |= {f"keys/{name}": (data, False) for name, data in self.keys.items()}
+        files |= {f"keys/{name}": (data, False) for name, data in self.keys.items() if name not in self.logins.inside}
         files |= {f"values/{name}": (data, False) for name, data in args.value_files.items()}
         if not args.plugin:
             raise Failed(NO_PLUGIN, "none was given")
@@ -539,13 +708,17 @@ class Run:
         self.check()
 
         memory = f"size={args.memory},mode=0700,uid={AGENT_UID},gid={AGENT_UID},nosuid,nodev,exec"
-        mount = args.checkout.replace('"', '""')
+
+        def mount(source, target):
+            source = source.replace('"', '""')
+            return ("--mount", f'type=bind,"source={source}",target={target},readonly')
+        self.wait(self.logins.ready)
         self.create(self.agent, image, [
             "--network", f"container:{self.wall}", "--pid", f"container:{self.wall}",
             "--user", f"{AGENT_UID}:{AGENT_UID}", "--entrypoint", "start-agent",
             "--memory", args.memory, "--memory-swap", args.memory, "--pids-limit", str(args.processes),
             "--tmpfs", f"{IN_CONTAINER}:{memory}", "--tmpfs", f"/home/node:{memory}", "--tmpfs", f"/tmp:{memory}",
-            "--mount", f'type=bind,"source={mount}",target=/checkout,readonly',
+            *mount(args.checkout, "/checkout"), *(mount(self.logins.folder, LOGINS) if self.logins.inside else ()),
             "--env", "HOME=/home/node", "--env", f"AGENT={args.agent or ''}"])
         agent = self.child("docker", "start", "--attach", "--interactive", self.agent,
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -599,6 +772,7 @@ def main():
     ap.add_argument("--agent", metavar="NAME", help="the plugins' agent to run as, such as demo:demo")
     ap.add_argument("--checkout", required=True, metavar="FOLDER", help="what the agent starts in, read-only")
     ap.add_argument("--keys", required=True, metavar="FOLDER", help="one file a key, in memory; deleted at once")
+    ap.add_argument("--renew", metavar="FOLDER", help="the folder that prepare filled to stay outside: the logins are renewed from it")
     ap.add_argument("--values", metavar="FOLDER", help="one file an environment variable, PRODUCT_...")
     ap.add_argument("--time-limit", required=True, type=int, metavar="SECONDS")
     ap.add_argument("--out", required=True, metavar="FOLDER", help="where answer.md, or reason, is written")
@@ -620,9 +794,13 @@ def main():
         for option, folder in (("--out", args.out), ("--checkout", args.checkout), ("--image", args.image), ("--values", args.values)):
             if folder and not os.path.isdir(folder):
                 raise Wrong(f"{option}: there is no such folder")
-        args.checkout = os.path.realpath(args.checkout)
-        if re.search(r"[\r\n]", args.checkout):
-            raise Wrong("--checkout: its path has a line break")
+        args.checkout, keys = os.path.realpath(args.checkout), os.path.realpath(args.keys)
+        for option, path in (("--checkout", args.checkout), ("--keys", keys)):
+            if re.search(r"[\r\n]", path):
+                raise Wrong(f"{option}: its path has a line break")
+        keys_in = [("--keys", args.keys), *([("--renew", args.renew)] if args.renew else [])]
+        check_apart(keys_in, [("--keys", args.keys), ("--checkout", args.checkout), ("--task", args.task), *(("--plugin", p) for p in args.plugin),
+                              *((option, path) for option, path in (("--values", args.values), ("--image", args.image)) if path)])
         check_checkout(args.checkout)
         args.task_text = read_file(args.task, MAX_TASK)
         if not args.task_text.strip():
@@ -632,14 +810,20 @@ def main():
             raise Wrong("--values: a value holds a zero byte")
         for name in ("answer.md", "reason"):
             (out / name).unlink(missing_ok=True)
-        run.keys = take_keys(args.keys)
+        logins = Logins(run, args.renew)
+        run.keys = take_keys(args.keys, logins.inside)
+        run.given = list(run.keys.items())
     except (Wrong, OSError) as e:
         log(str(e))
         return 2
 
     failed = answer = None
     try:
-        answer = Keys(run.keys).out_of(run.go())
+        if logins.inside:
+            logins.open(keys)
+        run.logins = logins
+        text = run.go()
+        answer = Keys(run.given).out_of(text)
     except Failed as e:
         failed = e
     except Cancelled:
@@ -649,11 +833,13 @@ def main():
     for child in run.children:
         if child.poll() is None:
             child.kill()
-    try:
-        run.remove()
-    except Failed as e:
-        failed = Failed(CRASH, f"{failed.reason}, {failed.detail}; and what it made {e.detail}" if failed else f"what it made {e.detail}",
-                        failed.said if failed else "")
+    logins.stop()
+    for remove in (run.remove, logins.remove):
+        try:
+            remove()
+        except Failed as e:
+            failed = Failed(CRASH, f"{failed.reason}, {failed.detail}; and what it made {e.detail}" if failed else f"what it made {e.detail}",
+                            failed.said if failed else "")
     if run.signal and not (failed and failed.reason == CRASH):
         log("cancelled; nothing is left")
         return 128 + run.signal
@@ -664,7 +850,7 @@ def main():
     except OSError as e:
         failed = Failed(CRASH, "answer.md cannot be written", str(e))
     # First without keys, then cut: half a key could not be recognised.
-    said = plain(Keys(run.keys).out_of(failed.said))[-MAX_SAID:]
+    said = plain(Keys(run.given).out_of(failed.said))[-MAX_SAID:]
     log(f"{failed.reason}: {failed.detail}" + ("; more in the file named reason" if said else ""))
     with contextlib.suppress(OSError):
         (out / "reason").write_text(f"{failed.reason}\n{plain(failed.detail)}\n" + (f"It said: {said}\n" if said else ""))

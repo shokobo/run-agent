@@ -1,0 +1,9 @@
+#!/bin/sh
+# git asks this for a login to https://github.com, and nowhere else, each time it needs one.
+[ "$1" = get ] || exit 0
+key=/run/agent/keys/github_app
+if [ -s "$key" ]; then
+  printf 'username=x-access-token\npassword=%s\n' "$(cat "$key")"
+else
+  echo "no login: this agent has none for GitHub" >&2
+fi

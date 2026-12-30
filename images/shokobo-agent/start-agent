@@ -6,6 +6,13 @@ umask 077
 cd /run/agent
 tar -x --no-same-owner
 
+# The logins that are renewed from outside, in a folder that only the outside can change.
+for file in /run/logins/*; do
+  [ ! -e "$file" ] || ln -s "$file" keys/
+done
+# gh and git look for theirs themselves. gcloud reads the file named here each time it is called.
+[ ! -e keys/gcp_service_account ] || export CLOUDSDK_AUTH_ACCESS_TOKEN_FILE=$PWD/keys/gcp_service_account
+
 for file in values/*; do
   [ ! -e "$file" ] || export "${file#values/}=$(<"$file")"
 done
