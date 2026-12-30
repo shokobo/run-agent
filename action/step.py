@@ -2,7 +2,9 @@
 import os
 import re
 import secrets
+import shutil
 import sys
+import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -12,6 +14,7 @@ from common import NO_KEY, NO_PLUGIN  # noqa: E402
 
 USAGE_LIMIT, TIME_LIMIT, CRASH, NO_ANSWER = "usage limit", "time limit", "crash", "ended without an answer"
 CANCELLED = "cancelled"
+KEYS_IN = ("container", "outside")  # the folders of a run's memory that hold keys
 REASONS = (NO_KEY, NO_PLUGIN, USAGE_LIMIT, TIME_LIMIT, CRASH, NO_ANSWER, CANCELLED)
 
 
@@ -37,6 +40,17 @@ def output(**values):
         for name, value in values.items():
             end = secrets.token_hex(16)
             file.write(f"{name}<<{end}\n{value}\n{end}\n")
+
+
+def removed(folder, seconds):
+    """Whether the folder is gone. What was killed a moment ago may still be writing there."""
+    until = time.monotonic() + seconds
+    while os.path.lexists(folder):
+        shutil.rmtree(folder, ignore_errors=True)
+        if time.monotonic() > until:
+            return False
+        time.sleep(0.02)
+    return True
 
 
 def main(step):

@@ -1,9 +1,10 @@
 #!/bin/bash
 # Closes the network that the agent's container shares with this one, says so, and holds it for as
-# long as standard input is open. The arguments are the machine's own addresses.
+# long as standard input is open. The arguments are the addresses and networks of
+# the machine and of what it stands on.
 #
-# Open to the agent: names, through Docker's own resolver, and public IPv4 addresses. All rules come
-# into force in one step or not at all.
+# Open to the agent: names, through Docker's own resolver, and public IPv4 addresses but those. All
+# rules come into force in one step or not at all.
 set -euo pipefail
 own=
 for address in "$@"; do own+=", $address"; done
@@ -14,7 +15,10 @@ table inet wall {
     # Not public: https://www.iana.org/assignments/iana-ipv4-special-registry
     elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12,
                  192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15,
-                 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3$own }
+                 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3,
+                 # Counts as public, but is the host of a machine at Azure, where GitHub's runners are:
+                 # https://learn.microsoft.com/azure/virtual-network/what-is-ip-address-168-63-129-16
+                 168.63.129.16$own }
   }
   chain out {
     type filter hook output priority filter; policy drop;

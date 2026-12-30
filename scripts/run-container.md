@@ -92,7 +92,12 @@ flowchart LR
    - any run of 16 or more letters, digits and `+ / _ -` with a digit in it. A name or an address from a key file can be one, and is then missing from the answer.
 
    Nothing else is: not a password without a digit under another name, for example, or as one of two bare lines.
-4. **The network is closed before the agent's container is made.** A second container holds the network and refuses, in one step or not at all, every address that is not public, every address of this machine and all of IPv6. Names are asked through Docker's resolver. Nothing from outside can open a port of the agent.
+4. **The network is closed before the agent's container is made.** A second container holds the network and refuses the rest in one step or not at all. The agent reaches names, through Docker's resolver, and public IPv4 addresses. It does not reach:
+   - any address that is not public, so also no provider's metadata address, and nothing over IPv6;
+   - this machine, at any of its addresses, and what it stands on, also where those addresses are public: the networks it is directly on, its routers and its name servers;
+   - `168.63.129.16`, which looks public and is the host under a machine at Azure, so under GitHub's own runners.
+
+   What a provider offers at an ordinary public address is as open as the rest of the internet. Nothing from outside can open a port of the agent.
 5. **The end of the script is the end of the agent.** The second container stops when the script does, however that ends, and the agent's processes stop with it.
 6. **Nothing is left** after success, a failure, the time limit or a cancel, also in the middle of a renewal: no process, container, network, volume or key. The folder given with `--renew` is the caller's to empty. A cancel takes about a second, also while the agent prints without end. Images stay.
 7. **A run uses the image it built,** by the id that `docker build` returned. Docker's cache decides by the files' content whether there is anything to build.

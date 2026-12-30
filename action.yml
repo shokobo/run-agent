@@ -15,19 +15,29 @@ inputs:
 outputs:
   state:
     description: answered or failed.
-    value: ${{ steps.end.outputs.state }}
+    value: ${{ steps.end.outputs.state || 'failed' }}
   reason:
     description: Why it failed, as README.md lists them. Empty when it answered.
-    value: ${{ steps.end.outputs.reason }}
+    # What the steps before said, or a crash, if the last step was killed before it could say anything.
+    value: >-
+      ${{ steps.end.outputs.reason
+      || steps.end.outputs.state == '' && steps.begin.outputs.reason
+      || steps.end.outputs.state == '' && steps.run.outputs.reason
+      || steps.end.outputs.state == '' && 'crash'
+      || '' }}
 
 # No text from outside stands in a script: each comes as an environment variable. `exec` makes the
-# program the step's own process, the only one that GitHub signals when a run is cancelled.
+# program the step's own process, the only one that GitHub signals when a run is cancelled. No step starts
+# in the checkout, so that nothing there is taken for a program or a setting. With `timeout-minutes` on
+# the step that uses this action, GitHub ends every step in here when that time is over, and the last one
+# mostly before it can do anything. `action/keeper` removes the keys then, and the outputs do without it.
 runs:
   using: composite
   steps:
     - name: Begin
       id: begin
       shell: bash
+      working-directory: ${{ github.action_path }}
       run: exec "$GITHUB_ACTION_PATH/action/begin"
       env:
         AGENT: ${{ inputs.agent }}
@@ -46,6 +56,7 @@ runs:
     - name: Run the agent
       id: run
       shell: bash
+      working-directory: ${{ github.action_path }}
       run: exec "$GITHUB_ACTION_PATH/action/run"
       env:
         AGENT: ${{ inputs.agent }}
@@ -60,7 +71,7 @@ runs:
       if: steps.run.outputs.result == 'github_workflow_artifact'
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: answer-${{ inputs.agent }}
+        name: answer-${{ steps.begin.outputs.agent }}
         path: ${{ steps.begin.outputs.memory }}/answer/answer.md
         if-no-files-found: error
 
@@ -68,9 +79,13 @@ runs:
       id: end
       if: always()
       shell: bash
-      run: exec "$GITHUB_ACTION_PATH/action/end"
-      env:
-        AGENT: ${{ inputs.agent }}
+      working-directory: ${{ github.action_path }}
+      # Signals are ignored: a step that has begun has 10 seconds left when they come.
+      run: |
+        trap '' INT TERM HUP
+        exec "$GITHUB_ACTION_PATH/action/end"
+      env:  # nothing here can be so large that the step does not start
+        AGENT: ${{ steps.begin.outputs.agent }}
         MEMORY: ${{ steps.begin.outputs.memory }}
         ACTION: ${{ steps.begin.outputs.action }}
         MARKETPLACE: ${{ steps.run.outputs.marketplace }}

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -I
 """Runs one agent, once, in a container of its own. See run-container.md beside this file."""
 import argparse
 import collections
@@ -15,6 +15,7 @@ import select
 import selectors
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -467,13 +468,23 @@ def docker(*args, timeout=60):
     return done.stdout.strip()
 
 
-def machine_addresses():
-    """Every IPv4 address of this machine. Most are private and closed to the agent anyway; a public
-    one would lead to the ports published here."""
-    found = re.findall(r"\|-- ([0-9.]+)\n\s+/32 host LOCAL", pathlib.Path("/proc/net/fib_trie").read_text())
-    if not found:
+def machine_addresses(proc="/proc/net", resolvers=("/etc/resolv.conf", "/run/systemd/resolve/resolv.conf")):
+    """The IPv4 addresses of this machine and of what it stands on: the networks it is on, its routers and
+    its name servers. Most are private and closed to the agent anyway. A public one would lead to the ports
+    published here, to a neighbour, or to a service that the provider has for its own machines only."""
+    proc = pathlib.Path(proc)
+    trie = (proc / "fib_trie").read_text()
+    own = re.findall(r"\|-- ([0-9.]+)\n\s+/32 host LOCAL", trie)
+    if not own:
         raise Failed(CRASH, "this machine's own addresses cannot be read, so they cannot be closed")
-    return sorted(set(found))
+    # A wider one is no network but the way to all others, such as a VPN's two halves of the internet.
+    networks = {f"{address}/{bits}" for address, lines in re.findall(r"\|-- ([0-9.]+)\n((?:\s+/\d+ .*\n?)+)", trie)
+                for bits in re.findall(r"/(\d+) link UNICAST", lines) if int(bits) >= 8}
+    routers = [socket.inet_ntoa(int(line.split()[2], 16).to_bytes(4, "little"))
+               for line in (proc / "route").read_text().splitlines()[1:] if line.strip()]
+    servers = [found for file in map(pathlib.Path, resolvers) if file.is_file()
+               for found in re.findall(r"^\s*nameserver\s+(\d+\.\d+\.\d+\.\d+)\s*$", file.read_text(), re.M)]
+    return sorted({*own, *networks, *routers, *servers} - {"0.0.0.0"})
 
 
 def outer_uid(pid):

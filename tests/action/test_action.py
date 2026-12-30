@@ -2,6 +2,7 @@
 `prepare` is the real one, against the stand-ins for Google and GitHub of tests/prepare. A few lines of
 shell take the place of `run-container`; tests/container/test_whole_action.py has the real one.
 """
+import json
 import os
 import re
 import shutil
@@ -56,6 +57,7 @@ class Case(unittest.TestCase):
     def holds_always(self, job):
         """However it ended: nothing is left, nothing was run, one state, and no secret or answer is said."""
         self.assertEqual(list(self.memory.iterdir()), [])
+        self.nothing_runs()
         self.assertEqual([str(p) for p in self.world.folder.rglob("canary")], [])
         self.assertEqual(job.ran[-1], "end")
         state, reason = job.outputs["state"], job.outputs["reason"]
@@ -73,6 +75,15 @@ class Case(unittest.TestCase):
             for text in (self.said, self.shown, job.echo):
                 self.assertNotIn(secret, text)
             self.assertNotIn(secret.encode(), self.world.seen_by("arguments"))
+
+    def nothing_runs(self):
+        """Only this test's programs have its folder in their command line. `keeper` needs a moment to see that
+        its work is done."""
+        until, left = time.monotonic() + 3, True
+        while left:
+            left = subprocess.run(["pgrep", "-af", str(self.world.folder)], capture_output=True, text=True).stdout
+            self.assertLess(time.monotonic(), until, left)
+            time.sleep(0.02)
 
     def failed(self, job, reason, says=""):
         self.assertEqual((job.outputs, job.conclusion), ({"state": "failed", "reason": reason}, "failure"), self.said)
@@ -241,8 +252,10 @@ class OneReason(Shell):
         self.assertFalse((self.world.folder / "arguments").exists())
 
     def test_a_step_that_cannot_start(self):
-        job = self.job(task="x" * 200_000)  # more than Linux takes in one variable
-        self.failed(job, "crash", "a step ended without saying why")
+        """More than Linux takes in one variable. No input can keep the last step from starting."""
+        for name in ("agent", "task", "time_limit"):
+            with self.subTest(name):
+                self.failed(self.job(**{name: "x" * 200_000}), "crash", "a step ended without saying why")
 
     def test_what_is_left_and_cannot_be_removed(self):
         self.how(f'{self.ANSWER}; chmod 500 {self.memory}')
@@ -288,9 +301,6 @@ class Cancelled(Shell):
         began = time.monotonic()
         job = self.job(cancel=cancel, **more)
         self.assertEqual((job.outputs, job.conclusion), ({"state": "failed", "reason": "cancelled"}, "cancelled"), self.said)
-        # Nothing of it runs on. Only this test's processes have its folder in their command line.
-        left = subprocess.run(["pgrep", "-f", str(self.world.folder)], capture_output=True, text=True).stdout.split()
-        self.assertEqual(left, [])
         return time.monotonic() - began
 
     def test_before_and_in_every_step(self):
@@ -336,11 +346,96 @@ class Cancelled(Shell):
         job = self.job(cancel=lambda at: at == ("in", "end"))
         self.assertEqual((job.outputs["state"], job.conclusion), ("answered", "cancelled"))
 
+    def nothing_runs(self):
+        """A step that was killed leaves its program a while to end."""
+
     def holds_always(self, job):
         if job.outputs["state"] == "answered":  # kept, although the job was cancelled after that
             self.assertEqual(list(self.memory.iterdir()), [])
         else:
             super().holds_always(job)
+
+
+class StepsOwnTime(Shell):
+    """`timeout-minutes` on the step that uses the action. GitHub then ends every step in it, also the last."""
+
+    def late(self, folders=1, **settings):
+        """The outputs. GitHub's program is another process here, so that it can end."""
+        code = f"""
+import json, pathlib, sys
+sys.path[:0] = [{str(HERE)!r}]
+from runner import Job
+job = Job(pathlib.Path({str(self.world.folder)!r}), pathlib.Path({str(self.workspace)!r}), {self.environment!r},
+          {{"agent": "helper", "task": "Daily check"}}, {self.world.job!r})
+vars(job).update({settings!r})
+job.run()
+print(json.dumps([job.outputs, job.conclusion]), flush=True)
+sys.stdin.read()"""
+        job = subprocess.Popen([sys.executable, "-B", "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            outputs, conclusion = json.loads(job.stdout.readline())
+            self.soon(lambda: [p for p in self.memory.rglob("*") if p.name in ("container", "outside")], "keys are left")
+            self.assertEqual({p.name for p in self.memory.rglob("*") if p.is_file()} - {"said", "reason", "answer.md"}, set())
+            self.assertEqual(len(list(self.memory.iterdir())), folders)
+        finally:
+            job.communicate()
+        self.soon(lambda: list(self.memory.iterdir()), "the job is over, and something is left")
+        self.nothing_runs()
+        self.assertEqual((outputs["state"], conclusion), ("failed", "failure"))
+        return outputs["reason"]
+
+    def soon(self, left, what):
+        until = time.monotonic() + 5
+        while now := left():
+            self.assertLess(time.monotonic(), until, f"{what}: {now}")
+            time.sleep(0.02)
+
+    def test_it_is_over_while_the_agent_works(self):
+        self.how("trap 'kill %1; exit 143' TERM; sleep 60 & wait")
+        self.assertEqual(self.late(minutes=4 / 60), "cancelled")
+
+    def test_the_agents_step_has_to_be_killed(self):
+        self.how("trap '' TERM; for i in {1..14}; do sleep 1; done; exit 143")
+        self.assertEqual(self.late(minutes=4 / 60), "crash")
+
+    def test_it_is_over_while_keys_are_fetched(self):
+        self.world.market_hangs = True
+        self.assertEqual(self.late(minutes=3 / 60), "cancelled")
+
+    def test_it_is_over_after_the_agent_failed(self):
+        self.how("""trap '' TERM; sleep 4; printf '%s\\n' "usage limit" "as it says" >"$out/reason"; exit 12""")
+        self.assertEqual(self.late(minutes=3 / 60), "usage limit")
+
+    def test_it_is_over_in_the_steps_around_it(self):
+        self.assertEqual(self.late(folders=0, minutes=0), "crash")
+        self.assertEqual(self.late(folders=0, over_in="begin"), "crash")
+        self.assertEqual(self.late(minutes=5 / 60, slow={"checkout": 6}), "crash")
+        self.assertEqual(self.late(minutes=8 / 60, slow={"keep": 9}), "crash")
+
+    def test_it_is_over_in_the_last_step(self):
+        """It has begun, so it goes on."""
+        job = self.job(prepare_job=lambda job: vars(job).update(over_in="end"))
+        self.assertEqual(job.outputs, {"state": "answered", "reason": ""})
+
+    def holds_always(self, job):
+        """GitHub shows the step as failed, although all was done."""
+        self.assertEqual((list(self.memory.iterdir()), job.conclusion), ([], "failure"))
+        self.assertIn("| State | `answered` |", self.shown)
+
+
+class NothingFromTheCheckout(Shell):
+    def test_nothing_in_it_runs_outside_the_container(self):
+        """Whatever the job's environment says that leads to the current folder."""
+        w = self.world
+        shutil.copy(ROOT / "scripts/run-container", w.scripts / "run-container")  # the real one, to where it asks for Docker
+        for name in ("argparse.py", "secrets.py", "json.py", "docker", "git", "stat", "python3", "openssl", "bash", "startup"):
+            (self.workspace / name).write_text(f"#!/bin/sh\ntouch {w.folder}/canary\n" if "." not in name else f"open({str(w.folder / 'canary')!r}, 'w')\n")
+            (self.workspace / name).chmod(0o755)
+        no_docker = {"DOCKER_HOST": "unix:///nonexistent"}
+        for more in ({"PYTHONPATH": "."}, {"PYTHONPATH": "/opt/lib:"}, {"PYTHONPATH": str(self.workspace)}, {"PATH": f".:{self.environment['PATH']}"},
+                     {"PATH": f":{self.environment['PATH']}"}, {"BASH_ENV": "startup"}, {"BASH_ENV": "./startup"}):
+            with self.subTest(more):
+                self.failed(self.job(environment=more | no_docker), "crash", "Docker does not answer")
 
 
 class TextsAreData(Shell):

@@ -1,7 +1,8 @@
 #!/usr/bin/env -S python3 -I
-"""The action's main step: `prepare`, then `run-container`. The last step empties what they leave, so
-that a run that is cancelled here is cleaned up as well."""
+"""The action's main step: `prepare`, then `run-container`. What they leave is for the last step to remove,
+and for `keeper` if that one cannot."""
 import ctypes
+import fcntl
 import os
 import signal
 import subprocess
@@ -105,6 +106,8 @@ def run():
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, lambda n, _: signals.append(n))
     agent, memory = os.environ["AGENT"], Path(os.environ["MEMORY"])
+    lock = os.open(memory, os.O_RDONLY)  # never closed: `keeper` removes the keys when this process is gone
+    fcntl.flock(lock, fcntl.LOCK_EX)
     until = float(os.environ["BEGAN"]) + 60 * int(os.environ["TIME_LIMIT"])
     container, outside = memory / "container", memory / "outside"
     wants = prepare(agent, container, outside, until)

@@ -48,7 +48,7 @@ That is the whole workflow. The action checks out the repository itself, over wh
 | `time limit` | `time-limit` was over |
 | `crash` | Anything else: the checkout, the runner, Docker, Claude Code, keeping the answer, or cleaning up |
 | `ended without an answer` | The agent's last message was empty |
-| `cancelled` | Somebody cancelled the run, or the job's `timeout-minutes` was over |
+| `cancelled` | Somebody cancelled the run, or a `timeout-minutes` of the workflow was over |
 
 A later step reads them with `if: always()` and `steps.<id>.outputs.reason`. A job that ends before the action's first step has no outputs.
 
@@ -61,7 +61,13 @@ A later step reads them with `if: always()` and `steps.<id>.outputs.reason`. A j
 - **`contents: read`** for the checkout, and **`id-token: write`** for the store of keys.
 - **A folder in memory** for all that the run holds: keys, logins, plugins and the answer. It is `/dev/shm`, as on GitHub's own runners. A runner of your own can name another in the environment variable `AGENT_JOB_DIR`: a full path, letters, digits and `. _ -` only. If that folder, or `/dev/shm` without one, is not in memory, the run stops before any key is read. Docker must see the folder too. Nothing is started from it, so it may be mounted `noexec`. [In memory is not "never on a disk"](scripts/run-container.md#what-does-not): GitHub's runners may swap, and are thrown away after the job.
 
-**The last step always runs,** after success, a failure and a cancel at any step, and removes the folder with everything in it. Only when GitHub ends the job without its last steps, by "force cancel" or because the machine is gone, does nobody clean up. So a runner of your own has to empty that folder between jobs.
+### What is left
+
+**However the action ends, no key outlives it, and `state` and `reason` are set.**
+
+- **The last step always runs,** after success, a failure and a cancel at any step. It removes the folder with everything in it, and says how it ended.
+- **With `timeout-minutes` on the step that uses this action, GitHub ends the last step too,** mostly before it can do anything. A small process outside the steps then removes the keys, the logins and the task within seconds, and the rest, such as the answer, when the job is over. `reason` is what the steps before said, or `crash`, and there is no summary. So set `timeout-minutes` on the job, not on the step.
+- **Nobody cleans up** only when the whole machine is stopped, or all processes on it are killed at once. So a runner of your own has to empty that folder between jobs.
 
 ## Preparing a run
 

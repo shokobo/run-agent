@@ -18,6 +18,12 @@ TOKENS = re.compile(r"\s*(?:('(?:[^']|'')*')|([a-z_][\w-]*(?:\.[\w-]+)*(?:\(\))?
 SIGINT_WAIT, SIGTERM_WAIT = 7.5, 2.5
 
 
+def heard():
+    """A test run in the background of a shell ignores SIGINT, and so would all that it starts."""
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, signal.SIG_DFL)
+
+
 class Expression:
     """Texts, names, always(), ==, !=, && and ||. Everything is text here."""
 
@@ -83,7 +89,13 @@ def read_outputs(file):
 
 
 class Job:
-    """One job with one step, `uses:` this action. `environment` is what the machine and GitHub give it."""
+    """One job with one step, `uses:` this action. `environment` is what the machine and GitHub give it.
+    `minutes` is that step's own `timeout-minutes`: all steps in the action share it, and it stops also those
+    that always run. One that starts after that time gets its signal before bash has read a line: with GitHub's
+    own ProcessInvoker, a trap in the first line was in time in 5 of 300 runs. So it is lost here. `over_in` is
+    the step in which the time is over, as soon as its program is there. `slow` is seconds by step."""
+
+    minutes, over_in, slow = None, None, {}
 
     def __init__(self, folder, workspace, environment, inputs, token, ref="v1", cancel=lambda step: False):
         self.action, self.workspace, self.environment, self.token, self.ref = folder, workspace, environment, token, ref
@@ -115,16 +127,20 @@ class Job:
             step = self.steps.get(rest[0], {"outputs": {}})
             return step["outputs"].get(rest[2], "") if rest[1] == "outputs" else step.get(rest[1], "")
         known = {"inputs": self.inputs, "job": {"status": self.status},
-                 "github": {"token": self.token, "action_repository": "shokobo/run-agent", "action_ref": self.ref}}
+                 "github": {"token": self.token, "workspace": str(self.workspace), "action_repository": "shokobo/run-agent", "action_ref": self.ref, "action_path": str(self.action)}}
         return known[kind][".".join(rest)]
 
     def fill(self, text):
         """The value of a field. What is put in is not looked at again."""
-        return re.sub(r"\$\{\{(.*?)\}\}", lambda m: Expression(m[1], self.find).value(), str(text).lower() if isinstance(text, bool) else str(text))
+        return re.sub(r"\$\{\{(.*?)\}\}", lambda m: Expression(m[1], self.find).value(), str(text).lower() if isinstance(text, bool) else str(text), flags=re.S)
+
+    def late(self):
+        return self.minutes is not None and time.monotonic() >= self.began + 60 * self.minutes
 
     def run(self):
+        self.began = time.monotonic()
         for step in self.definition["runs"]["steps"]:
-            assert set(step) <= {"name", "id", "if", "shell", "run", "env", "uses", "with"}, step
+            assert set(step) <= {"name", "id", "if", "shell", "working-directory", "run", "env", "uses", "with"}, step
             condition, env = step.get("if", ""), {k: self.fill(v) for k, v in step.get("env", {}).items()}
             always = "always()" in condition
             if self.status != "cancelled" and self.cancel(("before", step["id"])):
@@ -145,7 +161,12 @@ class Job:
         if self.status != "cancelled" and self.cancel(("in", step["id"])):
             self.status = "cancelled"
             return "cancelled", {}
+        if self.late():
+            return "failure", {}
+        time.sleep(self.slow.get(step["id"], 0))
         done = {"actions/checkout": self.checkout, "actions/upload-artifact": self.upload}[step["uses"].split("@")[0]](given)
+        if self.late():
+            return "failure", {}
         return ("success", done if isinstance(done, dict) else {}) if done else ("failure", {})
 
     def script(self, step, env, always):
@@ -158,20 +179,27 @@ class Job:
                "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(self.summary), **env}
         with self.log.open("a") as log:
             try:
-                process = subprocess.Popen(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", str(script)], env=env, cwd=self.workspace,
-                                           stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+                process = subprocess.Popen(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", str(script)], env=env, cwd=self.fill(step["working-directory"]),
+                                           stdin=subprocess.DEVNULL, stdout=log, stderr=log, preexec_fn=heard)
             except OSError as e:  # such as an environment that is too large
                 log.write(f"##[error]{e.strerror}\n")
                 return "failure", {}
-            cancelled = False
+            if self.late():
+                process.kill()
+            cancelled = late = False
             while process.poll() is None:
                 if self.status != "cancelled" and self.cancel(("in", step["id"])):
                     self.status = "cancelled"
                     if not always:  # one that always runs goes on
                         cancelled = True
                         self.end(process)
-                time.sleep(0.01)
-        return "cancelled" if cancelled else "failure" if process.returncode else "success", read_outputs(output)
+                if step["id"] == self.over_in and re.fullmatch(rf"[^\0]*python[^\0]*\0.*/action/{self.over_in}\0", Path(f"/proc/{process.pid}/cmdline").read_text(), re.S):
+                    self.minutes = 0
+                if self.late() and not late:
+                    late = True
+                    self.end(process)
+                time.sleep(0.001)
+        return "cancelled" if cancelled else "failure" if late or process.returncode else "success", read_outputs(output)
 
     @staticmethod
     def end(process):

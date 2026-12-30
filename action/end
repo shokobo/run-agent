@@ -3,31 +3,21 @@
 ended. It is green only if the agent answered and its answer was kept."""
 import os
 import re
-import shutil
 import sys
-import time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from step import CANCELLED, CRASH, REASONS, output, plain  # noqa: E402
-
-from definition import is_agent  # noqa: E402
+from step import CANCELLED, CRASH, REASONS, output, plain, removed  # noqa: E402
 
 given = os.environ.get
 
 
-def removed(folder):
-    """Whether the folder is gone. What was killed a moment ago may still be writing there."""
+def cleaned(folder):
     if not folder:
         return True  # there was none yet
-    if not re.fullmatch("run-agent-[0-9a-f]{16}", Path(folder).name):
-        return False
-    until = time.monotonic() + 10
-    while os.path.lexists(folder) and time.monotonic() < until:
-        shutil.rmtree(folder, ignore_errors=True)
-        time.sleep(0.05)
-    return not os.path.lexists(folder)
+    # In 5 seconds, as GitHub may give this step no more than 10.
+    return bool(re.fullmatch("run-agent-[0-9a-f]{16}", Path(folder).name)) and removed(folder, 5)
 
 
 def last_error():
@@ -68,12 +58,12 @@ def summary(agent, failed, said):
 
 def main():
     said = last_error()
-    clean = removed(given("MEMORY"))
+    clean = cleaned(given("MEMORY"))
     failed = verdict()
     if not clean:
         failed = CRASH, "what the run had in memory could not be removed" + (f", after: {failed[0]}, {failed[1]}" if failed else "")
     output(state="failed" if failed else "answered", reason=failed[0] if failed else "")
-    agent = given("AGENT", "") if is_agent(given("AGENT", "")) else "(not a name an agent can have)"
+    agent = given("AGENT") or "(not a name an agent can have)"  # checked by the first step
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as file:
         file.write(summary(agent, failed, said))
     if failed:
