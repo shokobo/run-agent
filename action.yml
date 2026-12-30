@@ -6,7 +6,7 @@ inputs:
     description: The agent's name in the marketplace.
     required: true
   task:
-    description: What it is asked, in plain words.
+    description: What it is asked, in plain words. GitHub prints it in the log, so it holds nothing secret.
     required: true
   time-limit:
     description: Minutes, from the start of this action. Keep it at least 5 below the job's timeout-minutes.

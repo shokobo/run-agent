@@ -28,7 +28,7 @@ That is the whole workflow. The action checks out the repository itself, over wh
 | Input | |
 |---|---|
 | `agent` | Required. The agent's name in the marketplace |
-| `task` | Required. What it is asked, at most 100 KB |
+| `task` | Required. What it is asked, at most 100 KB. **Put nothing secret in it:** GitHub prints the inputs of a step, so the whole task is in the run's log |
 | `time-limit` | Minutes for the whole action, from its start to the agent's end, building the image included. `25` unless given, `9999` at most |
 
 **Keep `time-limit` at least 5 minutes below the job's `timeout-minutes`.** When it is over, the action ends the agent, cleans up and says "time limit". When the job's own time is over first, GitHub cancels the job, and all that can be said is "cancelled". The 5 minutes are for keeping the answer and cleaning up. The action cannot see the job's number, so change both together.
@@ -59,7 +59,7 @@ A later step reads them with `if: always()` and `steps.<id>.outputs.reason`. A j
 
 - **A runner** with Linux on x86-64, Docker, Python 3.10 or later, git and openssl, and `setfacl` if its files are closed to other users.
 - **`contents: read`** for the checkout, and **`id-token: write`** for the store of keys.
-- **A folder in memory** for all that the run holds: keys, logins, plugins and the answer. It is `/dev/shm`, as on GitHub's own runners. A runner of your own can name another in the environment variable `AGENT_JOB_DIR`: a full path, letters, digits and `. _ -` only. If that folder, or `/dev/shm` without one, is not in memory, the run stops before any key is read. Docker must see the folder too. Nothing is started from it, so it may be mounted `noexec`. [In memory is not "never on a disk"](scripts/run-container.md#what-does-not): GitHub's runners may swap, and are thrown away after the job.
+- **A folder in memory** for all that the run holds: keys, logins, plugins and the answer. It is `/dev/shm`, as on GitHub's own runners. A runner of your own can name another in the environment variable `AGENT_JOB_DIR`: a full path, letters, digits and `. _ -` only. If that folder, or `/dev/shm` without one, is not in memory, the run stops before any key is read. Docker must see the folder too. Nothing is started from it, so it may be mounted `noexec`. [In memory is not "never on a disk"](scripts/run-container.md#what-does-not): most of GitHub's own runners have a swap file, to which a key could be written when memory runs short. They are thrown away after the job.
 
 ### What is left
 
