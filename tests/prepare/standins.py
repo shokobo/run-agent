@@ -54,6 +54,7 @@ class World:
             "agent-helper-zulip": mark("zulip").encode(), "agent-helper-unlisted": mark("unlisted").encode(), "agent-helper-github-app": self.app_file.read_bytes(),
             "agent-other-claude": mark("others").encode(),
         }
+        self.key_versions = {}  # which one `latest` is, where it is not the first
         self.ask = mark("ask")  # what a job asks GitHub for its note with
         self.notes, self.runs, self.logins = {}, set(), {}  # note -> audience; Google's first logins; login -> account
         self.github_logins, self.ended = {}, []  # login -> what it was made with
@@ -269,7 +270,7 @@ settings:
         if m := re.fullmatch(r"/v1/projects/example-agents/secrets/(.+)/versions/latest:access", path):
             if login not in self.logins or not m[1].startswith(self.logins[login] + "-") or m[1] not in self.keys:
                 return no
-            return 200, {"payload": {"data": base64.b64encode(self.keys[m[1]]).decode()}}
+            return 200, {"name": f"projects/123/secrets/{m[1]}/versions/{self.key_versions.get(m[1], 1)}", "payload": {"data": base64.b64encode(self.keys[m[1]]).decode()}}
         if path == "/repos/example/product/installation" and self.is_app(login):
             return 200, {"id": 77, "account": {"id": self.owner}}
         if path == "/app/installations/77/access_tokens" and self.is_app(login):

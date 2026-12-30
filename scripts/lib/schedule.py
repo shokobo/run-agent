@@ -1,16 +1,21 @@
 """Whether an agent runs by itself: the repository variable AGENTS_ON, a JSON list of the agents whose
 schedule is on. Each agent's workflow asks it, see README.md."""
+import contextlib
+import fcntl
 import json
+import os
+import time
 
 import changes
 import person
 import programs
-from common import Refused
+from common import Refused, moment
 from github import ORGANIZATION
-from look import Check
+from look import Check, plain
 
 NAME = "AGENTS_ON"
 SHOWS = (1, 2, 4, 8)  # seconds between looks at a value that was just set
+TURN = 60  # seconds to wait for another agent's setup that is changing the list
 LOGIN = ("Look at: gh auth status. Its login must be yours and needs the right to read and set the repository's variables: gh auth refresh -s repo. "
          "Then run the same command again.")
 HOW = f"https://github.com/{ORGANIZATION}/run-agent#the-schedule"
@@ -24,9 +29,19 @@ class Broken(Exception):
         self.then = then
 
 
+class NotSeen(Exception):
+    """GitHub took the change, but did not show it. `said` is what it said to the look."""
+
+    def __init__(self, text, said=""):
+        super().__init__(text)
+        self.said = said
+
+
 class Schedule:
-    def __init__(self, product, agent):
-        self.product, self.agent, self.refused = product, agent, False
+    """`folder` is one for all agents of this product. `since` is when the list was last changed."""
+
+    def __init__(self, product, agent, folder):
+        self.product, self.agent, self.folder, self.refused, self.since = product, agent, folder, False, None
         self.page = f"https://github.com/{product.name}/settings/variables/actions"
 
     def read(self):
@@ -34,7 +49,8 @@ class Schedule:
         is for the workflows."""
         what = f"the variable {NAME}"
         try:
-            value = person.gh_json(what, f"repos/{self.product.name}/actions/variables/{NAME}").get("value")
+            found = person.gh_json(what, f"repos/{self.product.name}/actions/variables/{NAME}")
+            value, self.since = found.get("value"), moment(found.get("updated_at"), what)
         except Refused as e:
             if e.status != 404:
                 raise
@@ -84,8 +100,31 @@ class Schedule:
         return Check(says, (f"the schedule is off: {self.agent} does not run by itself",), None, LOGIN if self.refused else "", missing=True, ours=True,
                      does="it asks again, and you type yes. It makes no new test run as long as the agent's keys and its workflow stay as they are")
 
+    @contextlib.contextmanager
+    def alone(self):
+        """No two of these commands on this machine change the list at the same time: each writes all of it, so
+        the later one would drop the name that the other had just added."""
+        self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock, until = os.open(self.folder, os.O_RDONLY), time.monotonic() + TURN
+        try:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > until:
+                        raise Refused(f"another agent's setup is changing {NAME} in another terminal") from None
+                    programs.pause(0.2)
+            yield
+        finally:
+            os.close(lock)
+
     def turn_on(self):
-        """Adds the agent and reads it back. Refused or Broken if that did not come about."""
+        """Adds the agent and reads it back. Refused or Broken: it was not added. NotSeen: GitHub took it."""
+        with self.alone():
+            self.add()
+
+    def add(self):
         names, failed = self.read(), None
         if self.agent in (names or ()):
             return
@@ -97,8 +136,20 @@ class Schedule:
             if e.status and e.status < 500:
                 raise
             failed = e  # it may have been set all the same
+        lost, no = [], None
         for pause in (*SHOWS, 0):
-            if set(wanted) <= set(self.read() or ()):
-                return
+            try:
+                shows, no = set(self.read() or ()), None
+                lost = [name for name in wanted if name not in shows]
+                if not lost:
+                    return
+            except (Refused, Broken) as e:
+                no = e
             programs.pause(pause)
-        raise failed or Refused(f"the variable {NAME} does not show the change")
+        if failed:
+            raise failed
+        if no:
+            raise NotSeen(f"It could not be read back: {no}", getattr(no, "said", ""))
+        if self.agent in lost:
+            raise NotSeen(f"But {NAME} does not show it yet")
+        raise NotSeen(f"But these names were in the list and are not any more: {', '.join(map(plain, lost))}. Something else changed it at the same time. Add them again at {self.page}")

@@ -139,6 +139,7 @@ class Site(World):
         for name in ("claude", "chat"):
             self.google.put(f"agent-helper-{name}", self.keys[f"agent-helper-{name}"], ago=DAY)
         self.actions = Actions("example/product")
+        self.actions.newest = lambda: {name.removeprefix("agent-helper-"): len(rows) for name, rows in self.google.state()["secrets"].items() if rows}
         self.google.marked = [v.decode().split("\n")[0] for name, v in self.keys.items() if not name.endswith("github-app")]
         self.home = self.folder / "home"
         self.home.mkdir()
@@ -426,14 +427,14 @@ if came.status > 299:
         return {"PATH": f"{self.shims}:{os.environ['PATH']}", "HOME": str(self.home), "BROWSER": str(self.browser),
                 "TMPDIR": str(self.temporary), **({"SSL_CERT_FILE": str(self.zulip.certificate)} if self.zulip else {}), **more}
 
-    def setup(self, *args, person=None, stop_at=None, stop_when=None, sent=signal.SIGINT, typed=None, enter=1, says="yes", environment=None, agent="helper", seconds=60):
+    def setup(self, *args, person=None, stop_at=None, stop_when=None, sent=signal.SIGINT, typed=None, enter=1, says="yes", environment=None, agent="helper", seconds=60, columns=500):
         """Runs it to its end in a terminal of its own. `person` gets each address that the browser is
         given; `stop_at` is the text after which the run gets a signal, or `stop_when` says when; `enter` is how often they press it.
         To the question about the schedule they answer what `says` says, or nothing.
         With `typed` the person types that in place of the signal, and all programs in front get it."""
         person = person or self.click
         master, slave = os.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 500, 0, 0))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, columns, 0, 0))
         before = len(self.opened.read_text().splitlines())
         run = self.run = Command([str(self.scripts / "agent"), "setup", agent, "--repository", self.repository, *args], slave, self.folder,
                                  self.environment(**(environment or {})))

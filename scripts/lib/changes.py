@@ -3,8 +3,7 @@ sets one variable. Everything else there is a click of theirs."""
 import json
 
 import person
-from common import Refused, limited_until, refusal, whole
-from look import plain
+from common import limited_until, refusal, whole
 
 VERSION = "2026-03-10"  # of GitHub's API: from it on, the start of a workflow is answered with the run's number
 
@@ -17,10 +16,10 @@ def send(what, method, path, body):
         return said
     no = refusal(what, status, limited_until(status, headers))
     try:  # nothing secret was sent, so GitHub's own words can be shown
-        words = plain(json.loads(said)["message"])
+        no.said = str(json.loads(said)["message"])
     except (ValueError, KeyError, TypeError):
-        raise no from None
-    raise Refused(f"{no}, \"{words}\"", status, no.until)
+        pass
+    raise no
 
 
 def start(repository, workflow):

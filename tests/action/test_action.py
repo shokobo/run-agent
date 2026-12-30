@@ -12,12 +12,16 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "prepare")]
 sys.dont_write_bytecode = True
 from runner import Job, read_outputs, yaml  # noqa: E402
 from standins import ROOT, World  # noqa: E402
+
+sys.path.insert(0, str(ROOT / "scripts/lib"))
+import runs  # noqa: E402
 
 ACTION, NEWER = "a" * 40, "b" * 40
 # Each does harm in a shell, in a workflow's command, in an expression, or to a file of outputs.
@@ -114,7 +118,7 @@ while [ $# -gt 0 ]; do name=${{1#--}}; declare "${{name//-/_}}=$2"; shift 2; don
 while [ $# -gt 0 ]; do name=${1#--}; declare "${name//-/_}=$2"; shift 2; done
 mkdir -p "$container"/{keys,values,plugins/common,plugins/helper} "$outside"
 printf %s "$AGENT_TASK" >"$container/task"
-printf 'image=shokobo-agent\nresult=github_workflow_artifact\nmarketplace=%040d\n' 1
+printf 'image=shokobo-agent\nresult=github_workflow_artifact\nmarketplace=%040d\nversions=claude 3, github-app 12\n' 1
 """)
 
     def called(self):
@@ -136,6 +140,19 @@ class Answered(Shell):
                          f"| Commit of the marketplace | `{w.git('rev-parse', 'main')}` |\n\n")
         for text in (self.said, self.shown, job.echo):
             self.assertNotIn("forty-two", text)
+
+    def test_it_says_which_versions_of_its_keys_it_used(self):
+        """For `agent setup`, which counts a run only if it used the newest ones, and which reads this line itself."""
+        w = self.world
+        w.key_versions = {"agent-helper-claude": 12, "agent-helper-github-app": 3}
+        self.job()
+        said = re.findall(r"::notice::(.*)", self.said)
+        self.assertEqual(said, ["Agent helper used these versions of its keys: chat 1, claude 12, github-app 3, zulip 1"], self.said)
+        found = runs.Runs.versions_used(SimpleNamespace(agent="helper", notes=lambda run, level: said), None)
+        self.assertEqual(found, {"chat": 1, "claude": 12, "github-app": 3, "zulip": 1})
+        self.ends("crash", 1)
+        self.job()
+        self.assertNotIn("::notice::", self.said)
 
     def test_what_the_container_is_started_with(self):
         w = self.world

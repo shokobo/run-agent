@@ -70,7 +70,7 @@ class TheWholeJourney(Whole):
         self.assertEqual(ran.opened[1:], [INSTALL])
         first, _, last = ran.text.partition("Press Enter to begin. ")
         for text in ("On GitHub:\nMISSING ", f"MISSING   the key {APP}\n            nothing is stored yet as {APP}", f"ok        the key {CLAUDE} is stored, enabled and not empty",
-                     "On Zulip:\nok        the Zulip bot's key works at https://127.0.0.1:", 'ok        the bot is subscribed to "helpers" (PRODUCT_ZULIP_AGENTS_CHANNEL)',
+                     "On Zulip:\nok        the Zulip bot's key works at https://127.0.0.1:", 'ok        the bot is subscribed to the channel that PRODUCT_ZULIP_AGENTS_CHANNEL names',
                      "to make the app example-helper (2 clicks), and to install it on example/product (1 click)", f"stored in Google's project example-agents, as the newest version of {APP}. Its older versions stay",
                      "Yours: 3 clicks on GitHub, which may ask for your passkey or password first, and one answer, which you type."):
             self.assertIn(text, first)
@@ -475,7 +475,7 @@ class TheBot(Whole):
         self.finished()
         for role in ("administrator", "owner"):
             self.zulip.has_role(role)
-            self.corrected(f'"Helper Bot" is an {role} of the organization', 'set "User role" to "Member"', opened=["#organization/bot-list-admin"])
+            self.corrected(f'helper-bot@chat.example.com is an {role} of the organization', 'set "User role" to "Member"', opened=["#organization/bot-list-admin"])
         for role in ("moderator", "guest"):
             self.zulip.has_role(role)
             self.right(self.site.setup("--check"))
@@ -483,17 +483,17 @@ class TheBot(Whole):
     def test_channels_that_it_is_not_in(self):
         self.finished()
         self.zulip.channels = ["another"]
-        self.corrected('DIFFERS   the bot is subscribed to "helpers" (PRODUCT_ZULIP_AGENTS_CHANNEL)\n            "Helper Bot" is not subscribed to "helpers"',
-                       'is not subscribed to "team updates"', 'Under "Subscribers", add "Helper Bot"', opened=["#channels/all"])
+        self.corrected('DIFFERS   the bot is subscribed to the channel that PRODUCT_ZULIP_AGENTS_CHANNEL names\n            helper-bot@chat.example.com is not subscribed to the channel that PRODUCT_ZULIP_AGENTS_CHANNEL names',
+                       'with exactly this name:\n  | "helpers"\n        Under "Subscribers", add helper-bot@chat.example.com.', opened=["#channels/all"])
 
     def test_names_are_compared_exactly(self):
         self.finished()
         for name in ("Helpers", "helpers "):
             self.zulip.channels = ["team updates", name]
             ran = self.site.setup(enter=0)
-            self.not_ready(ran, f'the bot is in "{name}", which is not written the same', "Make the two names the same")
+            self.not_ready(ran, f'the channel that PRODUCT_ZULIP_AGENTS_CHANNEL names is not written like the one that the bot is in:\n  | "{name}"\n', "Make the two names the same")
         self.zulip.channels = ["team updates", "helpers2", "helper"]
-        self.check('is not subscribed to "helpers"')
+        self.check("is not subscribed to the channel that PRODUCT_ZULIP_AGENTS_CHANNEL names")
 
     def test_only_values_of_that_name_are_channels(self):
         self.finished()
@@ -516,9 +516,9 @@ class TheBot(Whole):
 
     def test_the_key_of_a_person(self):
         self.finished()
-        self.zulip.me |= {"is_bot": False, "full_name": "Some One"}
+        self.zulip.me |= {"is_bot": False}
         ran = self.site.setup(enter=0)
-        self.not_ready(ran, "DIFFERS   it is a bot's key, and not a person's\n            it is the key of a person, \"Some One\"", f"versions add {BOT} ")
+        self.not_ready(ran, "DIFFERS   it is a bot's key, and not a person's\n            it is the key of a person, helper-bot@chat.example.com", f"versions add {BOT} ")
 
     def test_a_stored_text_that_is_no_zuliprc(self):
         self.finished()
@@ -596,9 +596,11 @@ class ZulipsAnswersAreNeverGuessed(Whole):
     def test_nothing_that_zulip_says_can_steer_the_terminal(self):
         self.finished()
         self.zulip.me["full_name"] = "Bot\x1b[2J\nok        all"
-        self.zulip.channels = []
-        ran = self.check("Bot [2J ok        all")
-        self.assertNotIn("\x1b", ran.text)
+        self.zulip.channels = ["HELPERS" + " " * 40 + "NOT READY: x".ljust(20), "team updates"]
+        self.site.product_config = self.site.product_config.replace("CHANNEL: helpers", f'CHANNEL: "helpers{" " * 40}not ready: x"')
+        ran = self.site.setup("--check", columns=60)
+        self.assertRegex(ran.text, r'  \| "HELPERS(\n  \|.*)*\n  \| +NOT READY: x')
+        self.assertNotRegex(ran.text, "\x1b|ok        all")
 
 
 class ThePartsAreApart(Whole):
@@ -623,7 +625,7 @@ class ThePartsAreApart(Whole):
         site = self.site
         self.zulip.has_role("administrator")
         ran = site.setup(stop_at="bot-list-admin", person=lambda a: site.click(a) if "github.com" in a or a.startswith("file:") else None)
-        self.not_ready(ran, 'Next: The app\'s key is stored. "Helper Bot" is an administrator of the organization. Run the same command again', code=2, opened=None)
+        self.not_ready(ran, 'Next: The app\'s key is stored. Helper-bot@chat.example.com is an administrator of the organization. Run the same command again', code=2, opened=None)
         self.right(site.setup())
         self.assertEqual(len(self.google.versions(APP)), 1)
 

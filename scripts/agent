@@ -6,8 +6,8 @@
 Makes the agent's own GitHub app by that person's clicks, stores its key, and proves with the answers of
 GitHub, the store of keys and Zulip that all is what the definition says. Then it tests the agent once, turns
 its schedule on if it answered and the person says yes, and destroys the keys that were replaced. Run again,
-it does only what is missing. --check opens and changes nothing. All it starts ends with it, but for one that holds the address
-for GitHub's answer (lib/too_late.py) and the browser.
+it does only what is missing. --check opens and changes nothing. All it starts ends with it, but for the
+browser, one that holds the address for GitHub's answer (lib/too_late.py), and the test, which runs at GitHub.
 Exit 0: all is right. 1: something differs or is missing. 2: it stopped. It says what to do next.
 """
 import argparse
@@ -38,10 +38,10 @@ import zulip  # noqa: E402
 from app import APPS, HIDDEN, MENU, ORGANIZATION, SITE, STORE_FIRST, App, Unanswered, field, ours  # noqa: E402
 from browser import Manifest, show  # noqa: E402
 from common import NO_KEY, REPOSITORY, Refused, Stop  # noqa: E402
-from look import Check  # noqa: E402
+from look import Check, quoted, under  # noqa: E402
 from plugins import Marketplace  # noqa: E402
 from programs import SIGNALS  # noqa: E402
-from stored import ZULIP, Stored, Told, listed  # noqa: E402
+from stored import APP, ZULIP, Stored, Told, listed  # noqa: E402
 
 WAIT = 15 * 60  # seconds for a person's click
 EVERY = 5  # seconds between two looks at GitHub
@@ -64,6 +64,10 @@ class Product(NamedTuple):
 
 def say(*lines):
     print(*lines, sep="\n", flush=True)
+
+
+def in_their_words(said):
+    return ["It says:", *quoted(said)] if said else []
 
 
 # --- The product, read with the person's own login ----------------------------------------------------
@@ -109,7 +113,7 @@ def read_definition(agent, config):
 
 def show_line(check):
     say(("ok        " if check.ok else "MISSING   " if check.missing else "DIFFERS   " if check.asked else "NOT READ  ") + check.says,
-        *(f"            {line}" for line in check.differs))
+        *under(check.differs, 12))
     return check
 
 
@@ -171,6 +175,8 @@ class Setup:
         self.schedule = self.switch.check()
         if self.workflow.ok:  # without it there is no run
             self.test = show_line(self.runs.check(self.schedule.ok, wait=not self.checked))
+            if self.schedule.ok:
+                self.schedule = self.runs.not_skipped(self.schedule, self.switch.since)
         show_line(self.schedule)
 
     checked = False  # with --check
@@ -409,7 +415,7 @@ class Setup:
                 if not found.page:
                     return False
                 self.next = f"{self.kept} {found.differs[0][:1].upper()}{found.differs[0][1:]}. {AGAIN}".lstrip()
-                say("", *([found.page.head] if found.page.head else ["This is not right yet:", *(f"  {line}" for line in found.differs)]),
+                say("", *([found.page.head] if found.page.head else ["This is not right yet:", *under(found.differs, 2)]),
                     f"  Open: {found.page.address}", f"        ({found.page.menu})", f"  Do:   {found.page.do}",
                     *([f"        {found.page.refused}"] if found.page.refused else []), f"Waiting, at most {WAIT // 60} minutes.")
                 if shown is None or shown[1].address != found.page.address:
@@ -430,17 +436,17 @@ class Setup:
             if not passed:
                 self.try_it()
         except runs.NotStarted as e:
-            self.no_result("The test was not started", str(e), e.then)
+            self.no_result("The test was not started", str(e), e.then, e.said)
         if not self.test.ok:
             return
         self.next = f"{agent} answered. {AGAIN} It makes no new test run."
         if self.schedule.missing or not passed:
-            say("", f"What {agent} answered:", "", *runs.shown(its.outcome.answer), "", f"The end of what {agent} answered.")
+            say("", f"What {agent} answered:", "", *quoted(its.outcome.answer), "", f"The end of what {agent} answered.")
         if self.schedule.missing:
             self.ask()
         if self.older and not self.older.ok:
             say("")
-            self.stored.destroy(self.app.key_file, its.last.began, say)
+            self.stored.destroy(self.app.key_file, its.used.get(APP, 0), say)
         say("", "The state now:")
         if self.older:
             self.older = show_line(self.older_now())
@@ -455,9 +461,9 @@ class Setup:
             programs.pause(pause)
         return found
 
-    def no_result(self, what, differs, then):
+    def no_result(self, what, differs, then, said=""):
         self.test = Check(self.test.says, (differs,), None, then)
-        say("", f"{what}: {differs}.")
+        say("", f"{what}: {differs}.", *in_their_words(said))
 
     def try_it(self):
         agent, its = self.runs.agent, self.runs
@@ -473,8 +479,8 @@ class Setup:
         self.next = f"The test run has ended: {its.link(number)}\n      Run the same command again: it says how, and shows the answer if there is one."
         self.test = its.check(on=False, wait=True)
         if not self.test.ok:
-            what = self.test.differs[0]
-            say("", f"{what[:1].upper()}{what[1:]}." if self.test.asked else f"The test has ended. Whether it passed could not be read: {what}.")
+            what, *said = self.test.differs
+            say("", f"{what[:1].upper()}{what[1:]}{'' if said else '.'}" if self.test.asked else f"The test has ended. Whether it passed could not be read: {what}.", *said)
         return None
 
     def ask(self):
@@ -487,8 +493,11 @@ class Setup:
         self.next = f"Run the same command again: it says whether the schedule of {agent} is on."
         try:
             self.switch.turn_on()
+        except schedule.NotSeen as e:
+            say(f"GitHub took the change. {e}.", *in_their_words(e.said))
+            return
         except (Refused, schedule.Broken) as e:
-            say(f"The schedule could not be turned on: {e}.")
+            say(f"The schedule could not be turned on: {e}.", *in_their_words(getattr(e, "said", "")))
             return
         self.next = f"The schedule of {agent} is on. {AGAIN}"
         say(f"The schedule is on: {agent} runs {self.runs.when}.")
@@ -600,7 +609,7 @@ def setup(args, state):
             *(f"  {k}: {v}" for k, v in sorted(rights.items())), "")
     stored = Stored(config, args.agent, wants, f"{SITE}/{ORGANIZATION}/agents/tree/{commit}/plugins/{args.agent}")
     work = state.setup = Setup(app, rights is not None, stored, zulip.channels(config.values) if "zulip_bot" in wants.identities else None,
-                               runs.Runs(product, args.agent, me[0], stored, app.folder), schedule.Schedule(product, args.agent))
+                               runs.Runs(product, args.agent, me[0], stored, app.folder), schedule.Schedule(product, args.agent, app.folder.parent))
     work.checked = args.check
     say("Asking GitHub and the store of keys. This can take a minute.", "")
     work.look_at_store()

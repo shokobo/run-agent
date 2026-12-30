@@ -99,6 +99,9 @@ def read(name, project, kept):
         value = base64.b64decode(answer["payload"]["data"], validate=True)
     except (KeyError, TypeError, ValueError):
         raise Refused(f"{what}: no usable answer") from None
+    # Which one `latest` was: for some time after a new version is stored it can still be the one before.
+    if m := re.fullmatch(rf"projects/[^/]+/secrets/{re.escape(name)}/versions/([1-9][0-9]{{0,17}})", str(answer.get("name"))):
+        print(f"version={m[1]}", file=sys.stderr)
     sys.stdout.buffer.write(value)
 
 

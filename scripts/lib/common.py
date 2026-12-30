@@ -33,11 +33,11 @@ class Stop(Exception):
 
 class Refused(Exception):
     """An API said no. Its text is safe to print. `status` is None when there was no usable answer;
-    `until` is when a limit of the API's ends, if that is why."""
+    `until` is when a limit of the API's ends, if that is why. `said` is what the service says itself."""
 
     def __init__(self, text, status=None, until=None):
         super().__init__(text)
-        self.status, self.until = status, until
+        self.status, self.until, self.said = status, until, ""
 
 
 def limited_until(status, headers):

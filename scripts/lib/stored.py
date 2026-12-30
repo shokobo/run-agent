@@ -231,25 +231,25 @@ class Stored:
             raise Refused(f"{what}: their order is not clear")
         return found
 
-    def made(self):
-        """{name: when its newest version was made} of each of the agent's keys."""
+    def newest(self):
+        """{key: its newest version} of each of the agent's keys."""
         found = {}
-        for name in map(self.name, self.keys):
-            versions = self.versions(name)
+        for key in self.keys:
+            versions = self.versions(self.name(key))
             if not versions:
-                raise Refused(f"the versions of {name}: there is none")
-            found[name] = versions[0].made
+                raise Refused(f"the versions of {self.name(key)}: there is none")
+            found[key] = versions[0]
         return found
 
-    def to_destroy(self, key_file, before=None):
+    def to_destroy(self, key_file, used=None):
         """The older versions of the app's key that hold another key. Raises, and so gives none, if one of them
-        could not be read, or if the newest is not the key on this machine, or not made `before` then."""
+        could not be read, or if the newest is not the key on this machine, or not the one that was `used`."""
         name = self.name(APP)
         versions, key = self.versions(name), key_file.read_bytes()
         if not versions or versions[0].state != "enabled" or self.run("read", name, str(versions[0].number)) != key:
             raise Refused(f"the newest version of {name} is not the key on this machine")
-        if before is not None and versions[0].made >= before:
-            raise Refused(f"a new version of {name} was stored after the test began")
+        if used is not None and versions[0].number != used:
+            raise Refused(f"the test used version {used} of {name}, and the newest is {versions[0].number}")
         found = []
         for version in versions[1:]:
             if version.state == "disabled":  # the store gives out no such version, so nobody can say what it holds
@@ -279,11 +279,11 @@ class Stored:
             return Check(says, (str(e) if isinstance(e, Refused) else f"{key_file} cannot be read: {e.strerror}",), None, AGAIN, asked=False)
         return Check(says, (f"replaced, and still there: version {listed(self.replaced)}",), None, ours=True, does=f"it destroys them, once {self.agent} has passed a test with the newest one") if self.replaced else Check(says)
 
-    def destroy(self, key_file, began, say):
-        """Destroys them after a test that began then and passed. All is read again first."""
+    def destroy(self, key_file, used, say):
+        """Destroys them after a test that passed and `used` that version. All is read again first."""
         self.not_destroyed, number = None, None
         try:
-            for number in self.to_destroy(key_file, before=began):
+            for number in self.to_destroy(key_file, used):
                 self.run("destroy", self.name(APP), str(number))
                 say(f"Version {number} of {self.name(APP)} is destroyed.")
         except (Refused, OSError) as e:

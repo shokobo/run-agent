@@ -26,6 +26,7 @@ jobs:
         with: { agent: helper, task: "${{ inputs.task || 'Daily check' }}" }
 """
 ANSWER = "All is well.\nNothing was filed."
+USED = "Agent helper used these versions of its keys: {}"
 AHEAD = 2  # seconds: a run is stamped with whole seconds, and must not look older than a key of just now
 
 
@@ -40,7 +41,8 @@ class Actions:
         self.repository, self.starts, self.sets = repository, [], []
         self.commits, self.state = [], "active"
         self.change(WORKFLOW)
-        self.variables, self.above = {}, {}
+        self.variables, self.above, self.changed = {}, {}, time.time() - 7200
+        self.newest = lambda: {"claude": 1}
         self.runs, self.next, self.no_number, self.hidden = [], {}, False, False
         self.fails = {}  # "METHOD path" -> status, or a function that is called and may give one
 
@@ -54,17 +56,20 @@ class Actions:
         return self.commits[-1][1] if ref == "main" else dict(self.commits).get(ref)
 
     def add(self, event="workflow_dispatch", at=None, actor=4242, commit=None, conclusion="success", answer=ANSWER, reason=None, said=(), states=("queued", "in_progress"),
-            steps=3, jobs=1, branch="main", artifacts=None):
-        """`states` are what it goes through, a look at a time. The last one stays if `conclusion` is None."""
+            steps=3, jobs=1, branch="main", artifacts=None, used=True):
+        """`states` are what it goes through, a look at a time. The last one stays if `conclusion` is None. `used`
+        are the versions of the keys that it says it used, as {key: number}; True: the newest; a list: its notices."""
         at, number = time.time() + AHEAD if at is None else at, len(self.runs) + 1
         said = [*said, *([f"Agent helper failed: {reason}"] if reason else [])]
         if said:
             said = ["Process completed with exit code 1.", *said]
+        used = self.newest() if used is True else used
+        notices = used if isinstance(used, list) else [USED.format(", ".join(f"{k} {n}" for k, n in sorted(used.items())))]
         run = {"id": 52_000_000_000 + number, "run_number": number, "event": event, "status": states[0] if states else "completed", "conclusion": None, "head_branch": branch,
                "path": ".github/workflows/agent-helper.yml", "head_sha": commit or self.commits[-1][0], "actor": {"id": actor, "login": "x"}, "run_attempt": 1,
                "created_at": stamp(at), "run_started_at": stamp(at), "html_url": "x"}
         rows = [{"id": 700 + number, "name": "answer-helper", "expired": False, "created_at": stamp(at + 1), "size_in_bytes": 1}] if answer is not None and conclusion in (None, "success") else []
-        self.runs.append(run | {"left": list(states), "ends": conclusion, "answer": answer, "said": said, "steps": steps, "jobs": jobs, "artifacts": rows if artifacts is None else artifacts})
+        self.runs.append(run | {"left": list(states), "ends": conclusion, "answer": answer, "said": said, "notices": notices, "steps": steps, "jobs": jobs, "artifacts": rows if artifacts is None else artifacts})
         self.look(self.runs[-1], False)
         return self.runs[-1]
 
@@ -105,7 +110,7 @@ class Actions:
             return 200, {"json": value}
 
         def row(run):
-            return {k: v for k, v in run.items() if k not in ("left", "ends", "answer", "said", "steps", "jobs", "artifacts")}
+            return {k: v for k, v in run.items() if k not in ("left", "ends", "answer", "said", "notices", "steps", "jobs", "artifacts")}
         if path == f"contents/.github/workflows/{name}":
             text = self.text(query["ref"][0])
             return found({"sha": hashlib.sha1(text.encode()).hexdigest(), "encoding": "base64", "content": base64.encodebytes(text.encode()).decode()}) if text else (404, None)
@@ -130,7 +135,9 @@ class Actions:
             return found({"total_count": run["jobs"], "jobs": [{"id": run["run_number"], "name": "helper", "status": "completed", "conclusion": run["ends"],
                                                                  "steps": [{}] * run["steps"]}] * run["jobs"]})
         if m := re.fullmatch(r"check-runs/(\d+)/annotations", path):
-            return found([{"path": ".github", "annotation_level": "failure", "title": "", "message": text} for text in self.runs[int(m[1]) - 1]["said"]])
+            run = self.runs[int(m[1]) - 1]
+            return found([{"path": ".github", "annotation_level": level, "title": "", "message": text} for level, texts in (
+                ("failure", run["said"]), ("notice", run["notices"] if run["conclusion"] == "success" else [])) for text in texts])
         if m := re.fullmatch(r"actions/artifacts/(\d+)/zip", path):
             run = next(r for r in self.runs if int(m[1]) in [a["id"] for a in r["artifacts"]])
             return 200, {"bytes": base64.b64encode(run["answer"] if isinstance(run["answer"], bytes) else packed(run["answer"])).decode()}
@@ -140,13 +147,13 @@ class Actions:
             return found({"total_count": len(rows), "variables": rows[(page - 1) * 30:page * 30]})
         if m := re.fullmatch(r"actions/variables(?:/(\w+))?", path):
             if method == "GET":
-                return found({"name": m[1], "value": self.variables[m[1]]}) if m[1] in self.variables else (404, None)
+                return found({"name": m[1], "value": self.variables[m[1]], "created_at": stamp(0), "updated_at": stamp(self.changed)}) if m[1] in self.variables else (404, None)
             there = body["name"] in self.variables
             assert set(body) == {"name", "value"}
             if (method, bool(m[1])) != (("PATCH", True) if there else ("POST", False)):
                 return 409 if there else 404, None
             self.sets.append(body["value"])
-            self.variables[body["name"]] = body["value"]
+            self.variables[body["name"]], self.changed = body["value"], time.time()
             return 204 if there else 201, {"raw": ""}
         return None
 

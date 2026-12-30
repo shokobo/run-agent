@@ -61,7 +61,8 @@ class TwoFolders(Case):
     def test_the_container_gets_its_keys_logins_plugins_values_and_task(self):
         w = self.world
         out = self.ok(w.prepare(task="Daily check"))
-        self.assertEqual(out, {"image": "shokobo-agent", "result": "github_workflow_artifact", "marketplace": w.git("rev-parse", "main")})
+        self.assertEqual(out, {"image": "shokobo-agent", "result": "github_workflow_artifact", "marketplace": w.git("rev-parse", "main"),
+                               "versions": "chat 1, claude 1, github-app 1, zulip 1"})
         files = self.files(w.container)
         self.assertEqual(sorted(files), [
             "keys/chat", "keys/claude", "keys/gcp_service_account", "keys/github_app", "keys/zulip_bot",

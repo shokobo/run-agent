@@ -59,7 +59,7 @@ def rights_of(answer, what):
 
 def differences(given, wanted):
     def words(value):
-        return plain(IN_WORDS.get(value, value))
+        return IN_WORDS[value] if value in IN_WORDS else plain(value)
     return tuple(f"{plain(name)}: now \"{words(given.get(name))}\", must be \"{words(wanted.get(name))}\""
                  for name in sorted({*given, *wanted}) if given.get(name) != wanted.get(name))
 

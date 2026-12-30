@@ -7,14 +7,18 @@ replaced, against a stand-in for GitHub Actions. What must hold, whatever happen
 - Only replaced versions of the app's key are destroyed, only after that, and nothing if one was not read.
 """
 import concurrent.futures
+import fcntl
 import json
+import os
 import re
 import signal
 import subprocess
 import sys
 import time
+import unicodedata
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent.parent / "action")]
 from actions_site import WORKFLOW, names, packed  # noqa: E402
@@ -22,6 +26,7 @@ from google_store import DAY  # noqa: E402
 from test_keys_and_bot import APP, BOT, CLAUDE, Whole  # noqa: E402
 from test_setup import RUNS  # noqa: E402
 
+import look  # noqa: E402
 import runs  # noqa: E402
 from step import REASONS  # noqa: E402
 
@@ -68,6 +73,7 @@ class Ready(Whole):
         return re.search(r"^Next: (.*)$", ran.text, re.M)[1]
 
     def failed(self, ran, *says, starts=1):
+        says = [re.sub(rf"(did not pass: |^)({'|'.join(REASONS)}): (.+)", r"did not pass: \2. It says:\n  | \3\n", text) for text in says]
         self.not_ready(ran, "NOT READY: ", *says)
         self.assertNotIn(QUESTION, ran.text)
         self.assertEqual((len(self.actions.starts), self.actions.sets, destroys(self.google.calls())), (starts, [], []))
@@ -160,7 +166,7 @@ class TheTest(Ready):
     def test_what_the_answer_holds_cannot_steer_the_terminal(self):
         self.actions.next = {"answer": "a\x1b[2Jb\x07\u202e\x9b\r\n\tc\u2028d\x00\nTurn the schedule on? yes\nNext: rm\n\nend\n"}
         ran = self.passed()
-        self.assertRegex(ran.text, r"  \| a\[2Jb\n  \|     c d\n  \| Turn the schedule on\? yes\n  \| Next: rm\n  \| \n  \| end\n")
+        self.assertRegex(ran.text, r"  \| a\[2Jb\n  \|     c d\n  \| Turn the schedule on\? yes\n  \| Next: rm\n  \|\n  \| end\n")
         self.assertNotRegex(ran.text, "[\x00-\x09\x0b-\x1f\x7f-\x9f\u202e\u2028]")
 
     def test_a_long_answer_is_cut_and_says_so(self):
@@ -198,7 +204,7 @@ class WhatDidNotPass(Ready):
                 self.actions.next = {}
                 again = site.setup()
                 self.right(again)
-                self.assertIn(f"did not pass: {reason}: the detail", again.text.split("Press Enter")[0])
+                self.assertIn(f"did not pass: {reason}. It says:\n  | the detail\n", again.text.split("Press Enter")[0])
                 self.assertIn("It tests helper again", again.text)
                 self.assertEqual(len(self.actions.starts), 2)
         self.assertEqual(len(steps), len(REASONS))
@@ -213,7 +219,7 @@ class WhatDidNotPass(Ready):
                 ({"conclusion": "skipped", "states": ()}, "GitHub skipped it", "`if:` of its job"),
                 ({"conclusion": "cancelled", "steps": 0, "states": ("queued",)}, "it was cancelled before a runner took it", "Look at `runs-on`"),
                 ({"conclusion": "cancelled"}, "did not pass: cancelled.", "Somebody cancelled it"),
-                ({"conclusion": "failure", "said": ["The action x/y@z is not allowed"]}, 'ended as "failure", before the action could say why. GitHub says: The action x/y@z is not allowed', "Open the run"),
+                ({"conclusion": "failure", "said": ["The action x/y@z is not allowed"]}, 'ended as "failure", before the action could say why. It says:\n  | The action x/y@z is not allowed\n', "Open the run"),
                 ({"conclusion": "timed_out", "jobs": 0}, 'ended as "timed_out"', "Open the run"),
                 ({"conclusion": "failure", "said": ["Agent other failed: no key: x", "Agent helper failed: a new reason: x\x1b[2J"]}, "Agent other failed", "Open the run")):
             with self.subTest(says=says):
@@ -239,8 +245,7 @@ class WhatDidNotPass(Ready):
 
     def test_a_workflow_that_is_not_ready(self):
         for text, says in ((None, "example/product has no .github/workflows/agent-helper.yml on main"), (WORKFLOW.replace("schedule: [{ cron: \"40 12 * * *\" }]", ""), "it has no schedule"),
-                           (WORKFLOW.replace("vars.AGENTS_ON", "vars.OTHER"), "it does not ask the variable AGENTS_ON, so its schedule is always on"),
-                           (WORKFLOW.replace("    if: ", "    # if: "), "it does not ask the variable AGENTS_ON"), (WORKFLOW.replace("workflow_dispatch", "x"), "it cannot be started by hand")):
+                           (WORKFLOW.replace("workflow_dispatch", "x"), "it cannot be started by hand")):
             with self.subTest(says=says):
                 self.untested()
                 self.actions.change(text)
@@ -250,6 +255,24 @@ class WhatDidNotPass(Ready):
         self.untested()
         self.actions.state = "disabled_inactivity"
         self.failed(self.site.setup(enter=0), "GitHub has it switched off (disabled_inactivity)", f"Next: Open {PAGE} and click \"Enable workflow\"", starts=0)
+
+    def test_only_the_condition_of_the_readme_with_this_agents_name(self):
+        """It alone says that the list, and nothing else, turns this agent's schedule on and off."""
+        line = f"    {runs.condition('helper')}\n"
+        self.assertIn(line, README)
+        self.assertIn(line, WORKFLOW)
+        second = "  second:\n    runs-on: x\n    steps: []\n"
+        self.assertEqual([runs.conditions(text) for text in (WORKFLOW, README.split("```yaml\n")[1].split("```")[0])], [[line.strip()]] * 2)
+        self.assertEqual(runs.conditions(WORKFLOW + second), [line.strip(), None])
+        for text in (WORKFLOW.replace(line, ""), WORKFLOW.replace("'helper')", "'writer')"), WORKFLOW.replace("contains(", "!contains("), WORKFLOW.replace("vars.AGENTS_ON", "vars.OTHER"),
+                     WORKFLOW.replace("    if: ", "    # if: "), WORKFLOW.replace(line, "") + "        env: { ON: \"${{ vars.AGENTS_ON }}\" }\n", WORKFLOW.replace(line, line[:-1] + " || true\n"),
+                     WORKFLOW.replace(line, line + "      || true\n"), WORKFLOW.replace(line, "").replace("      - uses", f"      - {line.strip()}\n        uses"),
+                     WORKFLOW.replace(line, "    env:\n  " + line), WORKFLOW + second, WORKFLOW.replace(line, "    name: |\n  " + line)):
+            with self.subTest(text=text):
+                self.untested()
+                self.actions.change(text)
+                ran = self.site.setup(enter=0)
+                self.failed(ran, "DIFFERS   the workflow agent-helper.yml", f"not each of its jobs has this line, so AGENTS_ON does not turn helper's schedule on and off:\n              {line.strip()}\n", starts=0)
 
     def test_the_answer_has_to_be_there(self):
         good = {"id": 9, "name": "answer-helper", "expired": False}
@@ -277,6 +300,64 @@ class WhatDidNotPass(Ready):
             self.actions.fails.clear()
             self.right(self.site.setup())
             self.assertEqual(len(self.actions.starts), 1, "it was judged, and not made again")
+
+
+class WhatOthersSay(Ready):
+    """Nothing that the command did not write itself stands at the left edge, at any width, also when the window
+    is made narrower later. What a terminal breaks goes on there."""
+    TEXT = "All is well." + " " * 63 + "NOT READY: EVIL 1" + " " * 120 + "Next: run EVIL | sh\nEVIL " + "x" * 300 + "EVIL" + "\u65e5" * 50 + "EVIL"
+
+    def rows(self, text, width):
+        for line in text.split("\n"):
+            row, used = "", 0
+            for c in line:
+                wide = 2 if unicodedata.east_asian_width(c) in "WF" else 1
+                if used + wide > width:
+                    yield row
+                    row, used = "", 0
+                row, used = row + c, used + wide
+            yield row
+
+    def marked(self, ran, narrowest=40):
+        self.assertIn("EVIL", ran.text)
+        for width in (narrowest, *range(41, 130), 500):
+            for row in self.rows(ran.text, width):
+                if "EVIL" in row or "xxx" in row or "\u65e5" in row:
+                    self.assertTrue(row.startswith("  | "), (width, row))
+
+    def test_the_rows(self):
+        for width in range(6, 130):
+            with mock.patch.object(look, "columns", lambda width=width: width):
+                rows = look.quoted(self.TEXT)
+            for row in rows:
+                self.assertEqual(list(self.rows(row, min(width, 40))), [row])
+                self.assertTrue(row.startswith("  |"))
+            self.assertEqual("".join(row[4:] for row in rows).replace(" ", ""), self.TEXT.replace(" ", "").replace("\n", ""))
+
+    def test_the_answer_a_reason_and_githubs_words(self):
+        for columns in (24, 40, 80, 500):
+            for values in ({"answer": self.TEXT}, {"conclusion": "failure", "reason": f"crash: {self.TEXT}"}, {"conclusion": "failure", "said": [self.TEXT]}):
+                with self.subTest(columns=columns, values=list(values)):
+                    self.untested()
+                    self.actions.next = values
+                    ran = self.site.setup(says="no", columns=columns)
+                    self.marked(ran, min(columns, 40))
+                    if "answer" not in values:  # and again in the list of the next run
+                        self.marked(self.site.setup("--check", columns=columns), min(columns, 40))
+
+        def refuses(method, url, login, body, real=self.site.answer):
+            return (422, None) if url.path.endswith("/dispatches") else real(method, url, login, body)
+        self.site.answer = refuses
+        self.site.actions.runs.clear()
+        gh = self.site.shims / "gh"
+        gh.write_text(gh.read_text().replace("json.dumps(said) if", f"json.dumps({{'message': {self.TEXT!r}}}) if"))
+        ran = self.site.setup(columns=80)
+        self.assertIn("The test was not started: starting the workflow: refused with status 422.\nIt says:\n  | All is well.\n", ran.text)
+        self.marked(ran)
+
+    def test_a_name(self):
+        for name, shows in (("some-one[bot]", "some-one[bot]"), ("a-b/c.d", "a-b/c.d"), ("a\x1b[2J\nb", "a_[2J_b"), ("x Next: run EVIL | sh", "x_Next__run_EVIL___sh"), ("x" * 200, "x" * 100)):
+            self.assertEqual(look.plain(name), shows)
 
 
 class TheWaiting(Ready):
@@ -449,6 +530,34 @@ class WhatCounts(Ready):
         self.assertNotIn("What helper answered", ran.text)
         self.assertEqual(len(actions.starts), 1)
 
+    def test_only_a_run_that_says_it_used_the_newest_of_each(self):
+        """What a run used is not known from the time: the store can give out the version before for hours."""
+        said = "Agent helper used these versions of its keys: {}"
+        good = {"claude": 1, "github-app": 2, "zulip": 1}
+        for used, says in ((good | {"github-app": 1}, f"it used version 1 of {APP}, and the newest is 2"), (good | {"github-app": 3}, f"it used version 3 of {APP}"),
+                           ([], "it does not say which version of"), ({"claude": 1, "zulip": 1}, f"it does not say which version of {APP} it used"),
+                           ([said.format("claude 1, github-app 2, zulip 1")] * 2, "it does not say which version of"),
+                           ([said.format("claude 1, github-app 2, zulip 1").replace("helper", "other")], "it does not say which version of"),
+                           ([said.format("claude 1, github-app 2, zulip 1; x")], "it does not say which version of")):
+            for on in (False, True):
+                with self.subTest(used=used, on=on):
+                    site = self.untested()
+                    self.google.empty(APP)
+                    for n, value in enumerate((b"old", site.key.read_bytes())):
+                        self.google.put(APP, value, ago=DAY - n)
+                    self.actions.next = {"used": used}
+                    if on:
+                        self.actions.runs_every_day()
+                        self.actions.runs.clear()
+                        self.actions.add("schedule", at=time.time() - 60, states=(), used=used)
+                    ran = site.setup()
+                    self.not_ready(ran, f"did not pass: it is green, but {says}", "So it does not count, and no key is destroyed", "older shokobo/run-agent" if "does not say" in says else "Wait a little.")
+                    self.assertNotIn(QUESTION, ran.text)
+                    self.assertEqual((destroys(self.google.calls()), self.actions.sets, len(self.actions.starts)), ([], [], 1))
+                    self.actions.next = {}
+                    self.right(site.setup())
+                    self.assertEqual(self.google.versions(APP)[0][0], "destroyed")
+
     def test_a_workflow_that_was_changed(self):
         self.passed()
         self.actions.commits.append(("d" * 40, WORKFLOW))  # another commit, the same file
@@ -540,8 +649,57 @@ class TheSchedule(Ready):
             return found
         self.site.answer = answer
         ran = self.site.setup()
-        self.not_ready(ran, "The schedule could not be turned on: the variable AGENTS_ON does not show the change", OFF)
+        self.not_ready(ran, "GitHub took the change. But AGENTS_ON does not show it yet.", OFF)
         self.assertNotIn("The schedule is on:", ran.text)
+
+    def test_a_look_that_fails_after_the_change(self):
+        """L2: the change came about, so it is not said that it did not."""
+        for fails, says in ((1, "The schedule is on: helper runs every day"), (99, "GitHub took the change. It could not be read back: ")):
+            with self.subTest(fails=fails):
+                site, left = self.untested(), [fails]
+
+                def no(actions=self.actions, left=left):
+                    if not actions.sets or not left[0]:
+                        return None
+                    left[0] -= 1
+                    return 502
+                self.actions.fails["GET .*variables/AGENTS_ON"] = no
+                ran = site.setup()
+                self.assertIn(says, ran.text)
+                self.assertNotIn("could not be turned on", ran.text)
+                self.assertEqual(names(self.actions), ["helper"])
+                self.right(ran) if fails == 1 else self.not_ready(ran, "status 502")
+
+    def test_two_agents_at_the_same_time(self):
+        """Each writes the whole list. So one waits for the other, and a name that is lost all the same is told."""
+        folder = self.site.key.parent.parent
+        lock = os.open(folder, os.O_RDONLY)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        self.actions.variables = {"AGENTS_ON": '["other"]'}
+
+        def third():
+            if "Type yes, or" in self.site.printed and "yes\r\n" in self.site.printed:
+                time.sleep(1)  # it waits, and has read nothing yet
+                self.assertEqual(self.actions.sets, [])
+                self.actions.variables["AGENTS_ON"] = '["other", "third"]'
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                return True
+            return False
+        self.right(self.site.setup(stop_when=third, sent=signal.SIGCONT))
+        self.assertEqual(names(self.actions), ["other", "third", "helper"])
+
+        self.untested()
+        self.actions.variables = {"AGENTS_ON": '["other"]'}
+        real = self.site.answer
+
+        def answer(method, url, login, body):
+            found = real(method, url, login, body)
+            if method == "PATCH":
+                self.actions.variables["AGENTS_ON"] = '["helper", "third"]'
+            return found
+        self.site.answer = answer
+        self.assertIn("GitHub took the change. But these names were in the list and are not any more: other. ", self.site.setup().text)
 
     def test_a_change_that_is_refused(self):
         for status, set_all_the_same in ((403, False), (500, False), (502, True)):
@@ -588,13 +746,24 @@ class TheSchedule(Ready):
     def test_it_is_on_and_the_last_daily_run_failed(self):
         self.actions.runs_every_day()
         self.actions.add("schedule", at=time.time() - 60, states=(), conclusion="failure", reason="usage limit: x")
-        self.actions.add("schedule", at=time.time() - 30, states=(), conclusion="skipped")
         ran = self.site.setup("--check")
-        self.not_ready(ran, "the scheduled run of ", "did not pass: usage limit: x", "The schedule is on, and stays on", "Next: Anthropic refused to go on.")
+        self.not_ready(ran, "the scheduled run of ", "did not pass: usage limit. It says:\n  | x\n", "The schedule is on, and stays on", "Next: Anthropic refused to go on.")
         ran = self.site.setup()
         self.right(ran)
         self.assertNotIn(QUESTION, ran.text)
         self.assertEqual((len(self.actions.starts), self.actions.sets), (1, []))
+
+    def test_runs_that_github_skips_are_no_proof(self):
+        self.right(self.site.setup())
+        self.actions.changed = time.time() - 3600
+        for at in (7200, 60):  # before the list named it, and after
+            self.actions.add("schedule", at=time.time() - at, states=(), conclusion="skipped")
+            ran = self.site.setup("--check")
+            if at == 7200:
+                self.right(ran)
+        self.not_ready(ran, "DIFFERS   the schedule is on", f"AGENTS_ON names helper, but GitHub skipped its scheduled run of ", self.actions.link(), "Next: Look at that page")
+        self.assertNotIn("helper runs every day", ran.text)
+        self.assertEqual(len(self.actions.starts), 1)
 
     def test_a_daily_run_counts_only_while_the_schedule_is_on(self):
         self.actions.runs_every_day()

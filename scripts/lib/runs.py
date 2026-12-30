@@ -6,8 +6,9 @@ What must hold, however the command is stopped:
   start the file says that we are about to ask. If the number never came, ours is the one run that this
   person started by hand right then. Two such runs, or one at another time, are nobody's.
 - No run is started while another of the same workflow is going.
-- A run shows how the agent does now only if it began after the newest version of each of its keys was made,
-  and with the workflow file that main has now. It passed only if it is green and its answer is there."""
+- A run shows how the agent does now only if it began with the workflow file that main has now, and used the
+  newest version of each of its keys. Which ones it used, the run says itself: the store can give out the
+  one before for some time. It passed only if it is green and its answer is there."""
 import base64
 import calendar
 import contextlib
@@ -26,7 +27,7 @@ import person
 import programs
 from common import Refused, moment
 from github import ORGANIZATION
-from look import Check, plain
+from look import Check, plain, quoted
 from schedule import NAME as SWITCH, HOW
 
 FILE = "test.json"
@@ -41,9 +42,10 @@ FIRST_JOB = 360  # minutes that GitHub gives a job whose workflow says nothing
 
 # What to do for each reason of README.md, "How it ended".
 NEXT = {
-    "no key": "The words after \"no key\" name the login or the key. If a line of the list above is about it and is not \"ok\", correct that first. If all of them are \"ok\", "
-              "the store does not let the workflow in: the product's own set-up of the store has to let {file} on main sign in as {agent}, and read its keys. " + SAME,
-    "no plugin": "Correct what the words after \"no plugin\" name: it is in .agents/config.yml or {file} on main of {product}, or in the agent's plugin in the marketplace. " + SAME,
+    "no key": "What the run says names the login or the key. If a line of the list above is about it and is not \"ok\", correct that first. If all of them are \"ok\", "
+              "the store does not let the workflow in: the product's own set-up of the store has to let {file} on main sign in as {agent}, and read its keys. "
+              "If a key was stored only some hours ago, the store may not give it out yet: then a second try is enough. " + SAME,
+    "no plugin": "Correct what the run names: it is in .agents/config.yml or {file} on main of {product}, or in the agent's plugin in the marketplace. " + SAME,
     "usage limit": "Anthropic refused to go on. Wait until the limit of the Claude plan is over, which https://claude.ai/settings/usage shows, or pay the balance. " + SAME,
     "time limit": "The agent was still at work when its time was over. Give it more in {file} on main: `time-limit` under `with:`, and the job's `timeout-minutes` at least 5 more. " + SAME,
     "crash": "Open the run: the end of its log says what failed. If that is the runner, or Docker on it, correct it there. If it names nothing that you can correct, a second try may be enough. " + SAME,
@@ -75,16 +77,18 @@ class Run(NamedTuple):
 
 
 class Outcome(NamedTuple):
-    """`answer` is the agent's own text. Without one `differs` says what is not as it must be, and `then` what helps."""
+    """`answer` is the agent's own text. Without one `differs` says what is not as it must be, and `then` what
+    helps. `said` is what the run says about it, which can be anybody's words."""
     answer: str = ""
     differs: str = ""
     then: str = ""
+    said: str = ""
 
 
 class NotStarted(Exception):
-    def __init__(self, text, then):
+    def __init__(self, text, then, said=""):
         super().__init__(text)
-        self.then = then
+        self.then, self.said = then, said
 
 
 def clock(seconds):
@@ -93,10 +97,40 @@ def clock(seconds):
     return time.strftime("%H:%M" if at[:3] == now[:3] else "%Y-%m-%d %H:%M", at)
 
 
-def shown(answer):
-    """The answer's lines, safe for a terminal. Each is marked, so that none passes for a line of this command."""
-    lines = answer.replace("\r\n", "\n").replace("\t", "    ").split("\n")
-    return ["  | " + "".join(c if c.isprintable() else " " if c.isspace() else "" for c in line) for line in lines]
+def condition(agent):
+    """What keeps the schedule off until the list names this agent. README.md has it, and no other is accepted."""
+    return f"if: github.event_name != 'schedule' || contains(fromJSON(vars.{SWITCH} || '[]'), '{agent}')"
+
+
+def conditions(text):
+    """Of each job in a workflow: what stands in it as `if:`, or None if it has none. Nothing at all if the
+    file is not written in the plain way, a line for each. What is nested deeper is never taken for a job's."""
+    lines = [line.rstrip() for line in text.split("\n") if line.strip()]
+    if lines.count("jobs:") != 1:
+        return []
+    lines = lines[lines.index("jobs:") + 1:]
+    lines = lines[:next((n for n, line in enumerate(lines) if not line.startswith(" ")), len(lines))]
+    found, job, inner = [], None, None
+
+    def indent(line):
+        return len(line) - len(line.lstrip(" "))
+    for line, after in zip(lines, [*lines[1:], ""]):
+        at = indent(line)
+        job = at if job is None else job
+        if at < job:
+            return []
+        if at == job:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*:", line.strip()):
+                return []
+            found.append(None)
+            inner = None
+        else:
+            inner = at if inner is None else inner
+            if at < inner:
+                return []
+            if at == inner and line.strip().startswith("if:"):
+                found[-1] = line.strip() if indent(after) <= at else "it goes on in the next line"
+    return found
 
 
 class Runs:
@@ -109,6 +143,7 @@ class Runs:
         self.page = f"https://github.com/{product.name}/actions/workflows/{self.name}"
         self.file, self.minutes, self.when, self.lock = None, FIRST_JOB, "", None
         self.last, self.outcome = None, None  # the run that shows how the agent does, and how it ended
+        self.used, self.keys = {}, {}  # key -> the version of it that this run was given, and the newest one
 
     def words(self, text):
         return text.replace("{file}", self.path).replace("{product}", self.product.name).replace("{agent}", f"agent-{self.agent}")
@@ -127,7 +162,7 @@ class Runs:
         return found["sha"], found
 
     def workflow(self):
-        says = f"the workflow {self.name} is on main, switched on, with a schedule that waits for the variable {SWITCH}"
+        says = f"the workflow {self.name} is on main, switched on, with a schedule that waits until {SWITCH} names {self.agent}"
         correct = f"Correct {self.path} on main of {self.product.name}, as {HOW} shows. Then run the same command again."
         try:
             try:
@@ -141,10 +176,13 @@ class Runs:
                 text = base64.b64decode(found["content"]).decode()
             except (KeyError, TypeError, ValueError):
                 raise Refused(f"{self.path}: no usable answer") from None
-            text = re.sub(r"(?m)(^|\s)#.*$", "", text)
+            text = re.sub(r"(?m)(^|\s)#.*$", "", text).replace("\r\n", "\n")
             differs = [says for form, says in (
-                (r"\bworkflow_dispatch\b", "it cannot be started by hand: it has no workflow_dispatch"), (r"\bcron:", "it has no schedule"),
-                (rf"\bvars\.{SWITCH}\b", f"it does not ask the variable {SWITCH}, so its schedule is always on")) if not re.search(form, text)]
+                (r"\bworkflow_dispatch\b", "it cannot be started by hand: it has no workflow_dispatch"), (r"\bcron:", "it has no schedule")) if not re.search(form, text)]
+            jobs = conditions(text)
+            if not jobs or any(job != condition(self.agent) for job in jobs):
+                differs.append(f"not each of its jobs has this line, so {SWITCH} does not turn {self.agent}'s schedule on and off:")
+                differs.append(f"  {condition(self.agent)}")
             if differs:
                 return Check(says, tuple(differs), None, correct)
             self.read_times(text)
@@ -160,7 +198,8 @@ class Runs:
     def read_times(self, text):
         crons = [cron.strip() for cron in re.findall(r"\bcron:\s*[\"']?([^\"'}\n]+)", text)]
         daily = [re.fullmatch(r"([0-9]{1,2}) ([0-9]{1,2}) \* \* \*", cron) for cron in crons]
-        self.when = f"on its schedule ({plain(', '.join(crons))})" if not all(daily) else "every day" if "timezone:" in text else (
+        known = all(re.fullmatch(r"[0-9A-Z*,/ -]{1,40}", cron) for cron in crons)
+        self.when = ("on its schedule" + (f" ({', '.join(crons)})" if known else "")) if not all(daily) else "every day" if "timezone:" in text else (
             "every day, at " + " and ".join(f"{int(m[2]):02}:{int(m[1]):02}" for m in daily) + " UTC")
         minutes = [int(n) for n in re.findall(r"(?m)^\s*timeout-minutes:\s*([0-9]{1,5})\s*$", text)]
         self.minutes = max(minutes, default=FIRST_JOB)
@@ -244,10 +283,11 @@ class Runs:
     # --- What a run shows
 
     def stale(self, run):
-        """Why it does not show how the agent does now, or nothing."""
-        for name, made in self.stored.made().items():
-            if made >= run.began:
-                return f"the key {name} was stored after it began"
+        """Why it cannot show how the agent does now, or nothing."""
+        self.keys = self.stored.newest()
+        for key, version in self.keys.items():
+            if version.made >= run.began:
+                return f"the key {self.stored.name(key)} was stored after it began"
         try:
             if self.blob(run.commit)[0] == self.blob("main")[0]:
                 return ""
@@ -256,10 +296,40 @@ class Runs:
                 raise
         return f"{self.path} was changed after it began"
 
+    def notes(self, run, level):
+        """[(job, what a step of it said)] at that level."""
+        what, found = "what the run said", []
+        for job in self.jobs(run):
+            rows = person.gh_json(what, f"repos/{self.product.name}/check-runs/{job['id']}/annotations?per_page=100", list)
+            found += [str(row.get("message")) for row in rows if isinstance(row, dict) and row.get("annotation_level") == level]
+        return found
+
+    def versions_used(self, run):
+        """{key: the version that the run was given}, as the action says it (action/end). None if it does not:
+        an older action, or two such lines, of which one can be anybody's."""
+        found = [m[1] for text in self.notes(run, "notice")
+                 if (m := re.fullmatch(rf"Agent {re.escape(self.agent)} used these versions of its keys: ([a-z0-9-]+ [0-9]{{1,18}}(?:, [a-z0-9-]+ [0-9]{{1,18}})*)", text))]
+        return {key: int(number) for key, number in (pair.split(" ") for pair in found[0].split(", "))} if len(found) == 1 else None
+
+    def not_the_newest(self, run):
+        """An Outcome if it is not known that the run used the newest version of each key, or nothing."""
+        self.used = self.versions_used(run) or {}
+        for key, version in self.keys.items():
+            name, used = self.stored.name(key), self.used.get(key)
+            if used is None:
+                return Outcome(differs=f"it is green, but it does not say which version of {name} it used. So it does not count, and no key is destroyed", then=self.words(
+                    f"Its workflow uses an older {ORGANIZATION}/run-agent, which does not say it. Write the newest commit of its main behind `uses: {ORGANIZATION}/run-agent@` in {{file}} on main. {SAME}"))
+            if used != version.number:
+                return Outcome(differs=f"it is green, but it used version {used} of {name}, and the newest is {version.number}. So it does not count, and no key is destroyed", then=(
+                    f"The store can give out the version before for some minutes, seldom for some hours. Wait a little. {SAME}"))
+        return None
+
     def judged(self, run):
         """The Outcome of a run that has ended."""
         if run.conclusion != "success":
             return self.why(run)
+        if no := self.not_the_newest(run):
+            return no
         answer = self.answer(run)
         if answer is None:
             return Outcome(differs="it is green, but it kept no answer of the agent's", then=self.words(
@@ -300,35 +370,26 @@ class Runs:
             return Outcome(differs="GitHub refused to start it", then=self.words(REFUSED))
         if run.conclusion == "skipped":
             return Outcome(differs="GitHub skipped it: the workflow lets no run by hand pass", then=self.words(SKIPPED))
-        jobs, said = self.jobs(run), []
-        for job in jobs:
-            if job.get("conclusion") not in ("success", "skipped"):
-                what = "why the run failed"
-                rows = person.gh_json(what, f"repos/{self.product.name}/check-runs/{job['id']}/annotations?per_page=100", list)
-                said += [str(row.get("message")) for row in rows if isinstance(row, dict) and row.get("annotation_level") == "failure"]
+        said = self.notes(run, "failure")
         for text in said:
             m = re.fullmatch(rf"Agent {re.escape(self.agent)} failed: ({'|'.join(NEXT)}): (.*)", text, re.S)
             if m:
                 then = self.words(NEXT[m[1]])
                 if m[1] == "no key" and "Claude" in m[2] and "claude" in self.stored.keys:
                     then = self.stored.new_one("claude")
-                return Outcome(differs=f"{m[1]}: {self.line(m[2])}", then=then)
-        if run.conclusion == "cancelled" and not any(job.get("steps") for job in jobs):
+                return Outcome(differs=m[1], said=m[2], then=then)
+        if run.conclusion == "cancelled" and not any(job.get("steps") for job in self.jobs(run)):
             return Outcome(differs="it was cancelled before a runner took it", then=self.words(f"If nobody cancelled it, no runner took it for a day. {RUNNER}{SAME}"))
         if run.conclusion == "cancelled":
             return Outcome(differs="cancelled", then=self.words(NEXT["cancelled"]))
         said = [text for text in said if not text.startswith("Process completed with exit code")]
-        return Outcome(differs=f"it ended as \"{plain(run.conclusion)}\", before the action could say why" + (f". GitHub says: {self.line(said[0])}" if said else ""),
+        return Outcome(differs=f"it ended as \"{plain(run.conclusion)}\", before the action could say why", said=said[0] if said else "",
                        then=self.words(REFUSED.replace("why GitHub did not start it", "what failed")))
-
-    @staticmethod
-    def line(text):
-        return "".join(c if c.isprintable() else " " for c in text)[:800]
 
     def check(self, on, wait):
         """Whether the last run that shows how the agent does now has answered. Once the schedule is `on`, one by
         the schedule shows it as well: it does the same."""
-        says, self.last, self.outcome = f"{self.agent} answered in its last run", None, None
+        says, self.last, self.outcome, self.used = f"{self.agent} answered in its last run", None, None, {}
         try:
             run = self.ours(wait)
             if on and (run is None or run.done):
@@ -346,8 +407,21 @@ class Runs:
         except Refused as e:
             return e.not_read(says) if hasattr(e, "not_read") else self.not_read(says, e)
         if self.outcome.differs:
-            return Check(says, (f"{about}, {self.link(run)}, did not pass: {self.outcome.differs}",), None, self.outcome.then)
+            said = self.outcome.said[:800]
+            return Check(says, (f"{about}, {self.link(run)}, did not pass: {self.outcome.differs}{'. It says:' if said else ''}", *(quoted(said) if said else ())), None, self.outcome.then)
         return Check(f"{says}, {about}: {self.link(run)}")
+
+    def not_skipped(self, schedule, since):
+        """The Check that the schedule is on, or why it is not: GitHub skipped the last run by the schedule,
+        though the list had named the agent already, `since` when at the latest."""
+        try:
+            row = max((r for r in self.newest()[0] if r.ours and r.event == "schedule" and r.done), key=lambda r: r.began, default=None)
+            if row is None or row.conclusion != "skipped" or row.began <= since or self.blob(row.commit)[0] != self.file:
+                return schedule
+        except Refused as e:
+            return self.not_read(schedule.says, e)
+        return Check(schedule.says, (f"{SWITCH} names {self.agent}, but GitHub skipped its scheduled run of {clock(row.began)}: {self.link(row)}",), None,
+                     self.words(f"Look at that page, and at `if:` in {{file}} on main: {HOW}. After the next scheduled run, run the same command again."))
 
     # --- The test run
 
@@ -372,7 +446,7 @@ class Runs:
         except Refused as e:
             if e.status and e.status < 500:  # then nothing was started
                 (self.folder / FILE).unlink(missing_ok=True)
-                raise NotStarted(str(e), self.refused(e)) from None
+                raise NotStarted(str(e), self.refused(e), e.said) from None
             number, lost = None, e
         if number is None:
             run = self.ours(wait=True)

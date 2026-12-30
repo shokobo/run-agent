@@ -36,7 +36,7 @@ That is the whole workflow, `.github/workflows/agent-helper.yml` on `main`. The 
 
 ### The schedule
 
-The line with `if:` keeps the schedule off until the repository variable `AGENTS_ON` names the agent. It is a JSON list of the agents whose schedule is on, such as `["helper", "writer"]`. Without the variable, or with an empty one, none is. A run by hand always passes. [`scripts/agent setup`](#setting-an-agent-up) needs that line, and the file's name, `agent-<agent>.yml`. It adds the agent to the list after a test that passed. To switch a schedule off, take the name out of the list: Settings > Secrets and variables > Actions > Variables.
+The line with `if:` keeps the schedule off until the repository variable `AGENTS_ON` names the agent. It is a JSON list of the agents whose schedule is on, such as `["helper", "writer"]`. Without the variable, or with an empty one, none is. A run by hand always passes. **Each job in the file needs that line, exactly as above but for the agent's own name:** a copy that still names another agent would follow that one's schedule. [`scripts/agent setup`](#setting-an-agent-up) accepts no other, and needs the file's name, `agent-<agent>.yml`. It adds the agent to the list after a test that passed. To switch a schedule off, take the name out of the list: Settings > Secrets and variables > Actions > Variables.
 
 ### How it ended
 
@@ -59,6 +59,7 @@ A later step reads them with `if: always()` and `steps.<id>.outputs.reason`. A j
 
 - **The answer** is the agent's last message. It is the file `answer.md` in the run's artifact `answer-<agent>`, for as long as the repository keeps artifacts. It is in neither the log nor the summary. One agent can run once in a workflow run: a second artifact of the same name is refused, and that run says `crash`.
 - **The run's summary** shows the state, the reason with its detail, and the commits of the action and of the marketplace. After a failure in the container it also shows the last error from inside, without keys, at most 600 plain characters. Whoever can see the run can read that. If the workflow names a branch or tag of the action, its commit is asked of GitHub when the run starts.
+- **The versions of its keys** that a run was given stand in a notice on its page after an answer, such as `Agent helper used these versions of its keys: claude 3, github-app 2`. The numbers are no secret. [`scripts/agent setup`](#setting-an-agent-up) reads them there.
 
 ### What it needs
 
@@ -199,7 +200,7 @@ A key is called `agent-<agent>-<key>`, such as `agent-helper-claude`. The privat
 |---|---|
 | `login` | Signs in as the agent and keeps that login in the folder `STORE_FOLDER` |
 | `login <identity>` | Does the same and prints a login for the agent's own work in that system. An identity it does not know is a failure |
-| `read <name>` | Prints the key, and nothing else |
+| `read <name>` | Prints the newest version of the key, and nothing else. On the error output it says which one it was, as `version=3`. A store that cannot say it leaves that out: then no test of `agent setup` counts |
 
 Both logins last an hour, and are asked for again while the agent works. `login` replaces the one in the folder in one step. The program finds the agent's name in `STORE_AGENT`, the other fields of `store` as JSON in `STORE_SETTINGS`, and GitHub's `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`. If it fails, it exits with 1 and says why in one line on the error output, without a secret: that line is shown. It leaves no process behind, and starts none in a session of its own.
 
@@ -209,7 +210,7 @@ Both logins last an hour, and are asked for again while the agent works. `login`
 |---|---|
 | `person login` | Has the person sign in, in their terminal |
 | `person place [<identity>]` | Finds out whether the accounts are there that the agent signs in with, for `login` and for `login <identity>` |
-| `person read <name> [<version>]` | Prints the newest version of the key, which is the one that a run gets, or the version with that number, and nothing else |
+| `person read <name> [<version>]` | Prints the newest version of the key, which a run gets once the store gives it out everywhere, or the version with that number, and nothing else |
 | `person versions <name>` | Prints a line for each version, the newest first: its number, `enabled`, `disabled` or `destroyed`, and when it was made, such as `2026-01-31T12:00:00.5Z`, with a space between them. A later version has a higher number |
 | `person destroy <name> <version>` | Destroys that version for good. It refuses the newest |
 | `person add <name>` | Stores what is on the standard input, byte for byte, as the newest version. Older versions stay |
@@ -260,10 +261,11 @@ Then, only if every line up to here is "ok":
 |---|---|
 | Tests the agent | It starts the agent's workflow on `main`, without a `task`, as the schedule will. **This is a real run:** the agent does its daily work, and may write and file things. The command prints the run's link at once, waits for exactly that run, and shows the answer. The test has passed if the run is green and its answer is there and not empty. Otherwise it gives the [reason](#how-it-ended) and what to do |
 | Asks "Turn the schedule on?" | Only a typed `yes` does it: the command adds the agent to `AGENTS_ON`, keeps every other name there, and reads it back. After any other answer the schedule stays off, and the next run of the command asks again |
-| Destroys the app's keys that were replaced | Every older version of `agent-<agent>-github-app`, so that no run can fetch one, whatever you said about the schedule. Never the version that the test used, nor one that holds the same key. If one of them cannot be read, none is destroyed. The list before you press Enter names them |
+| Destroys the app's keys that were replaced | Every older version of `agent-<agent>-github-app`, so that no run can fetch one, whatever you said about the schedule. Never the version that the test used, nor one that holds the same key. If one of them cannot be read, or the run did not say that it used the newest, none is destroyed. The list before you press Enter names them |
 
-- **A test counts** only if it began after the newest version of each of the agent's keys was stored, and used the workflow file that `main` has now. Otherwise the next run of the command makes a new one. Once the schedule is on, the last daily run counts as a test too.
+- **A test counts** only if the run says that it used the newest version of each of the agent's keys, and it used the workflow file that `main` has now. For some minutes, seldom hours, after a key was stored, Google can still give out the one before it. An older commit of this action does not say which version it was, so its runs do not count: write a newer one into the workflow. Otherwise the next run of the command makes a new one. Once the schedule is on, the last daily run counts as a test too. A run that GitHub skipped never does.
 - **Ctrl-C or a closed terminal does not end the test.** The same command finds the run again, by its number in `~/.config/<product>-agents/<agent>/test.json`, and starts no second one. It never starts one while another run of that workflow is going.
+- **What others wrote stands apart.** The agent's answer, and what GitHub or a run says, is printed in short rows that begin with `  | `. Every other line is the command's own.
 - **It never switches a schedule off.** If something is not right any more, it says so, and that the schedule stays on.
 
 **You can stop at any time.** It says what to do next. Mostly that is to run the same command again: it goes on with what is missing. When all is right, it opens nothing and changes nothing. `--check` never opens or changes anything, and needs no terminal.

@@ -9,7 +9,7 @@ import re
 import time
 
 from common import Refused, call
-from look import Check, Page, plain
+from look import Check, Page, plain, quoted
 
 # The values of the product's file that name a channel.
 CHANNEL = re.compile(r"PRODUCT_ZULIP_(?:[A-Z0-9_]+_)?CHANNEL")
@@ -22,7 +22,7 @@ class Unfit(Exception):
 
 
 def read(zuliprc):
-    """(address, what signs in there), or Unfit."""
+    """(address, what signs in there, the bot's own address), or Unfit."""
     parser = configparser.ConfigParser(interpolation=None)
     try:
         parser.read_string(zuliprc.decode("utf-8"))
@@ -34,7 +34,7 @@ def read(zuliprc):
         raise Unfit("the site in its zuliprc is not an https address, so the key was not sent there")
     if not all(re.fullmatch(r"[!-~]+", value) for value in (email, key)) or ":" in email:
         raise Unfit("the email or the key in its zuliprc is empty, or holds a character that none can have")
-    return site.rstrip("/"), "Basic " + base64.b64encode(f"{email}:{key}".encode()).decode()
+    return site.rstrip("/"), "Basic " + base64.b64encode(f"{email}:{key}".encode()).decode(), email
 
 
 class Bot:
@@ -44,7 +44,8 @@ class Bot:
         self.channels, self.new_key, self.called = channels, new_key, "the bot"
         self.site = self.login = self.unfit = None
         try:
-            self.site, self.login = read(zuliprc)
+            self.site, self.login, email = read(zuliprc)
+            self.called = plain(email)
         except Unfit as e:
             self.unfit = str(e)
 
@@ -61,7 +62,6 @@ class Bot:
         me = self.ask(what, "users/me")
         if type(me.get("user_id")) is not int or not isinstance(me.get("full_name"), str) or type(me.get("is_bot")) is not bool:
             raise Refused(f"{what}: no usable answer")
-        self.called = f"\"{plain(me['full_name'])}\""
         return me
 
     def subscribed(self):
@@ -83,7 +83,8 @@ class Bot:
         if found is None:
             return Check(says)
         differs, help_ = found
-        return Check(says, (differs,), help_) if isinstance(help_, Page) else Check(says, (differs,), None, help_)
+        differs = differs if isinstance(differs, tuple) else (differs,)
+        return Check(says, differs, help_) if isinstance(help_, Page) else Check(says, differs, None, help_)
 
     def key(self):
         def ask():
@@ -129,13 +130,14 @@ class Bot:
                 return None
             alike = next((name for name in names if name.strip().casefold() == channel.strip().casefold()), None)
             if alike is not None:
-                return f"the bot is in \"{plain(alike)}\", which is not written the same", (
+                return (f"the channel that {value} names is not written like the one that the bot is in:", *quoted(f'"{alike}"')), (
                     f"Make the two names the same: {value} in the product's .agents/config.yml, or the channel's name on Zulip. "
                     "Then run the same command again.")
-            return f"{self.called} is not subscribed to \"{plain(channel)}\"", Page(
+            rows = "\n".join(quoted(f'"{channel}"'))
+            return f"{self.called} is not subscribed to the channel that {value} names", Page(
                 f"{self.site}/#channels/all", "the gear > Channel settings > All",
-                f"Select \"{plain(channel)}\", or create it with exactly this name. Under \"Subscribers\", add {self.called}.")
-        return self.check(f"the bot is subscribed to \"{plain(channel)}\" ({value})", ask)
+                f"Select this channel, or create it with exactly this name:\n{rows}\n        Under \"Subscribers\", add {self.called}.")
+        return self.check(f"the bot is subscribed to the channel that {value} names", ask)
 
     def checks(self):
         """What to ask once the key works, in the order in which a person corrects it."""
