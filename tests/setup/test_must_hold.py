@@ -151,7 +151,7 @@ class ForOneProductOnly(Whole):
         site.answer = answer
         ran = site.setup(person=person)
         self.right(ran)
-        self.assertIn('Set "Description" to this text, then "Save changes": An agent. ', ran.text)
+        self.assertIn('Set "Description" to this text, then "Save changes" (if GitHub then speaks of a secret for the webhook: the webhook is off, so there is nothing to do): An agent. ', ran.text)
 
     def test_it_is_asked_again_right_before_the_storing(self):
         site = self.site

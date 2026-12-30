@@ -344,7 +344,8 @@ class Setup:
                     return False
                 self.next = f"{self.kept} {found.differs[0][:1].upper()}{found.differs[0][1:]}. {AGAIN}".lstrip()
                 say("", *([found.page.head] if found.page.head else ["This is not right yet:", *(f"  {line}" for line in found.differs)]),
-                    f"  Open: {found.page.address}", f"        ({found.page.menu})", f"  Do:   {found.page.do}", f"Waiting, at most {WAIT // 60} minutes.")
+                    f"  Open: {found.page.address}", f"        ({found.page.menu})", f"  Do:   {found.page.do}",
+                    *([f"        {found.page.refused}"] if found.page.refused else []), f"Waiting, at most {WAIT // 60} minutes.")
                 if shown is None or shown[1].address != found.page.address:
                     show(found.page.address)
                 shown = (found.differs, found.page)
@@ -363,7 +364,8 @@ def what_to_do(check, checked):
     if check.ours:
         return f"{again}: it stores the app's key."
     if check.page:
-        return f"{check.page.do} {check.page.address}\n      Or {again[0].lower()}{again[1:]}: it opens the page and waits for you."
+        refused = f"\n      {check.page.refused}" if check.page.refused else ""
+        return f"{check.page.do} {check.page.address}{refused}\n      Or {again[0].lower()}{again[1:]}: it opens the page and waits for you."
     if check.missing:
         return f"{again}: it makes the app."
     return "Run the same command again in a minute. If the same line differs again, this command cannot correct it: it says what GitHub answered."
@@ -389,7 +391,8 @@ def ending(setup, product, agent, checked):
     app = setup.app
     page = f"{APPS}/{app.name}"
     not_read = [f"whether the app's webhook is off, and that it has no redirect address (\"Redirect URI\"): {page} ({MENU} > {app.name} > Edit)",
-                f"whether the app has other keys. There should be one: {page}/key_pairs (there, Credentials > Key pairs)"]
+                f"whether the app has other keys. There should be one: {page}/key_pairs (there, Credentials > Key pairs). "
+                "The client secret that it lists too came with the app. Nothing uses it, and it was not kept"]
     if not product.others_known:
         not_read.append(f"whether it is installed on an organization of yours: {SITE}/apps/{app.name}/installations/new")
     if len(setup.github) > 1:

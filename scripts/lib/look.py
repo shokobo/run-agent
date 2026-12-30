@@ -7,6 +7,7 @@ class Page(NamedTuple):
     menu: str  # the way there by hand
     do: str
     head: str = ""  # set where the page is a step like any other, and nothing is wrong
+    refused: str = ""  # what to do if the page does not take the click
 
 
 class Check(NamedTuple):

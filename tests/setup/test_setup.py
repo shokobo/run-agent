@@ -9,6 +9,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -608,6 +609,37 @@ class WhenItGoesOtherwise(Case):
         self.not_ready(ran, "it is not installed on example", opened=None)
         site.times()
         self.ready(site.setup(), opened=[INSTALL])
+
+    REFUSED = ('If GitHub answers "This App has changed since you last viewed it", nothing was installed: open this same link again, and click again. '
+               'Choose nothing from the list of accounts that it shows then: the page behind it has "All repositories" chosen.')
+
+    def test_github_refuses_the_first_click(self):
+        """As the real one did, on the first view of that page in a new browser. The person opens the link once more."""
+        site, read = self.site, []
+
+        def person(address):
+            if "installations/new" not in address:
+                return site.click(address)
+
+            def again():
+                read.append(site.printed.split("Install the app on")[1])
+                site.click(address)
+            timer = threading.Timer(1.5, again)  # the first click did nothing
+            self.addCleanup(timer.join)
+            timer.start()
+        ran = site.setup(person=person)
+        self.assertIn(self.REFUSED, read[0], "it stands there before anything more is done")
+        self.assertIn(f"  Open: {INSTALL}", read[0])
+        self.assertNotIn("Done.", read[0])
+        self.ready(ran, opened=[INSTALL])
+
+    def test_a_run_that_ends_there_says_it_too(self):
+        site = self.site
+        site.make_app()
+        site.keep_key()
+        ran = site.setup("--check")
+        self.not_ready(ran)
+        self.assertIn(self.REFUSED, ran.text.split("Next: ")[1])
 
     def test_he_installs_it_too_widely(self):
         for values, says in (({"repository_selection": "all"}, "it reaches all repositories of example"),

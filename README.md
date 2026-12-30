@@ -236,7 +236,7 @@ It reads `.agents/config.yml` from the product's `main`, and the definition from
 | Page | You do |
 |---|---|
 | One from your own machine, which leads to GitHub's "Create GitHub App" | "Continue to GitHub". GitHub may ask for your passkey or password ("Confirm access"). Leave the name as it is, "Create GitHub App for shokobo" |
-| "Install" | Check that only the product's repository is selected, "Approve & Install" |
+| "Install" | Check that only the product's repository is selected, "Approve & Install". If GitHub says "This App has changed since you last viewed it", open the same link again and click again |
 | When the definition's rights have changed: the app's "Permissions & events", then its installation | Set what the terminal lists, save, then accept it |
 | When the bot is an administrator, or not in a channel: Zulip's page for it | What the terminal says |
 

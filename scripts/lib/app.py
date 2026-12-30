@@ -26,6 +26,7 @@ LOOK = (f"Look at {APPS} ({MENU}). If the app is there, delete it: its name, Adv
 # owns the app can change it. The name of a repository can change, and could be private; its number is neither.
 MADE_FOR = "Made for the repository with the number {}."
 STORE_FIRST = "First the store of keys has to say whether it has the app's key."
+SAVE = "\"Save changes\" (if GitHub then speaks of a secret for the webhook: the webhook is off, so there is nothing to do)"
 HIDDEN = {}  # an app that is there, and that GitHub does not let this person see
 IN_WORDS = {"read": "Read-only", "write": "Read and write", "admin": "Admin", None: "No access"}  # as on GitHub's page
 
@@ -183,8 +184,8 @@ class App:
         number, name = made_for(record), self.product.name
         if number == self.product.number:
             return None
-        page = self.settings_page(field(record, "slug", str, "the app"), "", " > Edit", f"Set \"Description\" to this text, then \"Save changes\": {self.description}")
-        either = (f"open {page.address} ({page.menu}), set \"Description\" to this text, and click \"Save changes\":\n"
+        page = self.settings_page(field(record, "slug", str, "the app"), "", " > Edit", f"Set \"Description\" to this text, then {SAVE}: {self.description}")
+        either = (f"open {page.address} ({page.menu}), set \"Description\" to this text, and click {SAVE}:\n"
                   f"      {self.description}\n      If it was not, choose another `product` in {name}'s .agents/config.yml. Then run the same command again.")
         if number is None:
             differs = ["the app does not say for which repository it was made"]
@@ -263,7 +264,7 @@ class App:
                 if self.taken is not None and not ours(self.taken):
                     return self.name_taken(self.taken)
                 return [f"the app is called {plain(record['slug'])}, and must be called {self.name}"], self.settings_page(
-                    record["slug"], "", " > Edit", f"Set \"GitHub App name\" to {self.name}, then \"Save changes\".")
+                    record["slug"], "", " > Edit", f"Set \"GitHub App name\" to {self.name}, then {SAVE}.")
             return None
         found = self.check(says, ask)
         return found._replace(theirs=self.theirs)
@@ -355,7 +356,9 @@ class App:
                     f"&repository_ids[]={product.number}",
                     f"{SITE.removeprefix('https://')}/apps/{plain(record['slug'])} > Install",
                     f"Check that \"Only select repositories\" is chosen, with {product.name} alone, then click \"Approve & Install\", or \"Install\".",
-                    f"Install the app on {product.name}:")
+                    f"Install the app on {product.name}:",
+                    "If GitHub answers \"This App has changed since you last viewed it\", nothing was installed: open this same link again, and click again. "
+                    "Choose nothing from the list of accounts that it shows then: the page behind it has \"All repositories\" chosen.")
             else:
                 if "suspended_at" not in mine:
                     raise Refused("where the app is installed: GitHub does not say whether it is suspended")
