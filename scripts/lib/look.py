@@ -19,6 +19,8 @@ class Check(NamedTuple):
     missing: bool = False  # it is not there yet
     ours: bool = False  # this command corrects it, without a person
     sign_in: bool = False  # not asked, because the person has to sign in first
+    refused: bool = False  # not asked, because the account they signed in with may not
+    theirs: bool = False  # it belongs to another product, so nothing may be done with it
     unset: bool = False  # the store was never set up for this
 
     @property

@@ -327,7 +327,7 @@ class Cancelled(Shell):
     def test_when_the_step_has_to_be_killed(self):
         """A container that takes long to end: GitHub kills the step after 10 seconds, and only the step."""
         started, told = self.world.folder / "started", self.world.folder / "told"
-        self.how(f"trap 'echo x >>{told}' TERM; touch {started}; until [ -s {told} ] && [ $SECONDS -gt 12 ]; do sleep 0.1; done; exit 143")
+        self.how(f"trap 'echo x >>{told}' TERM; touch {started}; until [ -s {told} ] && [ $SECONDS -gt 12 ] || [ $SECONDS -gt 40 ]; do sleep 0.1; done; exit 143")
         script = self.world.scripts / "run-container"
         self.job(cancel=lambda at: started.exists())
         time.sleep(3)

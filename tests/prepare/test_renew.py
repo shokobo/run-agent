@@ -9,6 +9,7 @@ import unittest
 from test_prepare import Case
 
 from common import LIFETIME
+from standins import heard
 
 
 class Renew(Case):
@@ -167,7 +168,8 @@ class Renew(Case):
             with self.subTest(number=number, whom=whom):
                 (w.folder / "began").unlink(missing_ok=True)
                 script = f'"$0" --outside {w.outside} --login store --caller $$ & echo $!; wait'
-                caller = subprocess.Popen(["bash", "-c", script, str(w.scripts / "renew")], env=w.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                caller = subprocess.Popen(["bash", "-c", script, str(w.scripts / "renew")], env=w.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                          preexec_fn=heard)
                 self.addCleanup(caller.stdout.close)
                 pid = int(caller.stdout.readline())
                 wait((w.folder / "began").exists)

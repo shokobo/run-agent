@@ -5,6 +5,7 @@ expected, and nothing differs."""
 import contextlib
 import json
 import os
+import re
 import time
 import urllib.parse
 from pathlib import Path
@@ -21,6 +22,10 @@ ACCOUNTS = ("User", "Organization")
 APPS = f"{SITE}/organizations/{ORGANIZATION}/settings/apps"
 LOOK = (f"Look at {APPS} ({MENU}). If the app is there, delete it: its name, Advanced, \"Delete GitHub App\". "
         "Then run the same command again.")
+# Stands in the app's description on GitHub, and nowhere else: so it holds on every machine, and only who
+# owns the app can change it. The name of a repository can change, and could be private; its number is neither.
+MADE_FOR = "Made for the repository with the number {}."
+STORE_FIRST = "First the store of keys has to say whether it has the app's key."
 HIDDEN = {}  # an app that is there, and that GitHub does not let this person see
 IN_WORDS = {"read": "Read-only", "write": "Read and write", "admin": "Admin", None: "No access"}  # as on GitHub's page
 
@@ -58,17 +63,26 @@ def differences(given, wanted):
                  for name in sorted({*given, *wanted}) if given.get(name) != wanted.get(name))
 
 
+def made_for(record):
+    """The number of the repository that the app was made for, or None."""
+    numbers = re.findall(MADE_FOR.replace(".", r"\.").format("([0-9]{1,18})"), str(record.get("description")))
+    return int(numbers[0]) if len(numbers) == 1 else None
+
+
 class App:
     """`product` is what the caller read of it: name, number, owner, owner_number; and `others`, the
     accounts that the person who runs this can change, and `member_of`, where they only belong, by number."""
 
     def __init__(self, product_name, agent, rights, product):
         self.name, self.rights, self.product = f"{product_name}-{agent}", rights, product
+        self.word, self.description = product_name, f"An agent. It works only in the repositories where its owner installed it. {MADE_FOR.format(product.number)}"
         self.wanted = {"metadata": "read", **rights}  # GitHub gives this one to every app
         base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config").absolute()
         self.folder = base / f"{product_name}-agents" / agent
         self.key_file, self.about = self.folder / "app.pem", self.folder / "app.json"
         self.client, self.notes = None, []
+        self.made_now = False  # in this run
+        self.other_key = lambda: ""  # what to do if the store may have the key that works; else nothing
 
     # --- What GitHub says
 
@@ -161,6 +175,29 @@ class App:
         return Page(f"{SITE}/organizations/{ORGANIZATION}/settings/apps/{urllib.parse.quote(slug, safe='')}{part}",
                     f"{MENU} > {plain(slug)}{menu}", do)
 
+    # --- The product that it was made for
+
+    def other_product(self, record):
+        """None if the app was made for this product, else what differs and what helps. The word `product` is
+        only text in a file that another product can have too, and nobody's key may get into its store."""
+        number, name = made_for(record), self.product.name
+        if number == self.product.number:
+            return None
+        if number is None:
+            differs, page = ["the app does not say for which repository it was made"], self.settings_page(
+                field(record, "slug", str, "the app"), "", " > Edit", f"Set \"Description\" to this text, then \"Save changes\": {self.description}")
+            if self.made_now:
+                return differs, page
+            return differs, (f"If the app was made for {name}, open {page.address} ({page.menu}), set \"Description\" to this text, and click \"Save changes\":\n"
+                             f"      {self.description}\n      If it was not, choose another `product` in {name}'s .agents/config.yml. Then run the same command again.")
+        self.theirs = True
+        try:
+            whose = plain(field(person.gh_json("the app's repository", f"repositories/{number}"), "full_name", str, "the app's repository"))
+        except Refused:
+            whose = f"the repository with the number {number}, which GitHub does not show you"
+        return [f"the app {plain(record.get('slug'))} was made for {whose}, and not for {name}"], (
+            f"Choose another `product` in {name}'s .agents/config.yml: \"{self.word}\" is another product's. Then run the same command again.")
+
     # --- The checks
 
     def check(self, says, ask):
@@ -182,14 +219,23 @@ class App:
 
     taken = False  # who has the name that the app must get; asked once
 
+    theirs = False  # the last look at the key found another product's app
+
     def another_key(self, what):
+        with contextlib.suppress(Refused):  # a new key for the app of another product would be no help
+            there = self.named(self.name)
+            if there and ours(there) and (other := self.other_product(there)):
+                return other
+        if words := self.other_key():
+            return [what], words
         page = self.settings_page(self.name, "/key_pairs", " > Edit > Credentials > Key pairs", "")
         return [what], (f"If the app was deleted, delete the folder {self.folder} and run the same command again. If it is still there, make a new key: "
                         f"{page.address} ({page.menu}), \"New key\". Put the file that you get in the place of {self.key_file}, run: chmod 600 "
-                        f"'{self.key_file}', then the same command again. Delete the old key on that page.")
+                        f"'{self.key_file}', then the same command again. When it says that all is right, delete the old key on that page.")
 
     def key(self):
-        says = f"the key signs in, as {self.name}, owned by {ORGANIZATION}"
+        says = f"the key signs in, as {self.name}, owned by {ORGANIZATION} and made for {self.product.name}"
+        self.theirs = False
         if not os.path.lexists(self.key_file):
             return self.no_key(says)
 
@@ -209,6 +255,8 @@ class App:
             if not ours(record):
                 return [f"the app belongs to another owner than {ORGANIZATION}"], \
                     f"Delete the app and the folder {self.folder}, then run the same command again."
+            if other := self.other_product(record):
+                return other
             if record["slug"] != self.name:
                 if self.taken is False:
                     self.taken = self.named(self.name)
@@ -217,7 +265,8 @@ class App:
                 return [f"the app is called {plain(record['slug'])}, and must be called {self.name}"], self.settings_page(
                     record["slug"], "", " > Edit", f"Set \"GitHub App name\" to {self.name}, then \"Save changes\".")
             return None
-        return self.check(says, ask)
+        found = self.check(says, ask)
+        return found._replace(theirs=self.theirs)
 
     def signed_in(self):
         """The app's record, or None if GitHub does not take the key. What is kept beside the key can be
@@ -240,9 +289,8 @@ class App:
     def name_taken(self, there):
         if there is HIDDEN:
             return [f"GitHub has an app {self.name}, but does not show it to you: it is private"], (
-                f"Look for it under {APPS} ({MENU}). If it is there, copy app.pem and app.json from the machine that has them to {self.folder}, "
-                "or delete the app (Advanced, \"Delete GitHub App\"), and run the same command again. If it is not there, it is somebody else's: "
-                "choose another `product` in the product's .agents/config.yml.")
+                f"Look for it under {APPS} ({MENU}). If it is there, click its name, \"Advanced\", \"Make public\", and run the same command again. "
+                "If it is not there, it is somebody else's: choose another `product` in the product's .agents/config.yml.")
         return [f"the name {self.name} belongs to somebody else's app"], (
             "Choose another `product` in the product's .agents/config.yml: a name on GitHub can be used once.")
 
@@ -253,13 +301,15 @@ class App:
                 return [f"there is no app {self.name} to be seen"], ""
             if not ours(there):
                 return self.name_taken(there)
+            if other := self.other_product(there):
+                return other
             page = self.settings_page(self.name, "/advanced", " > Edit > Advanced", "")
-            return [f"the app {self.name} exists, but its key is not on this machine"], (
+            return [f"the app {self.name} exists, but its key is not on this machine"], self.other_key() or (
                 f"Copy app.pem and app.json from the machine that has them to {self.folder}. If no machine has them, delete the app at {page.address} "
                 f"({page.menu}, \"Delete GitHub App\"). Then run the same command again. If you deleted it just now, wait a minute or two: GitHub "
                 "still shows it for a while.")
         found = self.check(says, ask)
-        return found._replace(missing=found.asked and not found.then)
+        return found._replace(missing=found.asked and not found.then and not found.page, theirs=self.theirs)
 
     def public(self):
         def ask():
@@ -377,7 +427,7 @@ class App:
 
     def manifest(self):
         return {"name": self.name, "url": f"{SITE}/{ORGANIZATION}", "public": True,
-                "description": "An agent. It works only in the repositories where its owner installed it.",
+                "description": self.description,
                 "hook_attributes": {"url": f"{SITE}/{ORGANIZATION}", "active": False},
                 "default_permissions": self.wanted, "default_events": []}
 
@@ -438,7 +488,7 @@ class App:
         except OSError as e:
             raise Halt(f"GitHub has made the app, but its key could not be written to {self.key_file}: {e.strerror}. Nothing was stored",
                        LOOK) from None
-        self.client = client
+        self.client, self.made_now = client, True
         return True
 
     def keep_client(self):

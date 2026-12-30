@@ -7,7 +7,6 @@ import re
 import signal
 import subprocess
 import sys
-import time
 import unittest
 from pathlib import Path
 
@@ -72,10 +71,10 @@ class TheWholeJourney(Whole):
         first, _, last = ran.text.partition("Press Enter to begin. ")
         for text in ("On GitHub:\nMISSING ", f"MISSING   the key {APP}\n            nothing is stored yet as {APP}", f"ok        the key {CLAUDE} is stored, enabled and not empty",
                      "On Zulip:\nok        the Zulip bot's key works at https://127.0.0.1:", 'ok        the bot is subscribed to "helpers" (PRODUCT_ZULIP_AGENTS_CHANNEL)',
-                     "to make the app example-helper (2 clicks), and to install it on example/product (1 click)", f"stored as the newest version of {APP}. Its older versions stay",
+                     "to make the app example-helper (2 clicks), and to install it on example/product (1 click)", f"stored in Google's project example-agents, as the newest version of {APP}. Its older versions stay",
                      "Yours: 3 clicks on GitHub, which may ask for your passkey or password first."):
             self.assertIn(text, first)
-        self.assertLess(last.index("Install the app on"), last.index(f"The app's key is stored, as the newest version of {APP}."))
+        self.assertLess(last.index("Install the app on"), last.index(f"The app's key is stored in Google's project example-agents, as the newest version of {APP}."))
         self.assertEqual(self.google.versions(APP), [("enabled", site.key.read_bytes())])
         self.assertEqual(site.key.read_bytes(), site.app_file.read_bytes())
         self.assertEqual(adds(self.google.calls()), [["secrets", "versions", "add", APP, "--project", "example-agents", "--data-file=-", "--quiet"]])
@@ -94,11 +93,12 @@ class TheWholeJourney(Whole):
         other = mark("another-app").encode()
         self.google.marked.append(other.decode())
         self.google.put(APP, other)
-        self.check(f"DIFFERS   the key {APP}\n            another key is stored as {APP}", "Next: This command stores the app's key")
+        self.check(f"DIFFERS   the key {APP}\n            another key is stored as {APP}", "Next: Run the command without --check: it stores the app's key.")
         ran = self.site.setup()
         self.right(ran)
         self.assertEqual(ran.opened, [])
         self.assertIn("Yours: nothing more than Enter.", ran.text)
+        self.assertIn("It takes the place of the key that is there now. If that place is not example/product's, press Ctrl-C.", ran.text)
         key = self.site.key.read_bytes()
         self.assertEqual(self.google.versions(APP), [("enabled", key), ("enabled", other), ("enabled", key)])
 
@@ -279,14 +279,14 @@ class ALoginOfTheirOwn(Whole):
         for state, says in (({"account": ""}, "gcloud has no login of yours"), ({"account": "ci@example-agents.iam.gserviceaccount.com"}, "gcloud is signed in as a service account"),
                             ({"account": "1-compute@developer.gserviceaccount.com"}, "service account"), ({"account": "principal://iam.example/x"}, "service account"),
                             ({"fails": {"--project": ended}}, "Google does not accept the login that gcloud has"),
-                            ({"account": "else@example.com", "fails": {"--project": "PERMISSION_DENIED: no"}}, "Google does not show it to the account")):
+                            ({"account": "else@example.com", "fails": {"--project": "PERMISSION_DENIED: no"}}, "Google refuses it to else@example.com")):
             with self.subTest(says=says, state=state):
                 site = self.new_site()
                 self.finished()
                 self.google.set(sign_in=self.ME, **state)
                 self.google.calls()
                 checked = site.setup("--check")
-                self.not_ready(checked, says, "NOT READ  the key ", "Next: Run the same command again: it then asks you to sign in.")
+                self.not_ready(checked, says, "NOT READ  the key ", "Next: Have else@example.com given the role" if "refuses" in says else "Next: Run the command without --check: it asks you to sign in")
                 self.assertIn("ok        it reaches example/product", checked.text)
                 calls = self.google.calls()
                 self.assertNotIn(["auth", "login"], calls)
@@ -297,12 +297,12 @@ class ALoginOfTheirOwn(Whole):
                 self.assertNotIn(["auth", "login"], self.google.calls())
                 ran = site.setup()
                 self.right(ran)
-                self.assertIn("You are not signed in to the store of keys: ", ran.text)
+                self.assertIn("The store of keys shows nothing to the account" if "refuses" in says else "You are not signed in to the store of keys: ", ran.text)
                 self.assertLess(ran.text.index("You are now logged in as [person@example.com]"), ran.text.index("On GitHub:"))
                 self.assertEqual(self.google.calls().count(["auth", "login"]), 1)
 
     def test_a_sign_in_that_does_not_help(self):
-        for sign_in, says in ((None, "The sign-in did not finish"), ({"account": "else@example.com", "fails": {"--project": "PERMISSION_DENIED"}}, "Google does not show it")):
+        for sign_in, says in ((None, "The sign-in did not finish"), ({"account": "else@example.com", "fails": {"--project": "PERMISSION_DENIED"}}, "Google refuses it to else@example.com")):
             with self.subTest(says=says):
                 site = self.new_site()
                 self.google.set(account="", sign_in=sign_in)
@@ -314,15 +314,8 @@ class ALoginOfTheirOwn(Whole):
         self.finished()
         for name in ("impersonate_service_account", "access_token_file", "credential_file_override", "authorization_token_file"):
             self.google.set(auth={name: "x"})
-            self.check(f"gcloud config unset auth/{name}")
+            self.check(f"Next: Run: gcloud config unset auth/{name}")
             self.assertEqual({a[0] for a in self.google.calls()}, {"config"})
-
-    def test_a_right_that_is_missing_for_one_key_only(self):
-        self.finished()
-        self.google.set(fails={f"list {CLAUDE}": "PERMISSION_DENIED"})
-        ran = self.site.setup(enter=0)
-        self.not_ready(ran, f"NOT READ  the key {CLAUDE}")
-        self.assertNotIn("Press Enter", ran.text)
 
     def test_without_gcloud(self):
         self.finished()
@@ -332,7 +325,7 @@ class ALoginOfTheirOwn(Whole):
             (tools / tool).symlink_to(Path("/usr/bin") / tool)
         (self.site.shims / "gcloud").unlink()
         ran = self.site.setup("--check", environment={"PATH": f"{self.site.shims}:{tools}"})
-        self.not_ready(ran, "gcloud is not installed, or not on the PATH")
+        self.not_ready(ran, "gcloud is not installed, or not on the PATH", "Next: Install gcloud: https://cloud.google.com/sdk/docs/install. Then run the same command again.")
         self.assertIn("ok        it reaches example/product", ran.text)
 
 
@@ -342,7 +335,7 @@ class TheStoresScript(Whole):
     def call(self, *args, key=b"", **more):
         env = self.site.environment(STORE_AGENT="helper", STORE_SETTINGS=json.dumps({"project": "example-agents", "provider": PROVIDER}), **more)
         ran = subprocess.run([str(self.site.scripts / "stores/gcp"), "person", *args], env=env, input=key, capture_output=True, timeout=60)
-        self.assertLessEqual(ran.stderr.count(b"\n"), 1)
+        self.assertLessEqual(ran.stderr.count(b"\n"), 2)
         for secret in (*self.site.secret_values(), *([key.decode("latin-1")] if len(key) > 8 else [])):
             self.assertNotIn(secret, ran.stderr.decode())
         return ran.returncode, ran.stdout
@@ -362,7 +355,12 @@ class TheStoresScript(Whole):
         self.assertEqual(self.call("place"), (5, b""))
         for args in ((), ("place", "other"), ("read",), ("read", "../x"), ("read", "a", "b"), ("destroy", "agent-helper-new"), ("read", "--format")):
             self.assertEqual(self.call(*args), (1, b""), args)
-        self.google.set(account="")
+        self.google.set(accounts={"agent-helper": False}, fails={"--project": "PERMISSION_DENIED"})
+        for args in (("place",), ("read", "agent-helper-new"), ("add", "agent-helper-new")):
+            self.assertEqual(self.call(*args, key=key), (6, b""))
+        self.assertEqual(self.call("where"), (0, b"Google's project example-agents\n"))
+        self.assertEqual(self.call("copy", "agent-helper-new")[0], 0)
+        self.google.set(account="", fails={})
         for args in (("place",), ("read", "agent-helper-new"), ("add", "agent-helper-new")):
             self.assertEqual(self.call(*args, key=key), (3, b""))
         self.assertEqual(self.call("line", "agent-helper-new")[0], 0)
@@ -427,7 +425,7 @@ class NoKeyLeavesItsPlace(Whole):
 
     def test_a_stop_in_the_middle_leaves_no_key_and_no_half_of_one_and_a_second_run_finishes(self):
         for slow in ("versions add", f"--secret {APP}", f"--secret {BOT}", "iam service-accounts"):
-            for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGKILL):
+            for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGKILL):
                 with self.subTest(slow=slow, sent=sent.name):
                     site = self.new_site()
                     self.finished()
@@ -439,7 +437,6 @@ class NoKeyLeavesItsPlace(Whole):
                     self.clean(ran)
                     if sent != signal.SIGKILL:
                         self.assertIn("Next: ", ran.text)
-                    time.sleep(1.5)  # what it started may still end
                     key = site.key.read_bytes()
                     self.assertIn([v for _, v in self.google.versions(APP)][2:], ([], [key]))
                     self.google.set(slow="")

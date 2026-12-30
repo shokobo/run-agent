@@ -22,7 +22,7 @@ import identities  # noqa: E402
 import settings  # noqa: E402
 from common import Stop  # noqa: E402
 from plugins import Marketplace  # noqa: E402
-from standins import GIT_ENV, PROVIDER, ROOT, World  # noqa: E402
+from standins import GIT_ENV, PROVIDER, ROOT, World, heard  # noqa: E402
 
 HOSTILE = ["../../x", "a/b", "/etc/passwd", "$(touch canary)", "`touch canary`", "x; touch canary", "x\ntouch canary", "'\"; touch canary #",
            "", ".", "..", "-x", "a b", "a\\b", "${HOME}", "x" * 200]
@@ -179,7 +179,7 @@ esac
             script = w.folder / "step.sh"
             script.write_text(wrap.replace("PREPARE", shlex.join(command).replace(f"--caller={os.getpid()}", "--caller=$$")) + "\necho went on\n")
             command = ["bash", "-e", str(script)]
-        run = subprocess.Popen(command, env=env, cwd=w.folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        run = subprocess.Popen(command, env=env, cwd=w.folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=heard)
         self.addCleanup(lambda: (run.kill(), run.communicate()))
         self.wait(lambda: (w.container / until).exists() if isinstance(until, str) else until())
         return run
@@ -342,8 +342,8 @@ esac
         with self.subTest("git takes too long"):
             file = w.scripts / "lib/plugins.py"
             text = file.read_text()
-            self.assertEqual(text.count("timeout=300"), 1)
-            file.write_text(text.replace("timeout=300", "timeout=1"))
+            self.assertEqual(text.count("*args], 300,"), 1)
+            file.write_text(text.replace("*args], 300,", "*args], 1,"))
             self.stopped(w.prepare(config), "no plugin")
             self.nothing_stays(0.5)
 

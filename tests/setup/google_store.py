@@ -6,10 +6,12 @@ import json
 import sys
 
 GCLOUD = r'''#!%(python)s
-import base64, json, os, sys, time
+import base64, json, os, resource, signal, subprocess, sys, time
 from pathlib import Path
 at, args = Path(%(at)r), sys.argv[1:]
 g = json.loads(at.read_text())
+with open(at.with_name("gcloud.limits"), "a") as limits:
+    print(*resource.getrlimit(resource.RLIMIT_CORE), file=limits)
 with open(str(at) + ".calls", "a") as calls:
     calls.write(json.dumps(args) + "\n")
 with open(str(at) + ".seen", "ab") as seen:
@@ -37,6 +39,10 @@ def tell(text):
     sys.exit(0)
 
 if args == ["auth", "login"]:
+    signal.signal(signal.SIGINT, lambda *_: sys.exit("\n\nCommand killed by keyboard interrupt\n"))  # as gcloud does
+    if g["hangs"] == "auth login":
+        print("hangs", file=open(str(at) + ".hangs", "w"))
+        time.sleep(30)
     if not g["sign_in"]:
         end("the sign-in was not finished")
     g.update(g["sign_in"])
@@ -55,6 +61,10 @@ if args[:3] == ["secrets", "versions", "add"]:
 for form, words in g["fails"].items():
     if form in " ".join(args):
         end(words)
+if g["hangs"] and g["hangs"] in " ".join(args):
+    sleeps = subprocess.Popen(["sleep", "30"])  # a program of its own, as gcloud may start one
+    print("hangs", file=open(str(at) + ".hangs", "w"))
+    sleeps.wait()
 if g["slow"] and g["slow"] in " ".join(args):
     print("slow", file=open(str(at) + ".slow", "w"))
     time.sleep(1)
@@ -63,6 +73,11 @@ if len(args) == 7 and args[:3] == ["iam", "service-accounts", "describe"] and ar
     if where != project + ".iam.gserviceaccount.com" or name not in g["accounts"]:
         end("NOT_FOUND: Unknown service account.")
     tell(args[3] + "\t" + ("True" if g["accounts"][name] else ""))
+if args[:4] == ["secrets", "versions", "access", "latest"]:  # as the line has it that the person runs
+    name, file = args[4].removeprefix("--secret="), args[7].removeprefix("--out-file=")
+    assert args[4:] == ["--secret=" + name, "--project", project, "--out-file=" + file], args
+    Path(file).write_bytes(base64.urlsafe_b64decode(g["secrets"][name][-1][1]))
+    sys.exit(0)
 if args[:3] == ["secrets", "versions", "access"]:
     n, name = args[3], args[5]
     assert args[4:] == ["--secret", name, "--project", project, "--format=get(payload.data)"], args
@@ -98,12 +113,12 @@ print("Created version [" + str(len(versions)) + "] of the secret [" + name + "]
 class Google:
     """`account` is whom gcloud is signed in as, `sign_in` what changes when the person signs in. `fails` and
     `says` answer any command that holds their text. After an adding, `late_after_add` lists show the version
-    before it. A command with the text `slow` takes a second."""
+    before it. A command with the text `slow` takes a second, one with `hangs` half a minute."""
 
     def __init__(self, at, shims, project):
         self.at, self.marked = at, []
         self.write({"account": "person@example.com", "auth": {}, "sign_in": None, "accounts": {"agent-helper": False},
-                    "secrets": {"agent-helper-github-app": []}, "fails": {}, "says": {}, "late": 0, "late_after_add": 0, "slow": ""})
+                    "secrets": {"agent-helper-github-app": []}, "fails": {}, "says": {}, "late": 0, "late_after_add": 0, "slow": "", "hangs": ""})
         shim = shims / "gcloud"
         shim.write_text(GCLOUD % {"python": sys.executable, "at": str(at), "project": project})
         shim.chmod(0o755)
@@ -124,6 +139,10 @@ class Google:
         if value is not None:
             versions.append([state, base64.urlsafe_b64encode(value).decode()])
         self.write(g)
+
+    def empty(self, name):
+        """Its place stays."""
+        self.set(secrets=self.state()["secrets"] | {name: []})
 
     def versions(self, name):
         return [(state, base64.urlsafe_b64decode(data)) for state, data in self.state()["secrets"][name]]

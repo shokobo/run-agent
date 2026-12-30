@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -25,6 +26,13 @@ ADDRESSES = {
 }
 GIT_ENV = {"PATH": os.environ["PATH"], "HOME": "/nonexistent", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
            **{f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER") for what, value in (("NAME", "t"), ("EMAIL", "t@example.com"))}}
+
+
+def heard():
+    """For a process that a test signals, before it begins. Tests that were started with nohup, or in the
+    background of a shell, ignore some signals, and so would all that they start."""
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(number, signal.SIG_DFL)
 
 
 def mark(kind):
@@ -133,6 +141,7 @@ class World:
         for name in ("git", "openssl", "python3"):
             shim = self.shims / name
             shim.write_text(f"#!/bin/sh\ncat /proc/$$/cmdline >{self.seen}/$$.{name}.arguments\n"
+                            f"cat /proc/$$/limits >{self.seen}/$$.{name}.limits\n"
                             f"cat /proc/$$/environ >{self.seen}/$$.{name}.environment\nexec {shutil.which(name)} \"$@\"\n")
             shim.chmod(0o755)
 

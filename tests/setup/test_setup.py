@@ -79,7 +79,7 @@ class TheJourney(Case):
             self.assertIn(text, ran.text)
         self.assertEqual({k: v for k, v in site.manifest.items() if k != "redirect_url"}, {
             "name": "example-helper", "url": "https://github.com/shokobo", "public": True, "default_permissions": FULL, "default_events": [],
-            "description": "An agent. It works only in the repositories where its owner installed it.",
+            "description": "An agent. It works only in the repositories where its owner installed it. Made for the repository with the number 5150.",
             "hook_attributes": {"url": "https://github.com/shokobo", "active": False}})
         self.assertRegex(site.manifest["redirect_url"], r"^http://127\.0\.0\.1:\d+/created$")
         self.assertEqual(self.files(), [".config/example-agents/helper/app.json", ".config/example-agents/helper/app.pem"])
@@ -280,7 +280,7 @@ class ACodeReachesThisCommandOrNobody(Case):
         with socket.socket() as other:
             other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             other.bind(("127.0.0.1", int(site.back.split(":")[2].split("/")[0])))
-        self.assertEqual(subprocess.run(["pgrep", "-f", str(site.scripts / "agent")], capture_output=True).stdout, b"")
+        self.assertEqual(subprocess.run(["pgrep", "-f", str(site.scripts)], capture_output=True).stdout, b"")
 
 
 class WhatArrivedIsKeptOrNamed(Case):
@@ -296,7 +296,7 @@ class WhatArrivedIsKeptOrNamed(Case):
             self.assertFalse(page.take("second"))
 
     def test_a_stop_from_the_moment_that_the_browser_says_received(self):
-        for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
             for wait in (0, 0.02, 0.05, 0.1):
                 with self.subTest(sent=sent.name, wait=wait):
                     site = self.site = Site()
@@ -317,7 +317,7 @@ class WhatArrivedIsKeptOrNamed(Case):
 
         def answered(method, url, login, body):
             if "conversions" in url.path:
-                for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) * 3:
+                for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT) * 2:
                     site.run.send_signal(sent)
                     time.sleep(0.02)
             return real(method, url, login, body)
@@ -416,10 +416,11 @@ class EveryStateHasAWayOut(Case):
                     site.finished()
                     (site.key.parent / "app.json").unlink()
                     site.key.write_bytes(left)
+                    site.google.empty("agent-helper-github-app")
                     if app:
                         self.not_ready(site.setup(enter=False), "is not a whole key", APPS + "/key_pairs", f"chmod 600 '{site.key}'")
                         site.key.write_bytes(site.app_file.read_bytes())
-                        self.ready(site.setup(enter=False), opened=[])
+                        self.ready(site.setup(), opened=[])
                     else:
                         site.app, site.places = None, []
                         self.not_ready(site.setup(enter=False), f"If the app was deleted, delete the folder {site.key.parent}")
@@ -543,7 +544,7 @@ class WhenItGoesOtherwise(Case):
                 self.assertEqual(len([u for u in again.opened if u.startswith("file:")]), creates)
 
     def test_every_signal_stops_it_the_same_way(self):
-        for sent in (signal.SIGTERM, signal.SIGHUP):
+        for sent in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
             with self.subTest(sent=sent.name):
                 self.not_ready(self.site.setup(stop_at="Waiting", sent=sent, person=lambda _: None), "No key arrived", code=2, opened=None)
                 self.assertEqual(list(self.site.home.rglob("*"))[1:], [])
@@ -554,7 +555,7 @@ class WhenItGoesOtherwise(Case):
         for looks, says in ((200, "its key is not on this machine"), (403, "GitHub has an app example-helper, but does not show it to you")):
             site.is_public, site.private_looks = False, looks
             for args in ((), ("--check",)):
-                self.not_ready(site.setup(*args, enter=False), says, f"to {site.key.parent}", "Delete GitHub App")
+                self.not_ready(site.setup(*args, enter=False), says, *((f"to {site.key.parent}", "Delete GitHub App") if looks == 200 else ('"Make public"',)))
 
     def test_the_key_alone_copied_from_the_other_machine(self):
         self.site.finished()
@@ -737,6 +738,7 @@ class OkOnlyAfterAsking(Case):
         self.not_ready(site.setup(enter=False), "GitHub does not accept the key", "If the app was deleted, delete the folder", APPS + "/key_pairs")
         site.make_app()
         site.key.write_text("not a key")
+        site.google.empty("agent-helper-github-app")
         self.not_ready(site.setup(enter=False), "is not a whole key", APPS + "/key_pairs")
         site.key.unlink()
         site.key.symlink_to("nowhere")

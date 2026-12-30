@@ -6,6 +6,7 @@ installations, a login, the repositories it reaches, and without a valid login; 
 replaced. What it answers to the one-time code of a new app, and what its pages do, is as it was seen
 when an app was made, renamed, installed and changed there.
 """
+import contextlib
 import copy
 import fcntl
 import html.parser
@@ -35,6 +36,7 @@ ANSWERS = json.loads((Path(__file__).parent / "answers.json").read_text())
 CLIENT = "Iv1.example"  # what World takes a signed note from
 ORG, ORG_ID, OWNER_ID, REPO_ID = "shokobo", 900, 4242, 5150
 RIGHTS = {"issues": "write", "contents": "read"}
+MADE_FOR = "Made for the repository with the number {}."
 FULL = {**RIGHTS, "metadata": "read"}
 
 
@@ -46,10 +48,61 @@ def account(login, number, kind):
     return answer("app")["owner"] | {"login": login, "id": number, "type": kind}
 
 
+# Starts a command as a shell in a terminal does: in the session of the shell, which stays when the command
+# has ended, and in a process group of its own, in front. Tells its number, and how it ended.
+SHELL = """
+import fcntl, os, resource, signal, sys, termios
+told = int(sys.argv[1])
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+child = os.fork()
+if not child:
+    os.setpgid(0, 0)
+    os.tcsetpgrp(0, os.getpid())
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGTTOU):
+        signal.signal(number, signal.SIG_DFL)
+    resource.setrlimit(resource.RLIMIT_CORE, (resource.getrlimit(resource.RLIMIT_CORE)[1],) * 2)
+    os.execv(sys.argv[2], sys.argv[2:])
+os.write(told, b"%d\\n" % child)
+status = os.waitpid(child, 0)[1]
+os.write(told, b"%d %d\\n" % (os.waitstatus_to_exitcode(status), os.WCOREDUMP(status)))
+signal.pause()
+"""
+
+
 class Result(NamedTuple):
     code: int
     text: str
     opened: list
+
+
+class Command:
+    """`scripts/agent` in that terminal. `dumped` is whether the kernel stored its memory."""
+
+    def __init__(self, command, terminal, folder, env):
+        self.told, told = os.pipe()
+        self.shell = subprocess.Popen([sys.executable, "-I", "-c", SHELL, str(told), *command], cwd=folder, env=env, stdin=terminal, stdout=terminal, stderr=terminal,
+                                      start_new_session=True, pass_fds=(told,))
+        os.close(told)
+        self.lines = os.fdopen(self.told, "rb", 0)
+        self.pid, self.code = int(self.lines.readline()), None
+        self.dumped = False
+
+    def poll(self):
+        if self.code is None and select.select([self.lines], [], [], 0)[0]:
+            self.code, self.dumped = map(int, self.lines.readline().split())
+        return self.code
+
+    def send_signal(self, sent):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(self.pid, sent)
+
+    def close(self):
+        if self.poll() is None:
+            self.send_signal(signal.SIGKILL)
+        self.shell.kill()
+        self.shell.wait()
+        self.lines.close()
 
 
 class Form(html.parser.HTMLParser):
@@ -74,6 +127,7 @@ class Site(World):
         self.run = self.manifest = None
         self.addresses = []  # of our own page, and its states: for nobody else on the machine
         self.other_secrets, self.pages_seen, self.new_owner = [], [], (ORG, ORG_ID, "Organization")
+        self.repository, self.repositories = "example/product", {"example/product": REPO_ID}
         self.me = {"login": "example", "id": OWNER_ID, "type": "User"}
         self.owner_kind = "User"
         self.memberships = [(ORG, ORG_ID, "admin"), ("others-org", 901, "member")]
@@ -120,7 +174,7 @@ class Site(World):
             text, n = re.subn(rf"^{name} = .*$", f"{name} = {value}", text, flags=re.M)
             assert n == 1, name
         at.write_text(text)
-        at = self.scripts / "lib/browser.py"
+        at = self.scripts / "lib/too_late.py"
         text, n = re.subn(r"^GUARD = .*$", "GUARD = 4", at.read_text(), flags=re.M)
         assert n == 1
         at.write_text(text)
@@ -133,7 +187,8 @@ class Site(World):
         self.browser.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$1\" >>{self.opened}\n")
         gh = self.shims / "gh"
         gh.write_text(f"""#!{sys.executable}
-import json, sys, urllib.error, urllib.request
+import json, resource, sys, urllib.error, urllib.request
+print(*resource.getrlimit(resource.RLIMIT_CORE), file=open("{self.folder}/gh.limits", "a"))
 assert sys.argv[1:7] == ["api", "--include", "--hostname", "github.com", "--method", "GET"], sys.argv
 try:
     came = urllib.request.urlopen("{self.address}/gh/" + sys.argv[-1])
@@ -158,6 +213,7 @@ if came.status > 299:
 
     def new_app(self, name="example-helper", rights=None, **values):
         owner = account(*self.new_owner)
+        values = {"description": f"An agent. {MADE_FOR.format(REPO_ID)}"} | values
         return answer("app", id=31, client_id=CLIENT, slug=name.lower().replace(" ", "-"), name=name, owner=owner,
                           permissions={"metadata": "read", **(RIGHTS if rights is None else rights)}, **values)
 
@@ -255,11 +311,19 @@ if came.status > 299:
             return found(self.me)
         if path == "user/memberships/orgs" and self.memberships is not None:
             return found([{"role": r, "state": "active", "organization": {"login": n, "id": i}} for n, i, r in self.memberships])
-        if path == "repos/example/product":
-            return found({"id": REPO_ID, "full_name": "example/product", "owner": {"login": "example", "id": OWNER_ID, "type": self.owner_kind}})
-        if path == "repos/example/product/commits/main":
+        name = re.sub(r"^repos/([^/]+/[^/]+).*", r"\1", path)
+        if m := re.fullmatch(r"repositories/(\d+)", path):
+            name = next((n for n, i in self.repositories.items() if i == int(m[1])), None)
+            return found({"full_name": name}) if name else (404, None)
+        if name not in self.repositories:
+            return 403, None
+        owner = name.split("/")[0]
+        if path == f"repos/{name}":
+            return found({"id": self.repositories[name], "full_name": name, "owner": {
+                "login": owner, "id": OWNER_ID if owner == "example" else 4343, "type": self.owner_kind}})
+        if path == f"repos/{name}/commits/main":
             return found({"sha": "c0ffee" * 6 + "c0ff"})
-        if path == "repos/example/product/contents/.agents/config.yml":
+        if path == f"repos/{name}/contents/.agents/config.yml":
             return 200, {"raw": self.product_config}
         return 403, None
 
@@ -345,44 +409,61 @@ if came.status > 299:
         return {"PATH": f"{self.shims}:{os.environ['PATH']}", "HOME": str(self.home), "BROWSER": str(self.browser),
                 "TMPDIR": str(self.temporary), **({"SSL_CERT_FILE": str(self.zulip.certificate)} if self.zulip else {}), **more}
 
-    def setup(self, *args, person=None, stop_at=None, stop_when=None, sent=signal.SIGINT, enter=1, environment=None, agent="helper", seconds=60):
+    def setup(self, *args, person=None, stop_at=None, stop_when=None, sent=signal.SIGINT, typed=None, enter=1, environment=None, agent="helper", seconds=60):
         """Runs it to its end in a terminal of its own. `person` gets each address that the browser is
-        given; `stop_at` is the text after which the run gets a signal, or `stop_when` says when; `enter` is how often they press it."""
+        given; `stop_at` is the text after which the run gets a signal, or `stop_when` says when; `enter` is how often they press it.
+        With `typed` the person types that in place of the signal, and all programs in front get it."""
         person = person or self.click
         master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 500, 0, 0))
         before = len(self.opened.read_text().splitlines())
-        run = self.run = subprocess.Popen([str(self.scripts / "agent"), "setup", agent, "--repository", "example/product", *args], cwd=self.folder,
-                               env=self.environment(**(environment or {})), stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        run = self.run = Command([str(self.scripts / "agent"), "setup", agent, "--repository", self.repository, *args], slave, self.folder,
+                                 self.environment(**(environment or {})))
         os.close(slave)
         text, done, end, self.pressed = "", 0, time.monotonic() + seconds, 0
         try:
             while True:
                 assert time.monotonic() < end, f"it did not end:\n{text}"
-                if select.select([master], [], [], 0.02)[0]:
-                    try:
-                        text += os.read(master, 65536).decode()
-                    except OSError:  # nobody has the terminal open any more
-                        break
+                ended = run.poll() is not None
+                if select.select([master], [], [], 0 if ended else 0.02)[0]:
+                    text += os.read(master, 65536).decode()
+                elif ended:
+                    break
                 if self.pressed < min(enter, text.count("Press Enter")):
                     self.pressed += 1
                     os.write(master, b"\n")
-                if stop_at and re.search(stop_at, text):
-                    run.send_signal(sent)
-                    stop_at = None
-                if stop_when and stop_when():
-                    run.send_signal(sent)
-                    stop_when = None
+                if stop_at and re.search(stop_at, text) or stop_when and stop_when():
+                    os.write(master, typed) if typed else run.send_signal(sent)
+                    stop_at = stop_when = None
                 opened = self.opened.read_text().splitlines()[before:]
                 while done < len(opened):
                     done += 1
                     person(opened[done - 1])
-            code = run.wait(timeout=10)
+            self.nothing_runs(1 if run.code == -signal.SIGKILL else 0)
         finally:
-            run.kill()
-            run.wait()
+            run.close()
             os.close(master)
-        return Result(code, text.replace("\r\n", "\n"), self.opened.read_text().splitlines()[before:])
+        return Result(run.code, text.replace("\r\n", "\n"), self.opened.read_text().splitlines()[before:])
+
+    def at_work(self):
+        """{number: command} of what the last command started: its own scripts, and all that has its environment.
+        The one that answers a late click stays."""
+        found = {}
+        for at in Path("/proc").glob("[0-9]*"):
+            with contextlib.suppress(OSError):
+                command = (at / "cmdline").read_bytes().replace(b"\0", b" ").decode()
+                if int(at.name) == self.run.shell.pid or "too_late.py" in command:
+                    continue
+                if str(self.folder) in command or f"HOME={self.home}\0".encode() in (at / "environ").read_bytes():
+                    found[int(at.name)] = command
+        return found
+
+    def nothing_runs(self, seconds):
+        """The command has ended, and the shell that started it has not. A command that was killed has a moment."""
+        end = time.monotonic() + seconds
+        while found := self.at_work():
+            assert time.monotonic() < end, f"it runs on: {found}"
+            time.sleep(0.01)
 
     def secret_values(self):
         return [line for line in self.app_file.read_text().splitlines() if line] + self.other_secrets + self.google.marked

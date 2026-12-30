@@ -2,15 +2,19 @@
 import contextlib
 import json
 import os
+import queue
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
 
 NO_KEY, NO_PLUGIN = "no key", "no plugin"
 # How a store's script ends for a person, when it is neither done (0) nor could not say (1): they have to
-# sign in; the store was never set up for this; or it was, and what is there cannot be used.
-SIGN_IN, NO_PLACE, UNUSABLE = 3, 4, 5
+# sign in; the store was never set up for this; it was, and what is there cannot be used; or the account that
+# they signed in with lacks a right.
+SIGN_IN, NO_PLACE, UNUSABLE, NO_RIGHT = 3, 4, 5, 6
+CALL_LIMIT, CALL_MOST = 30, 20_000_000  # seconds and bytes: what one answer of an API may take
 LIFETIME = 3600  # seconds: how long GitHub's logins last, and Google's are asked to
 # An agent's or a key's name. It becomes part of paths, accounts and addresses, so nothing else passes.
 NAME = re.compile(r"(?=.{1,64}$)[a-z][a-z0-9]*(-[a-z0-9]+)*")
@@ -59,6 +63,32 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def in_time(what, ask):
+    """What `ask` returns. A server that sends a byte now and then would keep it at work for ever, so it is
+    left behind when its time is over: in a thread that ends with the program, if not before."""
+    came = queue.SimpleQueue()
+
+    def work():
+        try:
+            came.put((ask(), None))
+        except Exception as e:  # noqa: BLE001 - it is raised again below
+            came.put((None, e))
+    threading.Thread(target=work, daemon=True).start()
+    until = time.monotonic() + CALL_LIMIT
+    while True:
+        try:
+            found, failed = came.get(timeout=0.2)  # a signal that comes just before a wait is heard only after it
+            break
+        except queue.Empty:
+            if time.monotonic() > until:
+                raise Refused(f"{what}: no whole answer within {CALL_LIMIT} seconds") from None
+    if failed:
+        raise failed
+    if len(found) > CALL_MOST:
+        raise Refused(f"{what}: the answer is too large")
+    return found
+
+
 def call(what, method, url, login=None, body=None, headers=None, form=dict):
     """The JSON answer, which must be a `form`. `what` names the call in a message; the address could hold more than it should."""
     try:
@@ -67,12 +97,17 @@ def call(what, method, url, login=None, body=None, headers=None, form=dict):
                                                   "User-Agent": "run-agent", **(headers or {})})
         if login:
             request.add_unredirected_header("Authorization", "Bearer " + login)
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as answer:
-            data = answer.read()
+
+        def ask():
+            with urllib.request.build_opener(NoRedirect).open(request, timeout=CALL_LIMIT) as answer:
+                return answer.read(CALL_MOST + 1)
+        data = in_time(what, ask)
         answered = json.loads(data) if data else form()
     except urllib.error.HTTPError as e:
         # The status only: an answer's text can repeat what was sent.
         raise refusal(what, e.code, limited_until(e.code, {k.lower(): v for k, v in e.headers.items()})) from None
+    except Refused:
+        raise
     except Exception:  # noqa: BLE001 - Python's own message can repeat a header, and so a login
         raise Refused(f"{what}: no usable answer") from None
     if not isinstance(answered, form):

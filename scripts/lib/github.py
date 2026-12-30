@@ -8,7 +8,8 @@ import subprocess
 import time
 import urllib.parse
 
-from common import NO_KEY, Refused, Stop, call, text_of
+import programs
+from common import NO_KEY, Refused, Stop, call, text_of, whole
 
 API = "https://api.github.com"
 ORGANIZATION = "shokobo"  # it owns the app of every agent
@@ -47,8 +48,8 @@ def app_login(app, key_file):
     note = b".".join(b64(json.dumps(part).encode()) for part in (
         {"alg": "RS256", "typ": "JWT"}, {"iat": now - 60, "exp": now + 480, "iss": app}))
     try:
-        signed = subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(key_file)], input=note, capture_output=True,
-                                env={"PATH": os.environ.get("PATH", os.defpath)}, timeout=30)
+        with whole(note) as end:
+            signed = programs.run(["openssl", "dgst", "-sha256", "-sign", str(key_file)], 30, stdin=end, env={"PATH": os.environ.get("PATH", os.defpath)})
     except (OSError, subprocess.TimeoutExpired):
         raise Stop(NO_KEY, "openssl could not be run") from None
     if signed.returncode or not signed.stdout:

@@ -115,7 +115,7 @@ Everything written can be opened by the caller only. On success it prints `image
 | `reason=no plugin` | What was asked for cannot be used: the command line, the agent's name, the product's file, the marketplace, a plugin or its `agent.json` |
 | `reason=no key` | What was asked for was not given: a login or a key |
 
-**However it ends before it has printed its success, nothing more is fetched, both folders are empty again, and nothing that it started runs on.** That holds for a failure, for a signal to `prepare` or to any process above it, such as the step's shell when GitHub cancels a run, for a caller that is gone before `prepare` has begun, and for more signals during the clean-up. It ends too when one of its own processes is killed. Two limits:
+**However it ends before it has printed its success, nothing more is fetched, both folders are empty again, and nothing that it started runs on.** That holds for a failure, for a signal to `prepare`, for the end of any process above it, such as the step's shell when GitHub cancels a run, for a caller that is gone before `prepare` has begun, and for more signals during the clean-up. It ends too when one of its own processes is killed. Two limits:
 
 - After a success the folders are the caller's to empty, also when the run is cancelled later.
 - If everything is killed in the same instant, or the machine stops, nobody is left to clean up. So put both folders in memory, and [where it is not swapped](scripts/run-container.md#what-does-not). On a system without `/proc` it notices only that its direct parent ended, and that has to be the caller.
@@ -136,7 +136,7 @@ settings:                    # for each agent, what its plugin takes from the pr
 ```
 
 - `product`, `agents` and `store` are required. An unknown field stops the run.
-- **`product`** begins the names of what belongs to this product's agents, such as the GitHub app `example-helper`. Lower-case words of letters and digits, joined by single hyphens; at most 13 characters. Choose it once: another name means new apps.
+- **`product`** begins the names of what belongs to this product's agents, such as the GitHub app `example-helper`. Lower-case words of letters and digits, joined by single hyphens; at most 13 characters. Choose it once: another name means new apps. Every product needs its own: an app belongs to the one repository that it was made for.
 - **`agents`** is the version of the marketplace, `shokobo/agents`.
 - **`agents_key`** names a key with the right to read the marketplace's contents and no other right. It cannot be a key that an agent gets, or one of an identity.
 - **`values`** are what an agent's plugin takes from the product, and never secret. A name starts with `PRODUCT_`, so that a value cannot replace a setting of a program in the container. The plugin's text says which it uses.
@@ -206,18 +206,21 @@ Both logins last an hour, and are asked for again while the agent works. `login`
 | `person place [<identity>]` | Finds out whether the accounts are there that the agent signs in with, for `login` and for `login <identity>` |
 | `person read <name>` | Prints the newest version of the key, which is the one that a run gets, and nothing else |
 | `person add <name>` | Stores what is on the standard input, byte for byte, as the newest version. Older versions stay |
+| `person where` | Prints in a few words where the keys are kept, such as the project. The person sees it before anything is stored |
 | `person line <name>` | Prints the command with which a person stores the key from a file, called `FILE` in it |
+| `person copy <name>` | Prints the command that writes the newest version of the key, byte for byte, to `FILE` |
 
-All but `login` and `line` refuse a login that is not a person's. When one fails, its exit code says how, and one line on the error output says why:
+`login`, `where`, `line` and `copy` need no login. The others refuse one that is not a person's. When a call fails, its exit code says how. One line on the error output says why, and a second, if there is one, what the person can do about it:
 
 | Exit code | |
 |---|---|
 | 1 | It could not find out, or could not do it |
-| 3 | The person has to sign in, or with another account |
+| 3 | The person has to sign in |
 | 4 | The store has no place for this key, or no such account: the product's set-up of the store was not applied |
 | 5 | There is a place, and nothing in it that a run can use: no version, or the newest is empty or switched off |
+| 6 | The account that is signed in lacks a right. The second line names it |
 
-An answer that it does not understand is a 1, never a 0. It puts no key in an argument, in the environment, in a message or in a file, and that holds for the programs it calls and their logs.
+An answer that it does not understand is a 1, never a 0. It puts no key in an argument, in the environment, in a message or in a file, and that holds for the programs it calls and their logs. It keeps itself out of core dumps. `scripts/agent` ends it after 400 seconds, or when it ends itself, with all that it has started, but for a program in a session of its own; so it starts none.
 
 ## Setting an agent up
 
@@ -228,7 +231,7 @@ d=$(mktemp -d) && gh api repos/shokobo/run-agent/tarball/main | tar -xz -C "$d" 
 "$d"/scripts/agent setup helper --repository example/product
 ```
 
-It reads `.agents/config.yml` from the product's `main`, and the definition from the marketplace at the version named there. Then it prints one list of all that the agent needs, "ok" or what is wrong, and says what it will do and what of it is yours. After you press Enter it opens a page for each step:
+It reads `.agents/config.yml` from the product's `main`, and the definition from the marketplace at the version named there. Then it prints one list of all that the agent needs, "ok" or what is wrong, and says what it will do, where it will store the app's key, and what of it is yours. After you press Enter it opens a page for each step:
 
 | Page | You do |
 |---|---|
@@ -254,12 +257,15 @@ It reads `.agents/config.yml` from the product's `main`, and the definition from
 
 After 1 and 2 it says what to do next.
 
-- **The private key** is only in `~/.config/<product>-agents/<agent>/app.pem` (`$XDG_CONFIG_HOME` in place of `~/.config` if it is set), which only you can open. GitHub gives it out once. The app's client secret and webhook secret are thrown away. Beside the key, `app.json` holds the app's client id, which is public. Copy both when you move to another machine.
-- **Nobody else on the machine can take the key on its way.** GitHub sends a one-time code for it to an address on your machine. If the command ends without the key, close GitHub's page. A small process stays for a day and answers a late click on that page, so that no other program can. The command prints its number, and you can end it once the page is closed.
+- **The private key** is only in `~/.config/<product>-agents/<agent>/app.pem` (`$XDG_CONFIG_HOME` in place of `~/.config` if it is set), which only you can open. GitHub gives it out once. The app's client secret and webhook secret are thrown away. Beside the key, `app.json` holds the app's client id, which is public. On another machine the command prints the line that gets the key from the store.
+- **An app belongs to one repository.** The command writes the repository's number into the app's description on GitHub, and refuses to use the app, or to store its key, for any other: another product may have the same word in `product` by mistake, or on purpose. A second product chooses another word. If a new repository takes the place of the old one, change the number in the description.
+- **Look at the project before you press Enter.** The command names where it stores the app's key. It cannot know whether that is your product's own.
+- **Nobody else on the machine can take the key on its way.** GitHub sends a one-time code for it to an address on your machine. If the command ends without the key, close GitHub's page. A small program that never had a key stays for a day and answers a late click on that page, so that no other program can. The command prints its number, and you can end it once the page is closed.
 - **The app is public,** because the product's repository can belong to another account than `shokobo`. So anyone can see its name and rights, and install it on their own repositories. That gives them nothing of yours. The command passes over such installations.
 - **Your `gh` login only reads.** Every change on GitHub is a click of yours.
 - **Your login at the store of keys** reads the agent's keys and adds one, the app's. Its older versions stay. A login that is not a person's is refused.
-- **No key is shown or written to a file,** but for the app's own on this machine, and `gcloud` is told to keep none in its log files.
+- **No key is shown or written to a file,** but for the app's own on this machine, and `gcloud` is told to keep none in its log files. A crash writes none to a disk either: the command and all that it starts are kept out of core dumps. Where the limit on them is 0 and cannot be raised to 1, and crashes go to a program, it refuses to start.
+- **When it ends, all that it started ends too,** whatever ended it, but for the browser and that small program. Each call to a service ends after a set time and size, and then says "not read".
 - **Zulip is only read,** with the bot's own key. The key goes only to the address in its `zuliprc`, over https, and no redirect is followed. No message is sent.
 - **GitHub answers calls without a login 60 times an hour,** for all programs at your address together. The command makes a few, to see that the app is public. When the limit is reached, everything else still goes on, and it says when to run it again.
 - **What GitHub's API does not show** is listed as "not read", with the page to look at.

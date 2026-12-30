@@ -5,12 +5,14 @@
 
 Makes the agent's own GitHub app by that person's clicks, stores its key, and proves with the answers of
 GitHub, the store of keys and Zulip that all is what the definition says. Run again, it does only what is
-missing. --check opens and changes nothing.
+missing. --check opens and changes nothing. All it starts ends with it, but for one that holds the address
+for GitHub's answer (lib/too_late.py) and the browser.
 Exit 0: all is right. 1: something differs or is missing. 2: it stopped. It says what to do next.
 """
 import argparse
 import contextlib
 import os
+import select
 import shutil
 import signal
 import sys
@@ -24,21 +26,23 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "lib"))
 import definition  # noqa: E402
+import dumps  # noqa: E402
 import person  # noqa: E402
+import programs  # noqa: E402
 import settings  # noqa: E402
 import zulip  # noqa: E402
-from app import APPS, HIDDEN, MENU, ORGANIZATION, SITE, App, Unanswered, field, ours  # noqa: E402
+from app import APPS, HIDDEN, MENU, ORGANIZATION, SITE, STORE_FIRST, App, Unanswered, field, ours  # noqa: E402
 from browser import Manifest, show  # noqa: E402
 from common import NO_KEY, REPOSITORY, Refused, Stop  # noqa: E402
 from look import Check  # noqa: E402
 from plugins import Marketplace  # noqa: E402
-from stored import ZULIP, Stored  # noqa: E402
+from programs import SIGNALS  # noqa: E402
+from stored import ZULIP, Stored, Told  # noqa: E402
 
 WAIT = 15 * 60  # seconds for a person's click
 EVERY = 5  # seconds between two looks at GitHub
 EVERY_PUBLIC = 30  # without a login GitHub answers 60 times an hour
 SOON, SOON_PUBLIC = (1, 2, 4, 8, 15), (5, 10, 15, 30)  # seconds between looks at an app that is new
-SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 AGAIN = "Run the same command again: it goes on from here."
 HERE_NOW = "The app's key is on this machine."
 
@@ -111,6 +115,8 @@ class Setup:
         self.app, self.has_app, self.stored, self.channels = app, has_app, stored, channels
         self.next, self.new, self.kept = AGAIN, False, ""
         self.github, self.keys, self.zulip, self.bot = [], [], [], None
+        self.failed = None  # why the app's key was not stored
+        app.other_key = self.other_key
 
     # --- The looks
 
@@ -119,8 +125,18 @@ class Setup:
         if self.channels is not None:
             self.bot = self.stored.zuliprc and zulip.Bot(self.stored.zuliprc, self.channels, self.stored.new_one(ZULIP))
 
+    def other_key(self):
+        """What to do in place of making a new key or a new app, which would end an agent at work: the key that
+        is here is missing or refused, and the store may have the good one."""
+        if self.app.made_now:
+            return ""
+        return STORE_FIRST if self.stored.holds is None else self.stored.fetched(self.app.key_file) if self.stored.holds else ""
+
     def look(self, store_is_read=False):
-        """Asks for everything and prints a line for each."""
+        """Asks for everything and prints a line for each. The store comes first: what it holds changes what
+        is to be done when the app's key is not on this machine."""
+        if not store_is_read:
+            self.look_at_store()
         say("On GitHub:")
         if self.has_app:
             self.github = [show_line(check) for check in self.app.all()]
@@ -129,8 +145,6 @@ class Setup:
         else:
             self.github = [show_line(no_app(self.app))]
         say("In the store of keys:")
-        if not store_is_read:
-            self.look_at_store()
         for check in self.keys:
             show_line(check)
         if self.channels is None:
@@ -170,7 +184,9 @@ class Setup:
         elif self.github_work:
             steps.append(f"Your browser opens the page of GitHub for what is not right there: {pages} of the lines above.")
         if self.key_work:
-            steps.append(f"The app's key is stored as the newest version of {self.stored.name('github-app')}. Its older versions stay.")
+            steps.append(f"The app's key is stored in {self.stored.where}, as the newest version of {self.stored.name('github-app')}. Its older versions stay.")
+            if self.stored.holds:
+                steps[-1] += f"\n     It takes the place of the key that is there now. If that place is not {self.app.product.name}'s, press Ctrl-C."
         if self.zulip_work:
             steps.append(f"Your browser opens the page of Zulip for what is not right there: {sum(bool(c.page) for c in self.zulip)} of the lines above.")
         steps.append("All of it is asked again, and listed.")
@@ -202,6 +218,7 @@ class Setup:
         try:
             added = self.stored.keep(self.app)
         except Refused as e:
+            self.failed = e
             say(f"The app's key could not be stored as {name}: {e}.")
             return
         if added is False:  # its line in the list says why
@@ -209,7 +226,7 @@ class Setup:
             return
         self.kept = "The app's key is stored."
         self.next = f"{self.kept} {AGAIN}"
-        say(f"The app's key is stored, as the newest version of {name}." if added else f"The app's key was already stored as {name}.")
+        say(f"The app's key is stored in {self.stored.where}, as the newest version of {name}." if added else f"The app's key was already stored as {name}.")
         for pause in SOON if added else ():  # the store may need a moment before it shows a new version
             if self.stored.shows(self.app.key_file):
                 break
@@ -254,7 +271,7 @@ class Setup:
                     f"  It leads to {APPS}/new ({MENU} > New GitHub App)",
                     "  Do:   Click \"Continue to GitHub\". GitHub may ask for your passkey or password (\"Confirm access\").",
                     f"        Its next page shows only the name. Leave it, and click \"Create GitHub App for {ORGANIZATION}\".",
-                    f"  If GitHub says that the name is taken, press Ctrl-C. If {ORGANIZATION} has a private app of that name, delete it there. "
+                    f"  If GitHub says that the name is taken, press Ctrl-C. If {ORGANIZATION} has a private app of that name, make it public there (Advanced), and run the command again. "
                     "If not, it is somebody else's: choose another `product`.", f"Waiting, at most {WAIT // 60} minutes.")
                 show(page.start)
                 end = time.monotonic() + WAIT
@@ -336,17 +353,38 @@ class Setup:
             time.sleep(every)
 
 
-def what_to_do(check):
+def what_to_do(check, checked):
+    """One step, which changes something."""
+    again = "Run the command without --check" if checked else "Run the same command again"
+    if check.sign_in:
+        return f"{again}: it asks you to sign in to the store of keys."
     if check.then:
         return check.then
+    if check.ours:
+        return f"{again}: it stores the app's key."
     if check.page:
-        return f"{check.page.do} {check.page.address}\n      Or run the command without --check: it opens the page and waits for you."
+        return f"{check.page.do} {check.page.address}\n      Or {again[0].lower()}{again[1:]}: it opens the page and waits for you."
     if check.missing:
-        return "Run the command without --check: it makes the app."
+        return f"{again}: it makes the app."
     return "Run the same command again in a minute. If the same line differs again, this command cannot correct it: it says what GitHub answered."
 
 
-def ending(setup, product, agent):
+def next_steps(setup):
+    """The lines that are not right and that a person can do something about, the first one first."""
+    wrong = [c for c in setup.found if not c.ok]
+    if setup.failed:  # to store it was tried, so what stopped that is what to correct
+        why = setup.failed
+        wrong = [why.not_read(c.says) if c.ours and isinstance(why, Told) and (why.then or why.not_read("").sign_in) else c for c in wrong]
+    # What the person can correct comes before what this command does, and that before what must wait. What
+    # this command would do and cannot yet do is no step: something else in the list has to be right first.
+    steps = [c for c in wrong if not c.ours or setup.key_work]
+    steps.sort(key=lambda c: (not c.asked, c.ours))
+    if steps and steps[0].then == STORE_FIRST:
+        steps = [c for c in setup.keys if not c.asked and c.says.endswith(setup.stored.name("github-app"))] + steps[1:]
+    return steps or wrong
+
+
+def ending(setup, product, agent, checked):
     """The last words, and the exit code."""
     app = setup.app
     page = f"{APPS}/{app.name}"
@@ -363,14 +401,13 @@ def ending(setup, product, agent):
         say("", "All of this is right. Nothing is left to do with this command.",
             f"{agent} does not run yet: its test run and its schedule are not part of this command yet.")
         return 0
-    # What the person can correct comes before what this command does, and that before what must wait.
-    wrong.sort(key=lambda c: (not c.asked, c.ours))
-    first = wrong[0]
-    say("", f"NOT READY: {len(wrong)} of these {'is' if len(wrong) == 1 else 'are'} not right, or could not be read.", f"Next: {what_to_do(first)}")
+    steps = next_steps(setup)
+    first = what_to_do(steps[0], checked)
+    say("", f"NOT READY: {len(wrong)} of these {'is' if len(wrong) == 1 else 'are'} not right, or could not be read.", f"Next: {first}")
     # GitHub's follow from each other, and the next run comes to them. The others stand each for itself.
-    others = [what_to_do(c) for c in wrong if c.asked and c not in setup.github]
+    others = [what_to_do(c, checked) for c in steps if c.asked and c not in setup.github]
     for words in dict.fromkeys(others):
-        if words != what_to_do(first):
+        if words != first:
             say(f"Also: {words}")
     return 1
 
@@ -383,9 +420,11 @@ def no_app(app):
     if not exists and not key:
         return Check("its definition has no github_app, so there is nothing to make on GitHub, and no app is to be seen.\n"
                      f"            A private one would not show here. {APPS} ({MENU}) must not list {app.name}.")
+    if exists and there is not HIDDEN and (other := app.other_product(there)) and app.theirs:
+        return Check("its definition has no github_app, and there is none", tuple(other[0]), None, other[1], theirs=True)
     what = f"there may be a private app {app.name}" if there is HIDDEN else f"the app {app.name} exists" if exists else "a key of its app is on this machine"
     return Check("its definition has no github_app, and there is none", (f"its definition has no github_app, but {what}",), None,
-                 f"If {ORGANIZATION} has the app, delete it at {page.address} ({page.menu}, \"Delete GitHub App\")"
+                 f"If {ORGANIZATION} has the app, and it was made for {app.product.name}, delete it at {page.address} ({page.menu}, \"Delete GitHub App\")"
                  + (f". Then delete the folder {app.folder}, which holds its key." if key else "."))
 
 
@@ -409,8 +448,10 @@ def setup(args, state):
     work = state.setup = Setup(app, rights is not None, stored, zulip.channels(config.values) if "zulip_bot" in wants.identities else None)
     say("Asking GitHub and the store of keys. This can take a minute.", "")
     work.look_at_store()
-    if not args.check and all(c.sign_in for c in work.keys):
-        say(f"You are not signed in to the store of keys: {work.keys[0].differs[0]}.",
+    first = app.key() if rights is not None else no_app(app)
+    if not args.check and not first.theirs and stored.wants_sign_in:
+        why = stored.wants_sign_in
+        say(f"You are not signed in to the store of keys: {why}." if stored.signed_out else f"The store of keys shows nothing to the account that is signed in: {why}.",
             "Its sign-in opens in your browser. Choose the account that owns the store.")
         enter("Press Enter to sign in. ")
         if not stored.sign_in():
@@ -420,8 +461,8 @@ def setup(args, state):
     work.look(store_is_read=True)
     if not args.check and rights is not None and work.github[0].ok:
         work.keep_client()  # a copy by hand may lack it
-    if args.check or not (work.github_work or work.key_work or work.zulip_work):
-        return ending(work, product, args.agent)
+    if args.check or work.github[0].theirs or not (work.github_work or work.key_work or work.zulip_work):
+        return ending(work, product, args.agent, args.check)
     if work.github[0].missing:
         say("", f"Missing: the app {app.name} and its installation on {product.name}.")
     work.plan()
@@ -430,11 +471,13 @@ def setup(args, state):
     work.work()
     say("", "Reading all of it back:")
     work.look()
-    return ending(work, product, args.agent)
+    return ending(work, product, args.agent, args.check)
 
 
 def enter(asks):
     print(asks, end="", flush=True)
+    while not select.select([sys.stdin], [], [], 0.2)[0]:
+        pass  # a signal that comes just before a wait is heard only after it, so no wait is long
     if not sys.stdin.readline():
         raise KeyboardInterrupt
 
@@ -459,15 +502,26 @@ class State:
 
 def main():
     os.umask(0o077)
-    args, state = read_arguments(), State()
+    args = read_arguments()
     for s in SIGNALS:  # one way to stop, also where the caller had switched a signal off
         signal.signal(s, signal.default_int_handler)
+    try:
+        return run(args, State())
+    finally:
+        for s in SIGNALS:
+            signal.signal(s, signal.SIG_IGN)
+        programs.close()
+
+
+def run(args, state):
     then = ""
     try:
+        dumps.keep_out()
+        programs.watch()
         return setup(args, state)
     except KeyboardInterrupt:
         said = "by Ctrl-C or another signal"
-    except (Stop, Refused) as e:
+    except (Stop, Refused, dumps.Unsafe) as e:
         said = str(e)
         if getattr(e, "then", ""):
             then = e.then

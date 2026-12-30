@@ -3,13 +3,15 @@ import json
 import re
 import subprocess
 
+import programs
 from common import NO_KEY, Refused, Stop, limited_until, refusal
+
+LIMIT = 60  # seconds for one answer
 
 
 def gh(what, path, accept="application/vnd.github+json"):
     try:
-        ran = subprocess.run(["gh", "api", "--include", "--hostname", "github.com", "--method", "GET", "-H", f"Accept: {accept}", path],
-                             stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        ran = programs.run(["gh", "api", "--include", "--hostname", "github.com", "--method", "GET", "-H", f"Accept: {accept}", path], LIMIT)
     except (OSError, subprocess.TimeoutExpired):
         raise Refused(f"{what}: gh gave no answer") from None
     head, _, body = ran.stdout.partition(b"\r\n\r\n")

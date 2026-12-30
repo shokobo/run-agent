@@ -23,7 +23,7 @@ class Zulip:
             "is_admin": False, "is_owner": False, "is_guest": False, "is_bot": True, "is_active": True, "role": 400, "timezone": "", "user_id": 5,
             "date_joined": "2019-10-20T07:50+00:00", "max_message_id": 30, "is_imported_stub": False, "bot_type": 1, "bot_owner_id": 4}
         self.channels = ["team updates", "helpers"]
-        self.answers = {}  # path -> (status, what it says instead, headers)
+        self.answers = {}  # path -> (status, what it says instead or a function that does, headers)
         self.requests, self.elsewhere = [], []
         self.certificate = folder / "zulip.crt"
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
@@ -38,6 +38,8 @@ class Zulip:
                 url = urllib.parse.urlsplit(self.path)
                 zulip.requests.append((self.command, url.path))
                 status, said, headers = zulip.answer(self.command, url.path, self.headers.get("Authorization"))
+                if callable(said):  # it answers in a way of its own
+                    return said(self)
                 self.send_response(status)
                 for name, value in headers.items():
                     self.send_header(name, value)

@@ -5,12 +5,14 @@ import posixpath
 import re
 import subprocess
 
+import programs
 from common import NO_PLUGIN, Stop
 
 MARKETPLACE = "https://github.com/shokobo/agents.git"
 COMMON = "common"  # the plugin that every agent loads
 SHARED = "skills/"  # where a plugin's links may lead
 PART = re.compile(r"[A-Za-z0-9._-]+")
+MOST = 100_000_000  # bytes: GitHub takes no larger file
 FILES, LINK = {"100644": 0o600, "100755": 0o700}, "120000"
 
 
@@ -26,7 +28,7 @@ def git(folder, *args, failed, key=None):
     for i, (name, value) in enumerate(settings.items()):
         env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = name, value
     try:
-        ran = subprocess.run(["git", "-C", str(folder), *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
+        ran = programs.run(["git", "-C", str(folder), *args], 300, env=env, most=MOST)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         ran = None
     if ran is None or ran.returncode:
