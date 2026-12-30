@@ -3,14 +3,12 @@
 import argparse
 import collections
 import contextlib
-import ctypes
 import io
 import ipaddress
 import json
 import os
 import pathlib
 import re
-import resource
 import secrets
 import select
 import selectors
@@ -25,6 +23,10 @@ import tempfile
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE / "lib"))
+import dumps  # noqa: E402
+
 BASE = HERE.parent / "images" / "shokobo-agent"
 AGENT_UID = 1000  # the user `node` of the image
 IN_CONTAINER = "/run/agent"  # in memory; start-agent unpacks everything there
@@ -305,21 +307,6 @@ class Events:
             if event := self.event(self.last.pop(), "result"):
                 return event
         return None
-
-
-def keep_out_of_core_dumps():
-    """A crash must not put this process's memory, which holds the keys, on disk; nor that of the docker
-    clients they pass through. The first is a property of this process, the second a limit that they
-    inherit. 1 byte and not 0: with 0 the kernel still hands the memory to a program that asks for it."""
-    if ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0):  # PR_SET_DUMPABLE
-        raise Wrong("this process cannot be kept out of core dumps")
-    try:
-        resource.setrlimit(resource.RLIMIT_CORE, (1, 1))
-    except (ValueError, OSError):
-        if not pathlib.Path("/proc/sys/kernel/core_pattern").read_text().startswith(("|", "@")):
-            return  # the limit is 0, and it holds where the kernel itself writes the file
-        raise Wrong("the limit on core dumps is 0, with which this machine still stores them: "
-                    "raise it to 1 (ulimit -c, LimitCORE)") from None
 
 
 # --- Logins that end before a long run does ------------------------------------------------------
@@ -800,7 +787,7 @@ def main():
         signal.signal(number, run.on_signal)
     out = pathlib.Path(args.out)
     try:
-        keep_out_of_core_dumps()
+        dumps.keep_out()
         if args.time_limit < 1 or args.processes < 1 or not re.fullmatch(r"[1-9][0-9]*[mg]", args.memory):
             raise Wrong("--time-limit and --processes are numbers from 1, --memory a size such as 512m or 4g")
         if args.agent and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", args.agent):
@@ -827,7 +814,7 @@ def main():
         logins = Logins(run, args.renew)
         run.keys = take_keys(args.keys, logins.inside)
         run.given = list(run.keys.items())
-    except (Wrong, OSError) as e:
+    except (Wrong, dumps.Unsafe, OSError) as e:
         log(str(e))
         return 2
 

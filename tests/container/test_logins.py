@@ -152,7 +152,7 @@ class Tools(Case):
             changed; changed gcp_service_account
             all
             git ls-remote https://example.com/x/y
-            grep example.com saw""", 'until [ -e "$folder/used" ]; do sleep 0.1; done; give "$name-renewed"', container=both, limit=120)
+            grep example.com saw""", 'until [ -e "$folder/used" ] || [ $SECONDS -gt 200 ]; do sleep 0.1; done; give "$name-renewed"', container=both, limit=120)
         name = run.agent()  # the first ones stay until they were used, however long it takes to start
         until(lambda: docker("exec", name, "ls", "/tmp/used"))
         (self.outside / "used").touch()

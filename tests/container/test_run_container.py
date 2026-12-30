@@ -510,7 +510,8 @@ except OSError as e:
 print(json.dumps(out))
 """
 SERVER = """
-import socket, threading
+import os, socket, threading
+threading.Timer(1800, os._exit, (0,)).start()  # also when nobody removes its container
 def tcp(family, port):
     s = socket.socket(family); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     if family == socket.AF_INET6: s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)

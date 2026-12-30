@@ -9,6 +9,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -20,7 +21,7 @@ from github_site import FULL, ORG, ORG_ID, OWNER_ID, RIGHTS, Site, account, answ
 APPS = f"https://github.com/organizations/{ORG}/settings/apps/example-helper"
 INSTALL = "https://github.com/apps/example-helper/installations/new/permissions?suggested_target_id=4242&repository_ids[]=5150"
 PLACE = "https://github.com/settings/installations/77"
-SEVEN = 7  # lines, one for each thing that is read back
+LINES = 11  # one for each thing that is read back: seven of GitHub, the accounts, three keys
 
 
 class Case(unittest.TestCase):
@@ -34,8 +35,8 @@ class Case(unittest.TestCase):
     def ready(self, ran, opened=None):
         self.assertEqual(ran.code, 0, ran.text)
         last = ran.text.split("Reading all of it back:")[-1]
-        self.assertEqual((last.count("\nok  "), "DIFFERS" in last, "NOT READ" in last), (SEVEN, False, False), ran.text)
-        self.assertIn("GitHub is ready.\nhelper does not run yet", ran.text)
+        self.assertEqual((last.count("\nok  "), "DIFFERS" in last, "NOT READ" in last), (LINES, False, False), ran.text)
+        self.assertIn("All of this is right. Nothing is left to do with this command.\nhelper does not run yet: its test run and its schedule are not part", ran.text)
         self.assertIn("webhook", ran.text)
         self.clean(ran)
         if opened is not None:
@@ -44,7 +45,7 @@ class Case(unittest.TestCase):
 
     def not_ready(self, ran, *says, code=1, opened=()):
         self.assertEqual(ran.code, code, ran.text)
-        self.assertNotIn("GitHub is ready", ran.text)
+        self.assertNotIn("All of this is right", ran.text)
         self.assertIn("Next: ", ran.text)
         for text in says:
             self.assertIn(text, ran.text)
@@ -56,7 +57,7 @@ class Case(unittest.TestCase):
         """No secret anywhere but in its one file, no login left alive, and nothing changed with gh."""
         site = self.site
         places = {"output": ran.text.encode(), "arguments": site.seen_by("arguments"), "environment": site.seen_by("environment"),
-                  "pages": "".join(site.pages_seen).encode(), "addresses": site.opened.read_bytes()}
+                  "gcloud": site.google.seen(), "pages": "".join(site.pages_seen).encode(), "addresses": site.opened.read_bytes()}
         places |= {str(p): p.read_bytes() for p in site.home.rglob("*") if p.is_file() and p != site.key}
         for secret in site.secret_values():
             for place, text in places.items():
@@ -75,11 +76,11 @@ class TheJourney(Case):
         self.ready(ran, opened=[INSTALL])
         for text in ("defined in shokobo/agents at " + site.git("rev-parse", "main")[:12], ".agents/config.yml at c0ffeec0ffee",
                      "  contents: read\n  issues: write", "Missing: the app example-helper and its installation on example/product",
-                     f"The key is stored in {site.key}", INSTALL):
+                     f"The app's key is on this machine, in {site.key}", INSTALL):
             self.assertIn(text, ran.text)
         self.assertEqual({k: v for k, v in site.manifest.items() if k != "redirect_url"}, {
             "name": "example-helper", "url": "https://github.com/shokobo", "public": True, "default_permissions": FULL, "default_events": [],
-            "description": "An agent. It works only in the repositories where its owner installed it.",
+            "description": "An agent. It works only in the repositories where its owner installed it. Made for the repository with the number 5150.",
             "hook_attributes": {"url": "https://github.com/shokobo", "active": False}})
         self.assertRegex(site.manifest["redirect_url"], r"^http://127\.0\.0\.1:\d+/created$")
         self.assertEqual(self.files(), [".config/example-agents/helper/app.json", ".config/example-agents/helper/app.pem"])
@@ -134,8 +135,9 @@ class TheJourney(Case):
 
     def test_a_definition_without_an_app(self):
         site = self.site
-        site.agent_json["identities"] = {"zulip_bot": {}}
+        site.agent_json["identities"] = {"gcp_service_account": {}}
         site.write_market()
+        site.google.set(accounts={"agent-helper": False, "agent-helper-run": False})
         ran = site.setup(enter=False)
         self.assertEqual((ran.code, ran.opened, self.files()), (0, [], []), ran.text)
         self.assertIn("no github_app, so there is nothing to make", ran.text)
@@ -279,7 +281,7 @@ class ACodeReachesThisCommandOrNobody(Case):
         with socket.socket() as other:
             other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             other.bind(("127.0.0.1", int(site.back.split(":")[2].split("/")[0])))
-        self.assertEqual(subprocess.run(["pgrep", "-f", str(site.scripts / "agent")], capture_output=True).stdout, b"")
+        self.assertEqual(subprocess.run(["pgrep", "-f", str(site.scripts)], capture_output=True).stdout, b"")
 
 
 class WhatArrivedIsKeptOrNamed(Case):
@@ -295,7 +297,7 @@ class WhatArrivedIsKeptOrNamed(Case):
             self.assertFalse(page.take("second"))
 
     def test_a_stop_from_the_moment_that_the_browser_says_received(self):
-        for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
             for wait in (0, 0.02, 0.05, 0.1):
                 with self.subTest(sent=sent.name, wait=wait):
                     site = self.site = Site()
@@ -306,7 +308,7 @@ class WhatArrivedIsKeptOrNamed(Case):
                             site.create(address)
                             time.sleep(wait)
                             site.run.send_signal(sent)
-                    self.not_ready(site.setup(person=person), "The key is stored in", "Next: The key is stored.", code=2, opened=None)
+                    self.not_ready(site.setup(person=person), "key is on this machine, in", "Next: The app's key is on this machine.", code=2, opened=None)
                     self.assertEqual(site.key.read_bytes(), site.app_file.read_bytes())
         self.ready(site.setup(), opened=[INSTALL])
 
@@ -316,12 +318,12 @@ class WhatArrivedIsKeptOrNamed(Case):
 
         def answered(method, url, login, body):
             if "conversions" in url.path:
-                for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) * 3:
+                for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT) * 2:
                     site.run.send_signal(sent)
                     time.sleep(0.02)
             return real(method, url, login, body)
         site.answer = answered
-        self.not_ready(site.setup(), "Next: The key is stored.", code=2, opened=None)
+        self.not_ready(site.setup(), "Next: The app's key is on this machine.", code=2, opened=None)
         self.ready(site.setup(), opened=[INSTALL])
 
     def test_a_browser_that_is_gone_before_the_answer(self):
@@ -415,10 +417,11 @@ class EveryStateHasAWayOut(Case):
                     site.finished()
                     (site.key.parent / "app.json").unlink()
                     site.key.write_bytes(left)
+                    site.google.empty("agent-helper-github-app")
                     if app:
                         self.not_ready(site.setup(enter=False), "is not a whole key", APPS + "/key_pairs", f"chmod 600 '{site.key}'")
                         site.key.write_bytes(site.app_file.read_bytes())
-                        self.ready(site.setup(enter=False), opened=[])
+                        self.ready(site.setup(), opened=[])
                     else:
                         site.app, site.places = None, []
                         self.not_ready(site.setup(enter=False), f"If the app was deleted, delete the folder {site.key.parent}")
@@ -465,7 +468,7 @@ class GitHubsLimits(Case):
                 self.not_ready(ran, f"too many calls. The limit ends at {when}, in 12 min", "Next: Run the same command again after ", opened=None)
                 self.assertEqual(ran.opened[1:], [INSTALL])
                 last = ran.text.split("Reading all of it back:")[1]
-                self.assertEqual((last.count("\nok  "), last.count("\nNOT READ ")), (SEVEN - 1, 1), ran.text)
+                self.assertEqual((last.count("\nok  "), last.count("\nNOT READ ")), (LINES - 1, 1), ran.text)
                 site.fails.clear()
                 self.ready(site.setup(enter=False), opened=[])
 
@@ -536,13 +539,13 @@ class WhenItGoesOtherwise(Case):
                 if creates:
                     self.assertEqual(self.files(), [])
                 else:
-                    self.assertIn("The key is stored. It is not installed on example.", ran.text)
+                    self.assertIn("The app's key is on this machine. It is not installed on example.", ran.text)
                 again = site.setup()
                 self.ready(again, opened=opened)
                 self.assertEqual(len([u for u in again.opened if u.startswith("file:")]), creates)
 
     def test_every_signal_stops_it_the_same_way(self):
-        for sent in (signal.SIGTERM, signal.SIGHUP):
+        for sent in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
             with self.subTest(sent=sent.name):
                 self.not_ready(self.site.setup(stop_at="Waiting", sent=sent, person=lambda _: None), "No key arrived", code=2, opened=None)
                 self.assertEqual(list(self.site.home.rglob("*"))[1:], [])
@@ -553,7 +556,7 @@ class WhenItGoesOtherwise(Case):
         for looks, says in ((200, "its key is not on this machine"), (403, "GitHub has an app example-helper, but does not show it to you")):
             site.is_public, site.private_looks = False, looks
             for args in ((), ("--check",)):
-                self.not_ready(site.setup(*args, enter=False), says, f"to {site.key.parent}", "Delete GitHub App")
+                self.not_ready(site.setup(*args, enter=False), says, *((f"to {site.key.parent}", "Delete GitHub App") if looks == 200 else ('"Make public"',)))
 
     def test_the_key_alone_copied_from_the_other_machine(self):
         self.site.finished()
@@ -606,6 +609,37 @@ class WhenItGoesOtherwise(Case):
         self.not_ready(ran, "it is not installed on example", opened=None)
         site.times()
         self.ready(site.setup(), opened=[INSTALL])
+
+    REFUSED = ('If GitHub answers "This App has changed since you last viewed it", nothing was installed: open this same link again, and click again. '
+               'Choose nothing from the list of accounts that it shows then: the page behind it has "All repositories" chosen.')
+
+    def test_github_refuses_the_first_click(self):
+        """As the real one did, on the first view of that page in a new browser. The person opens the link once more."""
+        site, read = self.site, []
+
+        def person(address):
+            if "installations/new" not in address:
+                return site.click(address)
+
+            def again():
+                read.append(site.printed.split("Install the app on")[1])
+                site.click(address)
+            timer = threading.Timer(1.5, again)  # the first click did nothing
+            self.addCleanup(timer.join)
+            timer.start()
+        ran = site.setup(person=person)
+        self.assertIn(self.REFUSED, read[0], "it stands there before anything more is done")
+        self.assertIn(f"  Open: {INSTALL}", read[0])
+        self.assertNotIn("Done.", read[0])
+        self.ready(ran, opened=[INSTALL])
+
+    def test_a_run_that_ends_there_says_it_too(self):
+        site = self.site
+        site.make_app()
+        site.keep_key()
+        ran = site.setup("--check")
+        self.not_ready(ran)
+        self.assertIn(self.REFUSED, ran.text.split("Next: ")[1])
 
     def test_he_installs_it_too_widely(self):
         for values, says in (({"repository_selection": "all"}, "it reaches all repositories of example"),
@@ -736,6 +770,7 @@ class OkOnlyAfterAsking(Case):
         self.not_ready(site.setup(enter=False), "GitHub does not accept the key", "If the app was deleted, delete the folder", APPS + "/key_pairs")
         site.make_app()
         site.key.write_text("not a key")
+        site.google.empty("agent-helper-github-app")
         self.not_ready(site.setup(enter=False), "is not a whole key", APPS + "/key_pairs")
         site.key.unlink()
         site.key.symlink_to("nowhere")

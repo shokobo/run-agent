@@ -8,20 +8,18 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 
 import yaml  # PyYAML: GitHub reads action.yml with a full reader, so a test may not have a smaller one
 
+sys.path.append(str(Path(__file__).resolve().parent.parent / "prepare"))
+from standins import heard  # noqa: E402
+
 TOKENS = re.compile(r"\s*(?:('(?:[^']|'')*')|([a-z_][\w-]*(?:\.[\w-]+)*(?:\(\))?)|(==|!=|\|\||&&))", re.I)
 SIGINT_WAIT, SIGTERM_WAIT = 7.5, 2.5
-
-
-def heard():
-    """A test run in the background of a shell ignores SIGINT, and so would all that it starts."""
-    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(number, signal.SIG_DFL)
 
 
 class Expression:
