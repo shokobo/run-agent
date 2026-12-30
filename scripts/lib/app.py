@@ -183,18 +183,18 @@ class App:
         number, name = made_for(record), self.product.name
         if number == self.product.number:
             return None
+        page = self.settings_page(field(record, "slug", str, "the app"), "", " > Edit", f"Set \"Description\" to this text, then \"Save changes\": {self.description}")
+        either = (f"open {page.address} ({page.menu}), set \"Description\" to this text, and click \"Save changes\":\n"
+                  f"      {self.description}\n      If it was not, choose another `product` in {name}'s .agents/config.yml. Then run the same command again.")
         if number is None:
-            differs, page = ["the app does not say for which repository it was made"], self.settings_page(
-                field(record, "slug", str, "the app"), "", " > Edit", f"Set \"Description\" to this text, then \"Save changes\": {self.description}")
-            if self.made_now:
-                return differs, page
-            return differs, (f"If the app was made for {name}, open {page.address} ({page.menu}), set \"Description\" to this text, and click \"Save changes\":\n"
-                             f"      {self.description}\n      If it was not, choose another `product` in {name}'s .agents/config.yml. Then run the same command again.")
+            differs = ["the app does not say for which repository it was made"]
+            return differs, page if self.made_now else f"If the app was made for {name}, {either}"
         self.theirs = True
         try:
             whose = plain(field(person.gh_json("the app's repository", f"repositories/{number}"), "full_name", str, "the app's repository"))
-        except Refused:
-            whose = f"the repository with the number {number}, which GitHub does not show you"
+        except Refused:  # it is gone, or private and somebody else's: only the person can know which
+            return [f"the app {plain(record.get('slug'))} was made for the repository with the number {number}, which GitHub does not show you, and not for {name}"], (
+                f"If the app was made for an earlier repository of the same product, which {name} has replaced, {either}")
         return [f"the app {plain(record.get('slug'))} was made for {whose}, and not for {name}"], (
             f"Choose another `product` in {name}'s .agents/config.yml: \"{self.word}\" is another product's. Then run the same command again.")
 

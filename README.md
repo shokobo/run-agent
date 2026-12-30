@@ -265,7 +265,7 @@ After 1 and 2 it says what to do next.
 - **Your `gh` login only reads.** Every change on GitHub is a click of yours.
 - **Your login at the store of keys** reads the agent's keys and adds one, the app's. Its older versions stay. A login that is not a person's is refused.
 - **No key is shown or written to a file,** but for the app's own on this machine, and `gcloud` is told to keep none in its log files. A crash writes none to a disk either: the command and all that it starts are kept out of core dumps. Where the limit on them is 0 and cannot be raised to 1, and crashes go to a program, it refuses to start.
-- **When it ends, all that it started ends too,** whatever ended it, but for the browser and that small program. Each call to a service ends after a set time and size, and then says "not read".
+- **When it ends, all that it started ends too,** whatever ended it, but for the browser and that small program. It says "Stopped" only after that. What a service had already received by then, it may still finish. Each call to a service ends after a set time and size, and then says "not read".
 - **Zulip is only read,** with the bot's own key. The key goes only to the address in its `zuliprc`, over https, and no redirect is followed. No message is sent.
 - **GitHub answers calls without a login 60 times an hour,** for all programs at your address together. The command makes a few, to see that the app is public. When the limit is reached, everything else still goes on, and it says when to run it again.
 - **What GitHub's API does not show** is listed as "not read", with the page to look at.

@@ -125,6 +125,7 @@ class Site(World):
         self.strangers_apps, self.fails, self.lag = {}, {}, 0
         self.private_looks = 404  # what a person's login is told of a private app: 404, 403 or 200
         self.run = self.manifest = None
+        self.printed = ""  # by the run that goes on
         self.addresses = []  # of our own page, and its states: for nobody else on the machine
         self.other_secrets, self.pages_seen, self.new_owner = [], [], (ORG, ORG_ID, "Organization")
         self.repository, self.repositories = "example/product", {"example/product": REPO_ID}
@@ -427,6 +428,7 @@ if came.status > 299:
                 ended = run.poll() is not None
                 if select.select([master], [], [], 0 if ended else 0.02)[0]:
                     text += os.read(master, 65536).decode()
+                    self.printed = text
                 elif ended:
                     break
                 if self.pressed < min(enter, text.count("Press Enter")):

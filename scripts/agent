@@ -477,7 +477,7 @@ def setup(args, state):
 def enter(asks):
     print(asks, end="", flush=True)
     while not select.select([sys.stdin], [], [], 0.2)[0]:
-        pass  # a signal that comes just before a wait is heard only after it, so no wait is long
+        programs.go_on()  # a signal that comes just before a wait is heard only after it, so no wait is long
     if not sys.stdin.readline():
         raise KeyboardInterrupt
 
@@ -498,43 +498,49 @@ def read_arguments():
 
 class State:
     setup = None  # once there is something to go on with
+    said, then = "by Ctrl-C or another signal", ""  # why it stopped, unless something else is known, and what helps
 
 
 def main():
     os.umask(0o077)
     args = read_arguments()
     for s in SIGNALS:  # one way to stop, also where the caller had switched a signal off
-        signal.signal(s, signal.default_int_handler)
+        signal.signal(s, programs.stop)
+    state, code = State(), None
     try:
-        return run(args, State())
+        code = run(args, state)
+    except KeyboardInterrupt:
+        pass  # it can come more than once
     finally:
         for s in SIGNALS:
             signal.signal(s, signal.SIG_IGN)
         programs.close()
+    if code is not None:
+        return code
+    # Said only now: from here on nothing runs that could still store a key.
+    then = state.then or (state.setup.next if state.setup else "Correct this, then run the same command again.")
+    with contextlib.suppress(OSError):
+        print(f"\nStopped: {state.said}.\nNext: {then}", file=sys.stderr, flush=True)
+    return 2
 
 
 def run(args, state):
-    then = ""
+    """The exit code, or None if it stopped: then `state` says why."""
     try:
         dumps.keep_out()
         programs.watch()
         return setup(args, state)
-    except KeyboardInterrupt:
-        said = "by Ctrl-C or another signal"
     except (Stop, Refused, dumps.Unsafe) as e:
-        said = str(e)
+        state.said = str(e)
         if getattr(e, "then", ""):
-            then = e.then
+            state.then = e.then
         elif getattr(e, "until", None):
-            then = f"Run the same command again after {time.strftime('%H:%M', time.localtime(e.until + 60))}."
+            state.then = f"Run the same command again after {time.strftime('%H:%M', time.localtime(e.until + 60))}."
     except OSError as e:
-        said = f"a file could not be read or written: {e.strerror}"
+        state.said = f"a file could not be read or written: {e.strerror}"
     except Exception as e:  # noqa: BLE001 - its own text could repeat a key
-        said = f"unexpected {type(e).__name__}"
-    with contextlib.suppress(OSError):
-        print(f"\nStopped: {said}.\nNext: {then or (state.setup.next if state.setup else 'Correct this, then run the same command again.')}",
-              file=sys.stderr, flush=True)
-    return 2
+        state.said = f"unexpected {type(e).__name__}"
+    return None
 
 
 if __name__ == "__main__":

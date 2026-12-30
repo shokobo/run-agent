@@ -44,7 +44,7 @@ class ForOneProductOnly(Whole):
     def test_the_app_of_another_product_with_the_same_word(self):
         site, taken = self.site, "Next: Choose another `product` in example/product's .agents/config.yml: \"example\" is another product's."
         cases = [(installed, key, stored) for installed in ("there", "here", "both") for key in (True, False) for stored in (None, b"another")]
-        for number, whose in ((OTHER, "third/app"), (SECOND, "example/second"), (7000, "the repository with the number 7000, which GitHub does not show you")):
+        for number, whose in ((OTHER, "third/app"), (SECOND, "example/second")):
             for installed, key, stored in cases if number == OTHER else cases[:3]:
                 with self.subTest(whose=whose, installed=installed, key=key, stored=stored):
                     site = self.new_site()
@@ -61,6 +61,27 @@ class ForOneProductOnly(Whole):
                         self.google.put(APP, stored)
                     self.zulip.has_role("administrator")  # also this waits
                     self.refused(f"the app example-helper was made for {whose}, and not for example/product", taken)
+
+    def test_a_repository_that_github_does_not_show(self):
+        """It was replaced by this one, or is somebody else's: the command cannot know, so it names both ways."""
+        site = self.site
+        for key in (True, False):
+            with self.subTest(key=key):
+                site = self.new_site()
+                site.make_app(description=f"An agent. {MADE_FOR.format(7000)}")
+                site.install()
+                if key:
+                    site.keep_key()
+                self.google.put(APP, b"another")
+                ran = self.refused("the app example-helper was made for the repository with the number 7000, which GitHub does not show you, and not for example/product",
+                                   "Next: If the app was made for an earlier repository of the same product, which example/product has replaced, open "
+                                   "https://github.com/organizations/shokobo/settings/apps/example-helper (",
+                                   "If it was not, choose another `product` in example/product's .agents/config.yml.")
+        # The first way, as it is printed, ends well.
+        site.keep_key()
+        site.app["description"] = re.search(r"^ +(An agent\. .*)$", ran.text, re.M)[1]
+        self.right(site.setup())
+        self.assertEqual(self.google.versions(APP)[-1][1], site.key.read_bytes())
 
     def test_from_the_other_repository_of_one_owner(self):
         self.finished()
@@ -282,6 +303,121 @@ class NothingRunsOn(Whole):
                     self.assertEqual(ran.code, -9 if sent == signal.SIGKILL else 2)
                     self.clean(ran)
                     self.assertEqual([v for _, v in self.google.versions(APP)][1:], [b"another"], "a key was stored after the end")
+
+    def stops_itself(self, where, call='"add"'):
+        """The command sends itself a signal at one instant: `where` is "started", inside Popen, when the program
+        runs and the command does not know its number yet, or "ending", while it is being ended."""
+        at = self.site.scripts / "lib/programs.py"
+        at.write_text(at.read_text() + f"""
+
+class Popen(subprocess.Popen):
+    def __init__(self, command, *args, **more):
+        super().__init__(command, *args, **more)
+        self.meant = {call} in command
+        if self.meant:
+            time.sleep(0.3)
+            if {where!r} == "started":
+                os.kill(os.getpid(), signal.SIGTERM)
+            else:
+                signal.setitimer(signal.ITIMER_REAL, 0.2)
+
+    def kill(self):
+        super().kill()
+        if self.meant and {where!r} == "ending":
+            os.kill(os.getpid(), signal.SIGTERM)
+
+
+subprocess.Popen = Popen
+signal.signal(signal.SIGALRM, signal.default_int_handler)  # the first stop, while it is at work
+""")
+
+    def test_a_stop_at_the_worst_instant(self):
+        for where in ("started", "ending"):
+            for hangs in ("versions add", ""):
+                if where == "ending" and not hangs:
+                    continue  # it would have ended by itself
+                with self.subTest(where=where, hangs=hangs):
+                    site = self.new_site()
+                    self.finished()
+                    self.google.put(APP, b"another")
+                    if hangs:
+                        self.google.set(hangs=hangs)
+                    self.stops_itself(where)
+                    ran = site.setup()
+                    self.not_ready(ran, "Stopped: by Ctrl-C or another signal.", code=2)
+                    self.assertNotIn("Traceback", ran.text)
+                    if hangs:
+                        self.assertEqual([v for _, v in self.google.versions(APP)][1:], [b"another"], "a key was stored after the end")
+
+    def test_in_the_terminal_too(self):
+        self.finished()
+        self.google.set(hangs="auth login", account="")
+        self.stops_itself("started", call='"login"')
+        self.not_ready(self.site.setup(), "Stopped: by Ctrl-C or another signal.", code=2)
+
+    def test_it_says_stopped_when_nothing_runs_any_more(self):
+        site = self.site
+        self.finished()
+        self.google.put(APP, b"another")
+        self.google.set(hangs="versions add")
+        self.stops_itself("started")
+        at = site.scripts / "lib/programs.py"
+        text = at.read_text()
+        self.assertEqual(text.count("        if at_work:\n"), 1)
+        at.write_text(text.replace("        if at_work:\n", "        time.sleep(1)\n        if at_work:\n"))
+        early, late = [], []
+
+        def look():
+            (late if "Stopped" in site.printed else early).append([c for c in site.at_work().values() if "gcp" in c or "gcloud" in c])
+            return False
+        ran = site.setup(stop_when=look)
+        self.assertEqual(ran.code, 2)
+        self.assertTrue(any(early), "it was at work until then")
+        self.assertFalse(any(late), late)
+
+    def test_a_stop_that_python_drops(self):
+        """As it does in __del__: here while the program is at work, and right before it is started."""
+        for when in ("super().__init__(command, *args, **more)\n        dropped(command)", "dropped(command)\n        super().__init__(command, *args, **more)"):
+            with self.subTest(when=when):
+                site = self.new_site()
+                self.finished()
+                self.google.put(APP, b"another")
+                self.google.set(hangs="versions add")
+                at = site.scripts / "lib/programs.py"
+                at.write_text(at.read_text() + f"""
+
+class Dropped:
+    def __del__(self):
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(0.01)
+
+
+def dropped(command):
+    if "add" in command:
+        Dropped()
+
+
+class Popen(subprocess.Popen):
+    def __init__(self, command, *args, **more):
+        {when}
+
+
+subprocess.Popen = Popen
+""")
+                ran = site.setup(seconds=20)
+                self.assertIn("Stopped: by Ctrl-C or another signal.", ran.text)
+                self.assertEqual(ran.code, 2)
+                self.assertEqual(len(self.google.versions(APP)), 2)
+
+    def test_a_stop_while_the_one_that_watches_is_made(self):
+        at = self.site.scripts / "lib/programs.py"
+        text = at.read_text()
+        for line in ("        reading, line = os.pipe()\n", "        watcher = os.fork()\n"):
+            with self.subTest(line=line.strip()):
+                self.assertEqual(text.count(line), 1)
+                at.write_text(text.replace(line, line + "        os.kill(os.getpid(), signal.SIGTERM)\n"))
+                ran = self.site.setup()
+                self.assertEqual((ran.code, ran.text.count("Stopped: by Ctrl-C or another signal.")), (2, 1), ran.text)
 
     def test_while_gh_or_git_is_at_work(self):
         for name in ("gh", "git"):
