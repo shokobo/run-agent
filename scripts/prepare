@@ -4,10 +4,12 @@
   prepare --agent NAME --config FILE --container FOLDER --outside FOLDER
           --caller PROCESS [--github-app CLIENT_ID] [--repository OWNER/NAME] [--owner-id NUMBER]
 
-PROCESS is $$ in a shell: when that process ends, so does the run. The task, if any, is in the environment as AGENT_TASK. Both folders are new or empty, and should be in
-memory. Exit 0: filled; prints image=, result= and marketplace=, one a line. Otherwise both are empty
-again, it prints reason=no key or reason=no plugin, and says more on the error output; a cancelled run
-gives no reason. README.md has the rest.
+PROCESS is $$ in a shell: when that process ends, so does the run. The task, if any, is in the
+environment as AGENT_TASK. Without --github-app, the app of an agent that has one is looked up by its
+name, with the job's own login in GITHUB_TOKEN. Both folders are new or empty, and should be in memory.
+Exit 0: filled; prints image=, result= and marketplace=, one a line. Otherwise both are empty again, it
+prints reason=no key or reason=no plugin, and says more on the error output; a cancelled run gives no
+reason. README.md has the rest.
 """
 import argparse
 import contextlib
@@ -23,6 +25,7 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "lib"))
 import definition  # noqa: E402
+import github  # noqa: E402
 import guard  # noqa: E402
 import settings  # noqa: E402
 from common import NO_KEY, NO_PLUGIN, REPOSITORY, Stop  # noqa: E402
@@ -30,8 +33,6 @@ from identities import KINDS, Run, bring  # noqa: E402
 from keys import Store, refuse_unfit  # noqa: E402
 from plugins import COMMON, Marketplace  # noqa: E402
 from renewal import write_plan  # noqa: E402
-
-APP = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 
 
 def prepare(args, task, container, outside):
@@ -47,6 +48,9 @@ def prepare(args, task, container, outside):
         marketplace = Marketplace(config.version, marketplace_key, scratch)
         marketplace.write_plugin(COMMON, plugins / COMMON)
         wants = definition.read_plugin(marketplace, agent, plugins / agent, config.marketplace_key)
+    app = args.github_app
+    if app is None and "github_app" in wants.identities:
+        app = github.client_of(f"{config.product}-{agent}", os.environ.get("GITHUB_TOKEN"))
 
     if config.values:
         (container / "values").mkdir()
@@ -64,7 +68,7 @@ def prepare(args, task, container, outside):
             file.write(value)
     for secret in wants.secrets:
         give(secret, store.read(secret, given=True))
-    run = Run(store.login, args.github_app, args.repository, args.owner_id, outside)
+    run = Run(store.login, app, args.repository, args.owner_id, outside)
     for kind in KINDS:
         if kind in wants.identities:
             give(kind, bring(kind, wants.identities[kind], run, store))
@@ -107,7 +111,7 @@ def read_arguments():
     ap.add_argument("--caller", required=True, help="the process whose end ends the run: $$ in a shell")
     ap.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""), help="OWNER/NAME, for the GitHub login")
     ap.add_argument("--owner-id", default=os.environ.get("GITHUB_REPOSITORY_OWNER_ID") or None, help="the number of its owner")
-    ap.add_argument("--github-app", help="the client id of the agent's GitHub app, if its definition has that identity")
+    ap.add_argument("--github-app", help="the client id of the agent's GitHub app; asked of GitHub if left out")
     args = ap.parse_args()
     if not definition.is_agent(args.agent):
         raise Stop(NO_PLUGIN, "--agent is not a name an agent can have")
@@ -120,7 +124,7 @@ def read_arguments():
         if not re.fullmatch("[0-9]{1,18}", args.owner_id):
             raise Stop(NO_KEY, "--owner-id must be a number")
         args.owner_id = int(args.owner_id)
-    if args.github_app is not None and not APP.fullmatch(args.github_app):
+    if args.github_app is not None and not github.CLIENT.fullmatch(args.github_app):
         raise Stop(NO_KEY, "--github-app is not a client id")
     return args
 

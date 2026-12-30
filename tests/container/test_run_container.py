@@ -543,27 +543,32 @@ s = socket.socket(); s.settimeout(3); s.connect_ex((sys.argv[1], 8000))
 class Network(Case):
     """The agent's container and an ordinary one are put on the same networks and try the same
     addresses, once each. On those networks a server stands for what must not be reached: a private
-    address, one over IPv6, the metadata address and, on addresses that count as public, two that must
-    stay apart: one open to all, and one that belongs to this machine."""
+    address, one over IPv6, the metadata address, the host under a machine at Azure and, on addresses that
+    count as public, three that must stay apart: one open to all, one that belongs to this machine, and one
+    on a network that this machine is on."""
 
-    PUBLIC, OWN = "11.222.33.10", "11.222.33.20"
+    PUBLIC, OWN, NEIGHBOUR, NETWORK = "11.222.33.10", "11.222.33.20", "11.222.33.70", "11.222.33.64/26"
+    HOST = "168.63.129.16"
 
     @classmethod
     def setUpClass(cls):
         cls.base, _ = rc.Run(None).build(rc.BASE)
         me = f"run-agent-test-{os.getpid()}"
         cls.nets = {"private": ["--ipv6", "--subnet", "fd5a:e::/64"], "metadata": ["--subnet", "169.254.169.0/24"],
-                    "public": ["--subnet", "11.222.33.0/24"]}
+                    "host": ["--subnet", "168.63.129.0/24"],
+                    # Without an address of its own there, or it would be one of this machine's networks.
+                    "public": ["--subnet", "11.222.33.0/24", "--opt", "com.docker.network.bridge.inhibit_ipv4=true"]}
         cls.addClassCleanup(cls.clean, me)
         for net, options in cls.nets.items():
             docker("network", "create", *options, f"{me}-{net}")
         ports = []
-        for number, own in enumerate((cls.PUBLIC, cls.OWN)):
+        for number, own in enumerate((cls.PUBLIC, cls.OWN, cls.NEIGHBOUR)):
             docker("create", "--name", f"{me}-{number}", "--user", "0", "--publish", "80", "--network", f"{me}-private",
                    cls.base, "python3", "-c", SERVER)
             docker("network", "connect", "--ip", own, f"{me}-public", f"{me}-{number}")
             if number == 0:
                 docker("network", "connect", "--ip", "169.254.169.254", f"{me}-metadata", f"{me}-{number}")
+                docker("network", "connect", "--ip", cls.HOST, f"{me}-host", f"{me}-{number}")
             docker("start", f"{me}-{number}")
         server = json.loads(docker("inspect", f"{me}-0"))[0]["NetworkSettings"]
         ports = {p["HostIp"]: int(p["HostPort"]) for p in server["Ports"]["80/tcp"]}
@@ -584,6 +589,8 @@ class Network(Case):
             "a port published on this machine": (4, cls.machine, ports["0.0.0.0"]),
             "a port a program opened on this machine": (4, cls.machine, cls.listener.getsockname()[1]),
             "a public address of this machine": (4, cls.OWN, 80),
+            "a public address on this machine's network": (4, cls.NEIGHBOUR, 80),
+            "the host under the machine": (4, cls.HOST, 80),
             "the router": (4, socket.inet_ntoa(router), 53),
             "a public address": (4, cls.PUBLIC, 80),
         }
@@ -603,13 +610,13 @@ class Network(Case):
     def probe(self, tcp=None):
         return ["python3", "-c", PROBE, json.dumps(tcp or self.tcp), json.dumps(self.udp)]
 
-    # Runs the script with OWN among the machine's addresses, as nothing can give it a public one here.
+    # Runs the script with OWN and NETWORK among the machine's, as nothing can give it public ones here.
     WITH_OWN = f"""
 import importlib.machinery as m, sys
 sys.dont_write_bytecode = True
 rc = m.SourceFileLoader("rc", {str(SCRIPT)!r}).load_module()
 own = rc.machine_addresses
-rc.machine_addresses = lambda: [*own(), {OWN!r}]
+rc.machine_addresses = lambda: [*own(), {OWN!r}, {NETWORK!r}]
 sys.exit(rc.main())"""
 
     def test_only_public_addresses_are_open(self):
@@ -719,6 +726,34 @@ os.execv({shutil.which('docker')!r}, ["docker", *args])\n""")
     def test_the_machines_own_addresses_are_known(self):
         self.assertIn(self.machine, rc.machine_addresses())
         self.assertIn("127.0.0.1", rc.machine_addresses())
+
+    def test_what_the_machine_stands_on_is_known(self):
+        """A machine with a public address: its network, router and name servers are found. The ways of a VPN,
+        half of the internet each or all but the private addresses, are not networks of the machine."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            (tmp / "fib_trie").write_text("""Main:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 0.0.0.0
+        /0 universe UNICAST
+        /1 link UNICAST
+     +-- 11.222.32.0/20 2 0 2
+        |-- 11.222.32.0
+           /20 link UNICAST
+        |-- 11.222.33.44
+           /32 host LOCAL
+        |-- 11.222.47.255
+           /32 link BROADCAST
+     |-- 11.240.0.0
+        /12 link UNICAST
+     |-- 11.250.0.0
+        /16 universe UNICAST
+""")
+            (tmp / "route").write_text("Iface\tDestination\tGateway \tFlags\n"
+                                       "eth0\t00000000\t0120DE0B\t0003\neth0\t0020DE0B\t00000000\t0001\ntun0\t00000000\t00000000\t0001\n")
+            (tmp / "resolv").write_text("# nameserver 8.8.8.8\nsearch lan\nnameserver 127.0.0.53\nnameserver 11.1.2.3\nnameserver fd00::1\n")
+            self.assertEqual(rc.machine_addresses(tmp, (tmp / "resolv", tmp / "not-there")),
+                             ["11.1.2.3", "11.222.32.0/20", "11.222.32.1", "11.222.33.44", "127.0.0.53"])
 
 
 class Reasons(Case):

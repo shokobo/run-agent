@@ -1,0 +1,129 @@
+"""The whole action with the real `prepare`, `renew` and `run-container` on a real Docker. Stand-ins:
+GitHub's runner (tests/action/runner.py), Google and GitHub (tests/prepare), and Claude Code, which does
+what its task says (run-agent-stand-in/)."""
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import textwrap
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "action"), str(HERE.parent / "prepare")]
+import test_run_container as base  # noqa: E402
+from test_action import Case as ActionCase  # noqa: E402
+from test_run_container import docker  # noqa: E402
+
+
+def setUpModule():
+    base.setUpModule()
+
+
+def tearDownModule():
+    base.tearDownModule()
+
+
+class Whole(ActionCase):
+    def setUp(self):
+        super().setUp()
+        w = self.world
+        # The action knows one image. In this copy that one is the stand-in, built on the real one.
+        real = base.rc.Run(None).build(base.rc.BASE)[1]
+        image = w.folder / "images/shokobo-agent"
+        shutil.copytree(HERE / "run-agent-stand-in", image)
+        text = (image / "Dockerfile").read_text()
+        self.assertEqual(text.count("ARG BASE\n"), 1)
+        (image / "Dockerfile").write_text(text.replace("ARG BASE\n", f"ARG BASE={real}\n"))
+        self.environment |= {"PATH": os.environ["PATH"], **{k: v for k, v in os.environ.items() if k.startswith(("DOCKER_", "XDG_"))}}
+
+    def go(self, task, **more):
+        return self.job(task=textwrap.dedent(task), **more)
+
+    def holds_always(self, job):
+        super().holds_always(job)
+        self.assertEqual(self.containers(), [])
+
+    def containers(self):
+        """Those of this test: what they were given is in its folder."""
+        found = [n for n in docker("ps", "--all", "--filter", "label=run-agent", "--format", "{{.Names}}").split()
+                 if str(self.workspace) in docker("inspect", "--format", "{{json .Mounts}}", n, check=False)]
+        return found
+
+    def test_answered(self):
+        w = self.world
+        seen = []
+
+        def upload(job):
+            keep = job.upload
+
+            def then(given):
+                seen.append(self.containers())
+                return keep(given)
+            job.upload = then
+        job = self.go("""
+            echo unique answer; cat /checkout/.agents/config.yml | head -1; env | cut -d= -f1 | sort | tr '\\n' ' '
+            ls /run/agent/keys | tr '\\n' ' '; echo "$CLAUDE_ARGS" | grep -o 'helper:helper'""", prepare_job=upload)
+        self.assertEqual(job.outputs, {"state": "answered", "reason": ""}, self.said)
+        self.assertEqual(seen, [[]], "it is kept after the container is gone")
+        answer = job.artifacts["answer-helper"]["answer.md"].decode()
+        self.assertIn("unique answer\n", answer)
+        self.assertIn("helper:helper", answer)
+        self.assertIn("chat claude gcp_service_account github_app zulip_bot", answer)
+        for name in ("ACTIONS_", "GITHUB_", "AGENT_TASK", "MEMORY"):
+            self.assertNotIn(name, answer)
+        self.assertIn("PRODUCT_CHANNEL", answer)
+        self.assertNotIn("unique answer", self.said + self.shown)
+        self.assertIn(w.git("rev-parse", "main"), self.shown)
+
+    def test_failed(self):
+        # The stand-in's own process, $PPID, says what Claude Code says of a refusal, and ends.
+        refused = """echo '{"type":"result","is_error":true,"api_error_status":%s,"result":"unique words"}' >/proc/$PPID/fd/1; kill -9 $PPID"""
+        for task, reason in (("echo unique words >&2; exit 3", "crash"), ("true", "ended without an answer"),
+                             (refused % 429, "usage limit"), (refused % 401, "no key")):
+            with self.subTest(reason):
+                self.failed(self.go(task), reason)
+                self.assertNotIn("unique words", self.said)
+        self.world.keys["agent-helper-claude"] = b""
+        self.failed(self.go("echo x"), "no key")
+
+    def test_the_time_limit(self):
+        file = self.world.folder / "action/run"
+        file.write_text(file.read_text().replace("+ 60 * int(", "+ 40 * int("))
+        self.failed(self.go("sleep 300", time_limit="1"), "time limit")
+
+    def test_cancelled_while_the_agent_works(self):
+        for task in ("sleep 300", "trap '' INT TERM; while :; do echo ::error::x; done"):
+            with self.subTest(task):
+                job = self.go(task, cancel=lambda at: at == ("in", "run") and any(docker("ps", "--quiet", "--filter", f"name={n}") for n in self.containers()))
+                self.assertEqual((job.outputs, job.conclusion), ({"state": "failed", "reason": "cancelled"}, "cancelled"), self.said)
+
+    def test_in_a_folder_where_nothing_can_be_started(self):
+        """As a runner may mount its folder for keys: noexec. An agent without a login that is renewed, as
+        Docker cannot see a folder that only this test has mounted."""
+        script = f"""mount -t tmpfs -o noexec,nosuid,nodev,mode=700 tmpfs {self.memory} && cd {HERE.parent.parent} && exec "$@" """
+        inner = ["unshare", "--user", "--map-current-user", "--keep-caps", "--mount", "bash", "-c", script, "-"]
+        if subprocess.run([*inner, "true"], capture_output=True).returncode:
+            self.skipTest("this machine lets nobody but root mount a folder")
+        self.world.write_market(agent_json={"identities": {"zulip_bot": {}}})
+        task = "cat /run/agent/plugins/2/skills/backlog/tools/count"
+        code = textwrap.dedent(f"""
+            import pathlib, subprocess, sys
+            sys.path[:0] = [{str(HERE.parent / 'action')!r}]
+            from runner import Job
+            folder = pathlib.Path({str(self.memory)!r})
+            (folder / 'x').write_text('#!/bin/sh\\n'); (folder / 'x').chmod(0o700)
+            try:
+                subprocess.run([str(folder / 'x')]); sys.exit('it is not noexec')
+            except PermissionError:
+                (folder / 'x').unlink()
+            job = Job(pathlib.Path({str(self.world.folder)!r}), pathlib.Path({str(self.workspace)!r}), {self.environment!r},
+                      {{'agent': 'helper', 'task': {task!r}}}, {self.world.job!r}).run()
+            print(job.log.read_text(), file=sys.stderr)
+            print(job.outputs, sorted(job.artifacts), list(folder.iterdir()))""")
+        ran = subprocess.run([*inner, sys.executable, "-B", "-c", code], capture_output=True, text=True, timeout=300)
+        self.assertEqual(ran.stdout, "{'state': 'answered', 'reason': ''} ['answer-helper'] []\n", ran.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

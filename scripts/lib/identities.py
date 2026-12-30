@@ -12,7 +12,7 @@ from common import NAME, NO_KEY, NO_PLUGIN, Stop
 class Run(NamedTuple):
     """What a login can be made from. No entry gets the store: `bring` reads the one key it declares."""
     sign_in: Callable  # the name of an identity -> the login that the store gives for it
-    app: str | None  # the client id of the agent's GitHub app
+    app: str | None  # the client id of the agent's GitHub app, if it has one
     repository: str
     owner: int | None  # the number of the repository's owner
     outside: Path  # the folder that the container never sees
@@ -38,8 +38,8 @@ def nothing(holds):
 
 
 def github_login(run, holds, key):
-    if not run.app or run.owner is None:
-        raise Stop(NO_KEY, "the definition has the identity github_app, so --github-app and --owner-id are needed")
+    if run.owner is None:
+        raise Stop(NO_KEY, "the definition has the identity github_app, so --owner-id is needed")
     file = run.outside / "github-app"
     if key is not None:  # a renewal finds it there
         file.write_bytes(key)

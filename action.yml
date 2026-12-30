@@ -1,0 +1,98 @@
+name: Run agent
+description: Runs one agent in a container of its own, says how the run ended and keeps its answer.
+
+inputs:
+  agent:
+    description: The agent's name in the marketplace.
+    required: true
+  task:
+    description: What it is asked, in plain words. GitHub prints it in the log, so it holds nothing secret.
+    required: true
+  time-limit:
+    description: Minutes, from the start of this action. Keep it at least 5 below the job's timeout-minutes.
+    default: "25"
+
+outputs:
+  state:
+    description: answered or failed.
+    value: ${{ steps.end.outputs.state || 'failed' }}
+  reason:
+    description: Why it failed, as README.md lists them. Empty when it answered.
+    # What the steps before said, or a crash, if the last step was killed before it could say anything.
+    value: >-
+      ${{ steps.end.outputs.reason
+      || steps.end.outputs.state == '' && steps.begin.outputs.reason
+      || steps.end.outputs.state == '' && steps.run.outputs.reason
+      || steps.end.outputs.state == '' && 'crash'
+      || '' }}
+
+# No text from outside stands in a script: each comes as an environment variable. `exec` makes the
+# program the step's own process, the only one that GitHub signals when a run is cancelled. No step starts
+# in the checkout, so that nothing there is taken for a program or a setting. With `timeout-minutes` on
+# the step that uses this action, GitHub ends every step in here when that time is over, and the last one
+# mostly before it can do anything. `action/keeper` removes the keys then, and the outputs do without it.
+runs:
+  using: composite
+  steps:
+    - name: Begin
+      id: begin
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: exec "$GITHUB_ACTION_PATH/action/begin"
+      env:
+        AGENT: ${{ inputs.agent }}
+        AGENT_TASK: ${{ inputs.task }}
+        TIME_LIMIT: ${{ inputs.time-limit }}
+        ACTION_REPOSITORY: ${{ github.action_repository }}
+        ACTION_REF: ${{ github.action_ref }}
+        GITHUB_TOKEN: ${{ github.token }}
+
+    - name: Check out the repository
+      id: checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - name: Run the agent
+      id: run
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: exec "$GITHUB_ACTION_PATH/action/run"
+      env:
+        AGENT: ${{ inputs.agent }}
+        AGENT_TASK: ${{ inputs.task }}
+        TIME_LIMIT: ${{ inputs.time-limit }}
+        BEGAN: ${{ steps.begin.outputs.began }}
+        MEMORY: ${{ steps.begin.outputs.memory }}
+        GITHUB_TOKEN: ${{ github.token }}
+
+    - name: Keep the answer
+      id: keep
+      if: steps.run.outputs.result == 'github_workflow_artifact'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: answer-${{ steps.begin.outputs.agent }}
+        path: ${{ steps.begin.outputs.memory }}/answer/answer.md
+        if-no-files-found: error
+
+    - name: Clean up and say how it ended
+      id: end
+      if: always()
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      # Signals are ignored: a step that has begun has 10 seconds left when they come.
+      run: |
+        trap '' INT TERM HUP
+        exec "$GITHUB_ACTION_PATH/action/end"
+      env:  # nothing here can be so large that the step does not start
+        AGENT: ${{ steps.begin.outputs.agent }}
+        MEMORY: ${{ steps.begin.outputs.memory }}
+        ACTION: ${{ steps.begin.outputs.action }}
+        MARKETPLACE: ${{ steps.run.outputs.marketplace }}
+        REASON: ${{ steps.begin.outputs.reason || steps.run.outputs.reason }}
+        DETAIL: ${{ steps.begin.outputs.detail || steps.run.outputs.detail }}
+        RESULT: ${{ steps.run.outputs.result }}
+        CHECKED_OUT: ${{ steps.checkout.outcome }}
+        KEPT: ${{ steps.keep.outcome }}
+        ARTIFACT: ${{ steps.keep.outputs.artifact-id }}
+        JOB: ${{ job.status }}
