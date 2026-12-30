@@ -4,6 +4,7 @@ It reads no key."""
 import os
 import re
 import secrets
+import select
 import subprocess
 import sys
 import time
@@ -45,6 +46,18 @@ def memory():
     return Path(folder) / f"run-agent-{secrets.token_hex(8)}"
 
 
+def watched(folder):
+    """Starts what removes the keys however the next step ends, and all of it when the job is over. It is the
+    only one that can when GitHub kills the steps, so without it nothing goes on to where keys are read."""
+    keeper = subprocess.Popen([str(Path(__file__).resolve().parent / "keeper"), str(folder), str(os.getppid())],
+                              # Without GitHub's mark in its environment, so that the runner does not end it with the job.
+                              env={"PATH": os.environ.get("PATH", os.defpath)}, start_new_session=True,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if not select.select([keeper.stdout], [], [], 30)[0] or keeper.stdout.read(1) != b"+":
+        keeper.kill()
+        raise Failed(CRASH, "what removes the keys after a run does not start on this runner. No key was read")
+
+
 def begin():
     output(began=time.monotonic(), action=commit(os.environ["ACTION_REPOSITORY"], os.environ["ACTION_REF"], os.environ["GITHUB_TOKEN"]))
     if not is_agent(os.environ["AGENT"]):
@@ -58,15 +71,10 @@ def begin():
     output(memory=folder)  # first, so that the last step knows of it whenever this one is ended
     try:
         folder.mkdir(mode=0o700)
-        # It removes the keys however the next step ends, and all of it when the job is over. It is the only
-        # one that can when GitHub kills the steps. Without GitHub's mark in its environment, the runner
-        # does not end it with the job.
-        subprocess.Popen([str(Path(__file__).resolve().parent / "keeper"), str(folder), str(os.getppid())],
-                         env={"PATH": os.environ.get("PATH", os.defpath)}, start_new_session=True,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         (folder / "answer").mkdir()
     except OSError as e:
         raise Failed(CRASH, f"the folder in memory cannot be made: {e.strerror}") from None
+    watched(folder)
 
 
 if __name__ == "__main__":

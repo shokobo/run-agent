@@ -728,8 +728,8 @@ os.execv({shutil.which('docker')!r}, ["docker", *args])\n""")
         self.assertIn("127.0.0.1", rc.machine_addresses())
 
     def test_what_the_machine_stands_on_is_known(self):
-        """A machine with a public address: its network, router and name servers are found, and a VPN that
-        takes half of the internet closes only its router."""
+        """A machine with a public address: its network, router and name servers are found. The ways of a VPN,
+        half of the internet each or all but the private addresses, are not networks of the machine."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
             (tmp / "fib_trie").write_text("""Main:
@@ -744,6 +744,8 @@ os.execv({shutil.which('docker')!r}, ["docker", *args])\n""")
            /32 host LOCAL
         |-- 11.222.47.255
            /32 link BROADCAST
+     |-- 11.240.0.0
+        /12 link UNICAST
      |-- 11.250.0.0
         /16 universe UNICAST
 """)

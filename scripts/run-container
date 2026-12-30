@@ -5,6 +5,7 @@ import collections
 import contextlib
 import ctypes
 import io
+import ipaddress
 import json
 import os
 import pathlib
@@ -477,9 +478,11 @@ def machine_addresses(proc="/proc/net", resolvers=("/etc/resolv.conf", "/run/sys
     own = re.findall(r"\|-- ([0-9.]+)\n\s+/32 host LOCAL", trie)
     if not own:
         raise Failed(CRASH, "this machine's own addresses cannot be read, so they cannot be closed")
-    # A wider one is no network but the way to all others, such as a VPN's two halves of the internet.
+    # One without an address of this machine in it, or a wider one, is no network it is on but a way to others,
+    # such as a VPN's: half of the internet, or all but the private addresses in some 30 parts.
     networks = {f"{address}/{bits}" for address, lines in re.findall(r"\|-- ([0-9.]+)\n((?:\s+/\d+ .*\n?)+)", trie)
-                for bits in re.findall(r"/(\d+) link UNICAST", lines) if int(bits) >= 8}
+                for bits in re.findall(r"/(\d+) link UNICAST", lines) if int(bits) >= 8
+                and any(ipaddress.ip_address(a) in ipaddress.ip_network(f"{address}/{bits}") for a in own)}
     routers = [socket.inet_ntoa(int(line.split()[2], 16).to_bytes(4, "little"))
                for line in (proc / "route").read_text().splitlines()[1:] if line.strip()]
     servers = [found for file in map(pathlib.Path, resolvers) if file.is_file()

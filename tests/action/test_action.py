@@ -359,8 +359,8 @@ class Cancelled(Shell):
 class StepsOwnTime(Shell):
     """`timeout-minutes` on the step that uses the action. GitHub then ends every step in it, also the last."""
 
-    def late(self, folders=1, **settings):
-        """The outputs. GitHub's program is another process here, so that it can end."""
+    def github(self, **settings):
+        """GitHub's program, as another process here, so that it can end."""
         code = f"""
 import json, pathlib, sys
 sys.path[:0] = [{str(HERE)!r}]
@@ -371,7 +371,11 @@ vars(job).update({settings!r})
 job.run()
 print(json.dumps([job.outputs, job.conclusion]), flush=True)
 sys.stdin.read()"""
-        job = subprocess.Popen([sys.executable, "-B", "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        return subprocess.Popen([sys.executable, "-B", "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def late(self, folders=1, **settings):
+        """The outputs."""
+        job = self.github(**settings)
         try:
             outputs, conclusion = json.loads(job.stdout.readline())
             self.soon(lambda: [p for p in self.memory.rglob("*") if p.name in ("container", "outside")], "keys are left")
@@ -384,11 +388,37 @@ sys.stdin.read()"""
         self.assertEqual((outputs["state"], conclusion), ("failed", "failure"))
         return outputs["reason"]
 
-    def soon(self, left, what):
-        until = time.monotonic() + 5
+    def soon(self, left, what, seconds=5):
+        until = time.monotonic() + seconds
         while now := left():
             self.assertLess(time.monotonic(), until, f"{what}: {now}")
             time.sleep(0.02)
+
+    def test_githubs_program_alone_is_killed(self):
+        """The agent ends with it, and is told so that it can clean up."""
+        w = self.world
+        self.how(f"trap 'touch {w.folder}/told; kill %1; exit 143' TERM; touch {w.folder}/works; sleep 60 & wait")
+        with self.github() as job:
+            self.soon(lambda: not (w.folder / "works").exists(), "the agent did not start", 30)
+            job.kill()
+        self.soon(lambda: list(self.memory.iterdir()), "something is left")
+        self.nothing_runs()
+        self.assertTrue((w.folder / "told").exists())
+
+    def test_the_keeper_looks_only_into_its_own_folder(self):
+        """In /dev/shm another user can put something in its place, once it is gone."""
+        mine, folder = self.world.folder / "mine", self.memory / "run-agent-0123456789abcdef"
+        (mine / "container").mkdir(parents=True)
+        folder.mkdir()
+        keeper = subprocess.Popen([self.world.folder / "action/keeper", folder, str(os.getpid())], stdout=subprocess.PIPE)
+        self.addCleanup(keeper.stdout.close)
+        self.assertEqual(keeper.stdout.read(1), b"+")
+        folder.rename(self.memory / "own")
+        folder.symlink_to(mine)
+        time.sleep(0.5)  # it looks every 0.1
+        (self.memory / "own").rmdir()
+        self.assertEqual(keeper.wait(5), 0)
+        self.assertTrue((mine / "container").exists())
 
     def test_it_is_over_while_the_agent_works(self):
         self.how("trap 'kill %1; exit 143' TERM; sleep 60 & wait")
@@ -521,6 +551,11 @@ class InMemory(Shell):
                 job = self.job(environment={"AGENT_JOB_DIR": str(folder)})
                 self.failed(job, "crash", says)
                 self.assertEqual((job.ran, list(disk.iterdir())), (["begin", "end"], []))
+        self.assertEqual({p for _, p, _ in self.world.requests}, {"/repos/shokobo/run-agent/commits/v1"})
+
+    def test_no_key_is_read_unless_the_keeper_watches(self):
+        (self.world.folder / "action/keeper").write_text("#!/bin/sh\nexit 1\n")
+        self.failed(self.job(), "crash", "No key was read")
         self.assertEqual({p for _, p, _ in self.world.requests}, {"/repos/shokobo/run-agent/commits/v1"})
 
     def test_without_a_name_it_is_dev_shm(self):

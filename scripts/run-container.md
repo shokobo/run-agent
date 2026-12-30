@@ -94,7 +94,7 @@ flowchart LR
    Nothing else is: not a password without a digit under another name, for example, or as one of two bare lines.
 4. **The network is closed before the agent's container is made.** A second container holds the network and refuses the rest in one step or not at all. The agent reaches names, through Docker's resolver, and public IPv4 addresses. It does not reach:
    - any address that is not public, so also no provider's metadata address, and nothing over IPv6;
-   - this machine, at any of its addresses, and what it stands on, also where those addresses are public: the networks it is directly on, its routers and its name servers;
+   - this machine, at any of its addresses, and what it stands on, also where those addresses are public: the networks that it has an address in, its routers and its name servers;
    - `168.63.129.16`, which looks public and is the host under a machine at Azure, so under GitHub's own runners.
 
    What a provider offers at an ordinary public address is as open as the rest of the internet. Nothing from outside can open a port of the agent.
