@@ -214,7 +214,7 @@ settings:
                 self.wfile.write(json.dumps(answer if status < 300 else {"message": f"no: {login} {body.decode()}"}).encode())
                 return None
 
-            do_GET = do_POST = do_DELETE = do
+            do_GET = do_POST = do_PATCH = do_DELETE = do
 
             def marketplace(self, url, body):
                 if world.market_hangs:

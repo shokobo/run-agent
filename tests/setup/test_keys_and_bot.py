@@ -14,7 +14,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve
 from common import Refused, whole  # noqa: E402
 from github_site import Site  # noqa: E402
 from standins import PROVIDER, mark  # noqa: E402
-from test_setup import INSTALL, Case  # noqa: E402
+from test_setup import INSTALL, RUNS, Case  # noqa: E402
 
 APP, CLAUDE, BOT = "agent-helper-github-app", "agent-helper-claude", "agent-helper-zulip"
 BACK = "Reading all of it back:"
@@ -43,8 +43,8 @@ class Whole(Case):
 
     def right(self, ran):
         self.assertEqual(ran.code, 0, ran.text)
-        self.assertNotRegex(ran.text.split(BACK)[-1], r"\n(DIFFERS|MISSING|NOT READ) ")
-        self.assertIn("helper does not run yet: its test run and its schedule are not part of this command yet.", ran.text)
+        self.assertNotRegex(re.split(f"{BACK}|The state now:", ran.text)[-1], r"\n(DIFFERS|MISSING|NOT READ) ")
+        self.assertIn(RUNS, ran.text)
         self.clean(ran)
 
     def clean(self, ran):
@@ -72,7 +72,7 @@ class TheWholeJourney(Whole):
         for text in ("On GitHub:\nMISSING ", f"MISSING   the key {APP}\n            nothing is stored yet as {APP}", f"ok        the key {CLAUDE} is stored, enabled and not empty",
                      "On Zulip:\nok        the Zulip bot's key works at https://127.0.0.1:", 'ok        the bot is subscribed to "helpers" (PRODUCT_ZULIP_AGENTS_CHANNEL)',
                      "to make the app example-helper (2 clicks), and to install it on example/product (1 click)", f"stored in Google's project example-agents, as the newest version of {APP}. Its older versions stay",
-                     "Yours: 3 clicks on GitHub, which may ask for your passkey or password first."):
+                     "Yours: 3 clicks on GitHub, which may ask for your passkey or password first, and one answer, which you type."):
             self.assertIn(text, first)
         self.assertLess(last.index("Install the app on"), last.index(f"The app's key is stored in Google's project example-agents, as the newest version of {APP}."))
         self.assertEqual(self.google.versions(APP), [("enabled", site.key.read_bytes())])
@@ -88,7 +88,7 @@ class TheWholeJourney(Whole):
             self.assertEqual({a for args in self.google.calls() for a in args[:3]}, {"config", "list", "--format=json(core.account,auth)", "iam", "service-accounts",
                                                                                     "describe", "secrets", "versions", "access"})
 
-    def test_the_key_of_another_app_is_replaced_and_stays_as_an_older_version(self):
+    def test_the_key_of_another_app_is_replaced_and_destroyed_after_the_test(self):
         self.finished()
         other = mark("another-app").encode()
         self.google.marked.append(other.decode())
@@ -100,7 +100,7 @@ class TheWholeJourney(Whole):
         self.assertIn("Yours: nothing more than Enter.", ran.text)
         self.assertIn("It takes the place of the key that is there now. If that place is not example/product's, press Ctrl-C.", ran.text)
         key = self.site.key.read_bytes()
-        self.assertEqual(self.google.versions(APP), [("enabled", key), ("enabled", other), ("enabled", key)])
+        self.assertEqual(self.google.versions(APP), [("enabled", key), ("destroyed", b""), ("enabled", key)])
 
     def test_a_newest_version_that_is_switched_off_is_replaced(self):
         for state in ("disabled", "destroyed"):
@@ -108,8 +108,13 @@ class TheWholeJourney(Whole):
             self.finished()
             self.google.put(APP, b"x", state)
             self.check(f"the newest version of {APP}, 2, is {state}")
-            self.right(self.site.setup())
-            self.assertEqual(self.google.versions(APP)[2], ("enabled", self.site.key.read_bytes()))
+            ran = self.site.setup()
+            if state == "disabled":  # nobody can say what it holds, so it is the person who destroys it
+                self.not_ready(ran, "One thing is left: a replaced key.", f"gcloud secrets versions destroy 2 --secret={APP}")
+            else:
+                self.right(ran)
+            self.assertEqual([s for s, _ in self.google.versions(APP)], ["enabled", state, "enabled"])
+            self.assertEqual(self.google.versions(APP)[2][1], self.site.key.read_bytes())
 
     def test_a_store_that_shows_the_new_version_late(self):
         self.finished()
@@ -125,11 +130,12 @@ class TheWholeJourney(Whole):
                 site = self.new_site()
                 site.agent_json |= {"identities": identities, "secrets": secrets}
                 site.write_market()
+                site.actions.runs_every_day()
                 ran = site.setup(enter=0)
                 self.right(ran)
                 self.assertEqual("On Zulip:" in ran.text, "zulip_bot" in identities)
                 calls = self.google.calls()
-                self.assertEqual([a[3] for a in calls if a[2] == "list"], [f"agent-helper-{k}" for k in keys])
+                self.assertEqual([a[3] for a in calls if a[2] == "list"], [f"agent-helper-{k}" for k in keys] * 2)  # again for when it was made
                 self.assertEqual([a[3].split("@")[0] for a in calls if a[0] == "iam"], ["agent-helper", "agent-helper-run"][:1 + ("gcp_service_account" in identities)])
                 self.assertNotIn("Look yourself", ran.text)
 
@@ -396,7 +402,8 @@ class NoAnswerIsNeverRight(Whole):
             with self.subTest(form=form):
                 self.google.set(fails={form: "INTERNAL: something"})
                 ran = self.check(f"NOT READ  {line}", "gcloud gave no usable answer")
-                self.assertEqual(ran.text.count("\nNOT READ "), 1)
+                # Without the time at which each key was made nobody knows whether the last run counts.
+                self.assertEqual(ran.text.count("\nNOT READ "), 2 if "list" in form else 1)
 
     def test_a_key_that_could_not_be_read_is_not_written_over(self):
         self.finished()
@@ -441,7 +448,7 @@ class NoKeyLeavesItsPlace(Whole):
                     self.assertIn([v for _, v in self.google.versions(APP)][2:], ([], [key]))
                     self.google.set(slow="")
                     self.right(site.setup())
-                    self.assertEqual([v for _, v in self.google.versions(APP)], [key, b"another key", key])
+                    self.assertEqual([v for _, v in self.google.versions(APP)], [key, b"", key])
 
     def test_a_stop_between_the_app_and_the_store(self):
         site = self.site

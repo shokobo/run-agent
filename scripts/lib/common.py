@@ -1,4 +1,5 @@
 """What the scripts share: how a run stops, names, calls to an API, and how a key is passed on."""
+import calendar
 import contextlib
 import json
 import os
@@ -56,6 +57,15 @@ def refusal(what, status, until):
     if until:
         limit = f": too many calls. The limit ends at {time.strftime('%H:%M', time.localtime(until))}, in {max(1, round((until - time.time()) / 60))} min"
     return Refused(f"{what}: refused with status {status}{limit}", status, until)
+
+
+def moment(text, what):
+    """A point in time as GitHub and Google write it, 2026-01-31T12:00:00.5Z, in seconds."""
+    m = re.fullmatch(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]{1,9})?(?:Z|\+00:00)", text) if isinstance(text, str) else None
+    try:
+        return calendar.timegm(time.strptime(m[1], "%Y-%m-%dT%H:%M:%S")) + float(m[2] or 0)
+    except (TypeError, ValueError):
+        raise Refused(f"{what}: no usable answer") from None
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

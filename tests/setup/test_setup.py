@@ -21,7 +21,18 @@ from github_site import FULL, ORG, ORG_ID, OWNER_ID, RIGHTS, Site, account, answ
 APPS = f"https://github.com/organizations/{ORG}/settings/apps/example-helper"
 INSTALL = "https://github.com/apps/example-helper/installations/new/permissions?suggested_target_id=4242&repository_ids[]=5150"
 PLACE = "https://github.com/settings/installations/77"
-LINES = 11  # one for each thing that is read back: seven of GitHub, the accounts, three keys
+LINES = 15  # one for each thing that is read back: seven of GitHub, the accounts, three keys, the replaced ones, the workflow, the last run, the schedule
+CHANGES = ("POST", "/gh/repos/example/product/actions/workflows/agent-helper.yml/dispatches"), ("POST", "/gh/repos/example/product/actions/variables"), \
+    ("PATCH", "/gh/repos/example/product/actions/variables/AGENTS_ON")
+
+
+RUNS = ("All of this is right. Nothing is left to do with this command.\n"
+        "helper runs every day, at 12:40 UTC: https://github.com/example/product/actions/workflows/agent-helper.yml\n")
+
+
+def oks(text):
+    """The lines that say ok, each once: some are asked again after the test."""
+    return set(re.findall(r"^ok  .*$", text, re.M))
 
 
 class Case(unittest.TestCase):
@@ -35,8 +46,8 @@ class Case(unittest.TestCase):
     def ready(self, ran, opened=None):
         self.assertEqual(ran.code, 0, ran.text)
         last = ran.text.split("Reading all of it back:")[-1]
-        self.assertEqual((last.count("\nok  "), "DIFFERS" in last, "NOT READ" in last), (LINES, False, False), ran.text)
-        self.assertIn("All of this is right. Nothing is left to do with this command.\nhelper does not run yet: its test run and its schedule are not part", ran.text)
+        self.assertEqual((len(oks(last)), "DIFFERS" in last, "NOT READ" in last), (LINES, False, False), ran.text)
+        self.assertIn(RUNS, ran.text)
         self.assertIn("webhook", ran.text)
         self.clean(ran)
         if opened is not None:
@@ -66,7 +77,7 @@ class Case(unittest.TestCase):
             for place in ("arguments", "addresses"):
                 self.assertNotIn(value.encode(), places[place], f"another user could see the way to the code: {place}")
         self.assertEqual(site.github_logins, {}, "a login is still alive")
-        self.assertEqual({m for m, path, _ in site.requests if path.startswith("/gh/")} - {"GET"}, set())
+        self.assertLessEqual({(m, path) for m, path, _ in site.requests if path.startswith("/gh/") and m != "GET"}, set(CHANGES), "more was changed with gh than the two things")
 
 
 class TheJourney(Case):
@@ -83,7 +94,7 @@ class TheJourney(Case):
             "description": "An agent. It works only in the repositories where its owner installed it. Made for the repository with the number 5150.",
             "hook_attributes": {"url": "https://github.com/shokobo", "active": False}})
         self.assertRegex(site.manifest["redirect_url"], r"^http://127\.0\.0\.1:\d+/created$")
-        self.assertEqual(self.files(), [".config/example-agents/helper/app.json", ".config/example-agents/helper/app.pem"])
+        self.assertEqual(self.files(), [".config/example-agents/helper/app.json", ".config/example-agents/helper/app.pem", ".config/example-agents/helper/test.json"])
         self.assertEqual(site.key.read_bytes(), site.app_file.read_bytes())
         self.assertEqual([p.stat().st_mode & 0o777 for p in (site.key, site.key.parent, site.key.parent.parent)], [0o600, 0o700, 0o700])
         self.assertEqual(len(site.ended), 3)
@@ -115,7 +126,7 @@ class TheJourney(Case):
         site = self.site
         site.key = site.home / "elsewhere/example-agents/helper/app.pem"
         self.ready(site.setup(environment={"XDG_CONFIG_HOME": str(site.home / "elsewhere")}))
-        self.assertEqual(self.files(), ["elsewhere/example-agents/helper/app.json", "elsewhere/example-agents/helper/app.pem"])
+        self.assertEqual(self.files(), ["elsewhere/example-agents/helper/app.json", "elsewhere/example-agents/helper/app.pem", "elsewhere/example-agents/helper/test.json"])
 
     def test_a_new_app_that_takes_a_moment_to_show(self):
         self.site.lag = 3
@@ -138,6 +149,7 @@ class TheJourney(Case):
         site.agent_json["identities"] = {"gcp_service_account": {}}
         site.write_market()
         site.google.set(accounts={"agent-helper": False, "agent-helper-run": False})
+        site.actions.runs_every_day()
         ran = site.setup(enter=False)
         self.assertEqual((ran.code, ran.opened, self.files()), (0, [], []), ran.text)
         self.assertIn("no github_app, so there is nothing to make", ran.text)
@@ -468,9 +480,10 @@ class GitHubsLimits(Case):
                 self.not_ready(ran, f"too many calls. The limit ends at {when}, in 12 min", "Next: Run the same command again after ", opened=None)
                 self.assertEqual(ran.opened[1:], [INSTALL])
                 last = ran.text.split("Reading all of it back:")[1]
-                self.assertEqual((last.count("\nok  "), last.count("\nNOT READ ")), (LINES - 1, 1), ran.text)
+                self.assertEqual((last.count("\nok  "), last.count("\nNOT READ ")), (LINES - 3, 1), ran.text)
+                self.assertEqual(site.actions.starts, [], "tested, though not all is right")
                 site.fails.clear()
-                self.ready(site.setup(enter=False), opened=[])
+                self.ready(site.setup(), opened=[])
 
     def test_the_install_page_is_opened_all_the_same_in_a_later_run(self):
         site = self.site

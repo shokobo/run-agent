@@ -9,10 +9,12 @@ For the person who sets an agent up, with the login that their `gcloud` keeps:
 
   gcp person login                opens Google's sign-in
   gcp person place [IDENTITY]     whether the agent's accounts are there
-  gcp person read NAME            prints the newest version of the key NAME
+  gcp person read NAME [VERSION]  prints that version of the key NAME, or the newest
+  gcp person versions NAME        prints a line for each version, the newest first: number, state, when it was made
+  gcp person destroy NAME VERSION  destroys that version, which is never the newest
   gcp person add NAME             stores the key on the standard input as the newest version
   gcp person where                prints where the keys are kept, for the person to check
-  gcp person line NAME            prints the command that stores the key from a file
+  gcp person line NAME [VERSION]  prints the command that stores the key from a file, or destroys that version
   gcp person copy NAME            prints the command that writes the newest version to a file
 
 From the environment: STORE_AGENT; STORE_SETTINGS, the fields of `store` in the product's file, as JSON;
@@ -35,7 +37,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 import dumps  # noqa: E402
 import programs  # noqa: E402
-from common import LIFETIME, NAME, NO_PLACE, NO_RIGHT, SIGN_IN, UNUSABLE, Refused, call, text_of, whole  # noqa: E402
+from common import LIFETIME, NAME, NO_PLACE, NO_RIGHT, SIGN_IN, UNUSABLE, Refused, call, moment, text_of, whole  # noqa: E402
 
 STS = "https://sts.googleapis.com/v1/token"
 ACCOUNTS = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts"
@@ -175,18 +177,33 @@ def person():
     return account
 
 
+def versions(name, at, *limit):
+    """[(number, state, when it was made)], the newest first. That is the one that a run gets."""
+    what, found = f"key {name}", []
+    for line in gcloud(what, "secrets", "versions", "list", name, "--project", at.project, "--sort-by=~createTime", *limit,
+                       "--format=value(name.basename(),state,createTime)", role=USE_KEYS, at=at).decode("utf-8", "replace").splitlines():
+        row = line.split()
+        if not row:
+            continue
+        if len(row) != 3 or not re.fullmatch("[0-9]{1,18}", row[0]) or row[1].lower() not in ("enabled", "disabled", "destroyed"):
+            raise Refused(f"{what}: gcloud gave no usable answer")
+        moment(row[2], what)  # Refused, if it is no point in time
+        found.append((row[0], row[1].lower(), row[2]))
+    return found
+
+
 def newest(name, at):
-    """The newest version, which is the one that a run gets."""
-    what = f"key {name}"
-    row = gcloud(what, "secrets", "versions", "list", name, "--project", at.project, "--sort-by=~createTime", "--limit=1",
-                 "--format=value(name.basename(),state)", role=USE_KEYS, at=at).decode("utf-8", "replace").split()
-    if not row:
+    rows = versions(name, at, "--limit=1")
+    if not rows:
         raise Ended(UNUSABLE, f"nothing is stored yet as {name}")
-    if len(row) != 2 or not re.fullmatch("[0-9]{1,18}", row[0]) or row[1].lower() not in ("enabled", "disabled", "destroyed"):
-        raise Refused(f"{what}: gcloud gave no usable answer")
-    version, state = row[0], row[1].lower()
+    version, state, _ = rows[0]
     if state != "enabled":
         raise Ended(UNUSABLE, f"the newest version of {name}, {version}, is {state}")
+    return version
+
+
+def read_version(name, version, at):
+    what = f"key {name}"
     # As base64, which gcloud says is the way to get the exact bytes.
     data = gcloud(what, "secrets", "versions", "access", version, "--secret", name, "--project", at.project, "--format=get(payload.data)",
                   role=USE_KEYS, at=at)
@@ -194,8 +211,6 @@ def newest(name, at):
         value = base64.b64decode(data.strip().translate(bytes.maketrans(b"-_", b"+/")), validate=True)
     except ValueError:
         raise Refused(f"{what}: gcloud gave no usable answer") from None
-    if not value.strip():
-        raise Ended(UNUSABLE, f"the newest version of {name}, {version}, is empty")
     return value
 
 
@@ -224,7 +239,20 @@ def for_person(agent, project, args):
         place([f"agent-{agent}", f"agent-{agent}-run"][:len(args)], Place(project, person()))
     elif args == ["where"]:
         print(f"Google's project {project}")
-    elif len(args) == 2 and args[0] in ("read", "add", "line", "copy") and NAME.fullmatch(args[1]):
+    elif len(args) == 3 and args[0] in ("read", "line", "destroy") and NAME.fullmatch(args[1]) and re.fullmatch("[1-9][0-9]{0,17}", args[2]):
+        name, version = args[1:]
+        destroy = ["secrets", "versions", "destroy", version, f"--secret={name}", "--project", project]
+        if args[0] == "line":
+            print("gcloud", *destroy)
+            return
+        at = Place(project, person())
+        if args[0] == "read":
+            sys.stdout.buffer.write(read_version(name, version, at))
+        elif int(version) >= int(versions(name, at, "--limit=1")[0][0]):  # whatever the caller thinks
+            raise Refused(f"version {version} of {name} is the newest, which a run gets. It is not destroyed")
+        else:
+            gcloud(f"version {version} of {name}", *destroy, "--quiet", role=USE_KEYS, at=at)
+    elif len(args) == 2 and args[0] in ("read", "versions", "add", "line", "copy") and NAME.fullmatch(args[1]):
         name = args[1]
         store = ["secrets", "versions", "add", name, "--project", project]
         if args[0] == "line":
@@ -235,7 +263,15 @@ def for_person(agent, project, args):
             return
         at = Place(project, person())
         if args[0] == "read":
-            sys.stdout.buffer.write(newest(name, at))
+            version = newest(name, at)
+            value = read_version(name, version, at)
+            if not value.strip():
+                raise Ended(UNUSABLE, f"the newest version of {name}, {version}, is empty")
+            sys.stdout.buffer.write(value)
+            return
+        if args[0] == "versions":
+            for row in versions(name, at):
+                print(*row)
             return
         key = sys.stdin.buffer.read()
         if not key.strip():
@@ -243,7 +279,7 @@ def for_person(agent, project, args):
         with whole(key) as end:
             gcloud(f"key {name}", *store, "--data-file=-", "--quiet", role=USE_KEYS, at=at, stdin=end)
     else:
-        raise Refused("for a person this store knows login, place, place gcp_service_account, where, read NAME, add NAME, line NAME and copy NAME")
+        raise Refused("for a person this store knows login, place, place gcp_service_account, where, read NAME [VERSION], versions NAME, add NAME, line NAME [VERSION], destroy NAME VERSION and copy NAME")
 
 
 def main(args):

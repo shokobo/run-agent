@@ -4,7 +4,7 @@ A GitHub action that starts one agent in a container, and the images it runs in.
 
 `main` changes only when the owner approves a pull request. Issues are switched off, and pull requests are open to collaborators only.
 
-**State:** the action runs an agent. `scripts/agent setup` makes an agent's GitHub app, stores its key, and checks the agent's other keys and its bot on Zulip. It does not yet test the agent or start its schedule. There is one image and one kind of result, and no version tag yet: name a commit.
+**State:** the action runs an agent. `scripts/agent setup` makes an agent's GitHub app, stores its key, checks the agent's other keys and its bot on Zulip, tests the agent once, and turns its schedule on if you say so. There is one image and one kind of result, and no version tag yet: name a commit.
 
 ## Running an agent
 
@@ -16,6 +16,7 @@ on:
 permissions: { contents: read, id-token: write }
 jobs:
   helper:
+    if: github.event_name != 'schedule' || contains(fromJSON(vars.AGENTS_ON || '[]'), 'helper')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -23,7 +24,7 @@ jobs:
         with: { agent: helper, task: "${{ inputs.task || 'Daily check' }}" }
 ```
 
-That is the whole workflow. The action checks out the repository itself, over what is in the job's workspace, and leaves no login in it. It reads [`.agents/config.yml`](#the-products-file-agentsconfigyml) there, [prepares the run](#preparing-a-run), and [runs the agent in a container](scripts/run-container.md).
+That is the whole workflow, `.github/workflows/agent-helper.yml` on `main`. The action checks out the repository itself, over what is in the job's workspace, and leaves no login in it. It reads [`.agents/config.yml`](#the-products-file-agentsconfigyml) there, [prepares the run](#preparing-a-run), and [runs the agent in a container](scripts/run-container.md).
 
 | Input | |
 |---|---|
@@ -32,6 +33,10 @@ That is the whole workflow. The action checks out the repository itself, over wh
 | `time-limit` | Minutes for the whole action, from its start to the agent's end, building the image included. `25` unless given, `9999` at most |
 
 **Keep `time-limit` at least 5 minutes below the job's `timeout-minutes`.** When it is over, the action ends the agent, cleans up and says "time limit". When the job's own time is over first, GitHub cancels the job, and all that can be said is "cancelled". The 5 minutes are for keeping the answer and cleaning up. The action cannot see the job's number, so change both together.
+
+### The schedule
+
+The line with `if:` keeps the schedule off until the repository variable `AGENTS_ON` names the agent. It is a JSON list of the agents whose schedule is on, such as `["helper", "writer"]`. Without the variable, or with an empty one, none is. A run by hand always passes. [`scripts/agent setup`](#setting-an-agent-up) needs that line, and the file's name, `agent-<agent>.yml`. It adds the agent to the list after a test that passed. To switch a schedule off, take the name out of the list: Settings > Secrets and variables > Actions > Variables.
 
 ### How it ended
 
@@ -204,10 +209,12 @@ Both logins last an hour, and are asked for again while the agent works. `login`
 |---|---|
 | `person login` | Has the person sign in, in their terminal |
 | `person place [<identity>]` | Finds out whether the accounts are there that the agent signs in with, for `login` and for `login <identity>` |
-| `person read <name>` | Prints the newest version of the key, which is the one that a run gets, and nothing else |
+| `person read <name> [<version>]` | Prints the newest version of the key, which is the one that a run gets, or the version with that number, and nothing else |
+| `person versions <name>` | Prints a line for each version, the newest first: its number, `enabled`, `disabled` or `destroyed`, and when it was made, such as `2026-01-31T12:00:00.5Z`, with a space between them. A later version has a higher number |
+| `person destroy <name> <version>` | Destroys that version for good. It refuses the newest |
 | `person add <name>` | Stores what is on the standard input, byte for byte, as the newest version. Older versions stay |
 | `person where` | Prints in a few words where the keys are kept, such as the project. The person sees it before anything is stored |
-| `person line <name>` | Prints the command with which a person stores the key from a file, called `FILE` in it |
+| `person line <name> [<version>]` | Prints the command with which a person stores the key from a file, called `FILE` in it, or destroys that version |
 | `person copy <name>` | Prints the command that writes the newest version of the key, byte for byte, to `FILE` |
 
 `login`, `where`, `line` and `copy` need no login. The others refuse one that is not a person's. When a call fails, its exit code says how. One line on the error output says why, and a second, if there is one, what the person can do about it:
@@ -224,14 +231,14 @@ An answer that it does not understand is a 1, never a 0. It puts no key in an ar
 
 ## Setting an agent up
 
-`scripts/agent setup` makes the agent's own GitHub app with you, one click after the other, and stores the app's key. Then it asks GitHub, the store of keys and Zulip whether all is what the agent's definition says. You need Python 3.10 or later, git, openssl, a browser on the same machine, and `gh` signed in as you, the owner of the product's repository and of the organization `shokobo`. For keys in Google you need `gcloud`; if it is not signed in as you, the command opens Google's sign-in. The product's own set-up of the store has to be applied first: it makes the agent's accounts and a place for each key. Run the command in a terminal, from a fresh copy:
+`scripts/agent setup` makes the agent's own GitHub app with you, one click after the other, and stores the app's key. Then it asks GitHub, the store of keys and Zulip whether all is what the agent's definition says. When all is, it tests the agent once, shows you its answer, and asks whether to turn its schedule on. You need Python 3.10 or later, git, openssl, a browser on the same machine, and `gh` signed in as you, the owner of the product's repository and of the organization `shokobo`. For keys in Google you need `gcloud`; if it is not signed in as you, the command opens Google's sign-in. The product's own set-up of the store has to be applied first: it makes the agent's accounts and a place for each key. The [agent's workflow](#running-an-agent) has to be on `main`. Run the command in a terminal, from a fresh copy:
 
 ```sh
 d=$(mktemp -d) && gh api repos/shokobo/run-agent/tarball/main | tar -xz -C "$d" --strip-components=1
 "$d"/scripts/agent setup helper --repository example/product
 ```
 
-It reads `.agents/config.yml` from the product's `main`, and the definition from the marketplace at the version named there. Then it prints one list of all that the agent needs, "ok" or what is wrong, and says what it will do, where it will store the app's key, and what of it is yours. After you press Enter it opens a page for each step:
+It reads `.agents/config.yml` from the product's `main`, and the definition from the marketplace at the version named there. Then it prints one list of all that the agent needs, "ok" or what is wrong, and says what it will do, where it will store the app's key, how long the test can take, and what of it is yours. After you press Enter it opens a page for each step:
 
 | Page | You do |
 |---|---|
@@ -247,12 +254,24 @@ It reads `.agents/config.yml` from the product's `main`, and the definition from
 | The agent's accounts in the store | They are there, and not disabled | It says what to do, and stores nothing before they are there |
 | The bot on Zulip, for a `zulip_bot` | Its key works, is a bot's, the bot is no administrator, and it is subscribed to every channel that the product's file names in a value `PRODUCT_ZULIP_…_CHANNEL`, written exactly like that | It opens the page and waits, or says how to store a new key |
 
+Then, only if every line up to here is "ok":
+
+| It | |
+|---|---|
+| Tests the agent | It starts the agent's workflow on `main`, without a `task`, as the schedule will. **This is a real run:** the agent does its daily work, and may write and file things. The command prints the run's link at once, waits for exactly that run, and shows the answer. The test has passed if the run is green and its answer is there and not empty. Otherwise it gives the [reason](#how-it-ended) and what to do |
+| Asks "Turn the schedule on?" | Only a typed `yes` does it: the command adds the agent to `AGENTS_ON`, keeps every other name there, and reads it back. After any other answer the schedule stays off, and the next run of the command asks again |
+| Destroys the app's keys that were replaced | Every older version of `agent-<agent>-github-app`, so that no run can fetch one, whatever you said about the schedule. Never the version that the test used, nor one that holds the same key. If one of them cannot be read, none is destroyed. The list before you press Enter names them |
+
+- **A test counts** only if it began after the newest version of each of the agent's keys was stored, and used the workflow file that `main` has now. Otherwise the next run of the command makes a new one. Once the schedule is on, the last daily run counts as a test too.
+- **Ctrl-C or a closed terminal does not end the test.** The same command finds the run again, by its number in `~/.config/<product>-agents/<agent>/test.json`, and starts no second one. It never starts one while another run of that workflow is going.
+- **It never switches a schedule off.** If something is not right any more, it says so, and that the schedule stays on.
+
 **You can stop at any time.** It says what to do next. Mostly that is to run the same command again: it goes on with what is missing. When all is right, it opens nothing and changes nothing. `--check` never opens or changes anything, and needs no terminal.
 
 | Exit code | |
 |---|---|
-| 0 | All is right. Each line that says "ok" was asked in this run |
-| 1 | Something is missing or differs |
+| 0 | All is right, and the agent runs by its schedule. Each line that says "ok" was asked in this run |
+| 1 | Something is missing or differs, or the schedule is off |
 | 2 | It stopped: by you, or because something could not be read or made |
 
 After 1 and 2 it says what to do next.
@@ -262,15 +281,13 @@ After 1 and 2 it says what to do next.
 - **Look at the project before you press Enter.** The command names where it stores the app's key. It cannot know whether that is your product's own.
 - **Nobody else on the machine can take the key on its way.** GitHub sends a one-time code for it to an address on your machine. If the command ends without the key, close GitHub's page. A small program that never had a key stays for a day and answers a late click on that page, so that no other program can. The command prints its number, and you can end it once the page is closed.
 - **The app is public,** because the product's repository can belong to another account than `shokobo`. So anyone can see its name and rights, and install it on their own repositories. That gives them nothing of yours. The command passes over such installations.
-- **Your `gh` login only reads.** Every change on GitHub is a click of yours.
-- **Your login at the store of keys** reads the agent's keys and adds one, the app's. Its older versions stay. A login that is not a person's is refused.
+- **Your `gh` login changes two things only:** it starts that one workflow, and sets that one variable. For the rest it only reads. Every other change on GitHub is a click of yours. It needs the scope `repo`, which `gh auth login` asks for.
+- **Your login at the store of keys** reads the agent's keys, adds one, the app's, and destroys the versions that it replaced. A login that is not a person's is refused.
 - **No key is shown or written to a file,** but for the app's own on this machine, and `gcloud` is told to keep none in its log files. A crash writes none to a disk either: the command and all that it starts are kept out of core dumps. Where the limit on them is 0 and cannot be raised to 1, and crashes go to a program, it refuses to start.
-- **When it ends, all that it started ends too,** whatever ended it, but for the browser and that small program. It says "Stopped" only after that. What a service had already received by then, it may still finish. Each call to a service ends after a set time and size, and then says "not read".
+- **When it ends, all that it started ends too,** whatever ended it, but for the browser, that small program, and the test, which runs at GitHub. It says "Stopped" only after that. What a service had already received by then, it may still finish. Each call to a service ends after a set time and size, and then says "not read".
 - **Zulip is only read,** with the bot's own key. The key goes only to the address in its `zuliprc`, over https, and no redirect is followed. No message is sent.
 - **GitHub answers calls without a login 60 times an hour,** for all programs at your address together. The command makes a few, to see that the app is public. When the limit is reached, everything else still goes on, and it says when to run it again.
 - **What GitHub's API does not show** is listed as "not read", with the page to look at.
-
-It does not yet test the agent or start its schedule.
 
 ## Tests
 
@@ -278,4 +295,4 @@ It does not yet test the agent or start its schedule.
 python3 -m unittest discover -s tests
 ```
 
-They take up to an hour, need no key, and use stand-ins for Google, GitHub and Zulip on the same machine. Those of the action need PyYAML and read `action.yml` as GitHub's runner does, as far as this action uses it. Those of the container need Docker and the internet: [what they do](scripts/run-container.md#tests). `-s tests/action`, `-s tests/prepare` and `-s tests/setup` run without either. One test compares the reader of `.agents/config.yml` with PyYAML and is skipped where that is missing.
+They take up to an hour and a half, need no key, and use stand-ins for Google, GitHub and Zulip on the same machine. Those of the action need PyYAML and read `action.yml` as GitHub's runner does, as far as this action uses it. Those of the container need Docker and the internet: [what they do](scripts/run-container.md#tests). `-s tests/action`, `-s tests/prepare` and `-s tests/setup` run without either. One test compares the reader of `.agents/config.yml` with PyYAML and is skipped where that is missing.
