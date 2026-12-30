@@ -1,4 +1,5 @@
-"""A stand-in for GitHub's API and pages, and for the person who clicks in them.
+"""A stand-in for GitHub's API and pages, and for the person who clicks in them. Those for the store of
+keys and for Zulip are in google_store.py and zulip_site.py.
 
 `answers.json` holds what the real GitHub answered to an app that asked for its own record, its
 installations, a login, the repositories it reaches, and without a valid login; names and numbers are
@@ -26,7 +27,9 @@ from pathlib import Path
 from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "prepare"))
-from standins import World, mark  # noqa: E402
+from google_store import Google  # noqa: E402
+from standins import PROJECT, World, mark  # noqa: E402
+from zulip_site import Zulip  # noqa: E402
 
 ANSWERS = json.loads((Path(__file__).parent / "answers.json").read_text())
 CLIENT = "Iv1.example"  # what World takes a signed note from
@@ -76,6 +79,10 @@ class Site(World):
         self.memberships = [(ORG, ORG_ID, "admin"), ("others-org", 901, "member")]
         self.product_config = World.CONFIG
         super().__init__()
+        self.google = Google(self.folder / "google", self.shims, PROJECT)
+        for name in ("claude", "chat"):
+            self.google.put(f"agent-helper-{name}", self.keys[f"agent-helper-{name}"])
+        self.google.marked = [v.decode().split("\n")[0] for name, v in self.keys.items() if not name.endswith("github-app")]
         self.home = self.folder / "home"
         self.home.mkdir()
         self.temporary = self.folder / "tmp"  # a run that is killed leaves its files here
@@ -83,6 +90,24 @@ class Site(World):
         self.key = self.home / ".config/example-agents/helper/app.pem"
         self.agent_json["identities"] = {"github_app": dict(RIGHTS)}
         self.write_market()
+
+    zulip = None
+
+    def give_it_everything(self):
+        """An agent with an identity in every system. All is there but its GitHub app."""
+        self.zulip = Zulip(self.folder, mark("zulip-bot"))
+        self.google.marked += [self.zulip.key, self.zulip.login()]
+        self.google.set(accounts={"agent-helper": False, "agent-helper-run": False})
+        self.google.put("agent-helper-zulip", self.zulip.zuliprc())
+        self.agent_json |= {"identities": {"github_app": dict(RIGHTS), "gcp_service_account": {}, "zulip_bot": {}}, "secrets": ["claude"]}
+        self.write_market()
+        self.product_config = self.product_config.replace('PRODUCT_CHANNEL: "a, b"   # two of them',
+                                                          'PRODUCT_ZULIP_OWNER_CHANNEL: "team updates"\n      PRODUCT_ZULIP_AGENTS_CHANNEL: helpers')
+
+    def close(self):
+        if self.zulip:
+            self.zulip.close()
+        super().close()
 
     def _scripts(self):
         super()._scripts()
@@ -153,6 +178,7 @@ if came.status > 299:
         self.make_app()
         self.install()
         self.keep_key()
+        self.google.put("agent-helper-github-app", self.app_file.read_bytes())
 
     # --- What the API answers
 
@@ -243,6 +269,8 @@ if came.status > 299:
         """Does what the terminal asks for on that page."""
         if address.startswith("file:"):
             return self.create(address)
+        if self.zulip and address.startswith(self.zulip.site):
+            return self.zulip.click(address)
         url = urllib.parse.urlsplit(address)
         assert (url.scheme, url.netloc) == ("https", "github.com"), address
         if m := re.fullmatch(r"/apps/(.+)/installations/new/permissions", url.path):
@@ -315,11 +343,11 @@ if came.status > 299:
 
     def environment(self, **more):
         return {"PATH": f"{self.shims}:{os.environ['PATH']}", "HOME": str(self.home), "BROWSER": str(self.browser),
-                "TMPDIR": str(self.temporary), **more}
+                "TMPDIR": str(self.temporary), **({"SSL_CERT_FILE": str(self.zulip.certificate)} if self.zulip else {}), **more}
 
-    def setup(self, *args, person=None, stop_at=None, sent=signal.SIGINT, enter=True, environment=None, agent="helper", seconds=60):
+    def setup(self, *args, person=None, stop_at=None, stop_when=None, sent=signal.SIGINT, enter=1, environment=None, agent="helper", seconds=60):
         """Runs it to its end in a terminal of its own. `person` gets each address that the browser is
-        given; `stop_at` is the text after which the run gets a signal."""
+        given; `stop_at` is the text after which the run gets a signal, or `stop_when` says when; `enter` is how often they press it."""
         person = person or self.click
         master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 500, 0, 0))
@@ -327,7 +355,7 @@ if came.status > 299:
         run = self.run = subprocess.Popen([str(self.scripts / "agent"), "setup", agent, "--repository", "example/product", *args], cwd=self.folder,
                                env=self.environment(**(environment or {})), stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
         os.close(slave)
-        text, done, end = "", 0, time.monotonic() + seconds
+        text, done, end, self.pressed = "", 0, time.monotonic() + seconds, 0
         try:
             while True:
                 assert time.monotonic() < end, f"it did not end:\n{text}"
@@ -336,12 +364,15 @@ if came.status > 299:
                         text += os.read(master, 65536).decode()
                     except OSError:  # nobody has the terminal open any more
                         break
-                if enter and "Press Enter" in text:
+                if self.pressed < min(enter, text.count("Press Enter")):
+                    self.pressed += 1
                     os.write(master, b"\n")
-                    enter = False
                 if stop_at and re.search(stop_at, text):
                     run.send_signal(sent)
                     stop_at = None
+                if stop_when and stop_when():
+                    run.send_signal(sent)
+                    stop_when = None
                 opened = self.opened.read_text().splitlines()[before:]
                 while done < len(opened):
                     done += 1
@@ -354,4 +385,4 @@ if came.status > 299:
         return Result(code, text.replace("\r\n", "\n"), self.opened.read_text().splitlines()[before:])
 
     def secret_values(self):
-        return [line for line in self.app_file.read_text().splitlines() if line] + self.other_secrets
+        return [line for line in self.app_file.read_text().splitlines() if line] + self.other_secrets + self.google.marked

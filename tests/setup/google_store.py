@@ -1,0 +1,141 @@
+"""A stand-in for `gcloud` and Google's store of keys. It knows exactly the commands that the store's script
+may use, and refuses any other. What it prints is what gcloud 575 prints, as far as that can be seen without
+a login: the words for no login are gcloud's own, the rest is from its help and Google's pages."""
+import base64
+import json
+import sys
+
+GCLOUD = r'''#!%(python)s
+import base64, json, os, sys, time
+from pathlib import Path
+at, args = Path(%(at)r), sys.argv[1:]
+g = json.loads(at.read_text())
+with open(str(at) + ".calls", "a") as calls:
+    calls.write(json.dumps(args) + "\n")
+with open(str(at) + ".seen", "ab") as seen:
+    seen.write(Path("/proc/self/cmdline").read_bytes() + b"\0" + Path("/proc/self/environ").read_bytes() + b"\0")
+
+def log(text):
+    """As gcloud does, unless it is told not to."""
+    if os.environ.get("CLOUDSDK_CORE_DISABLE_FILE_LOGGING") != "true":
+        logs = Path(os.environ["HOME"], ".config/gcloud/logs")
+        logs.mkdir(parents=True, exist_ok=True)
+        with open(logs / "log", "a") as file:
+            file.write(text)
+    if os.environ.get("CLOUDSDK_CORE_LOG_HTTP") != "false":
+        print(text, file=sys.stderr)
+
+def end(words):
+    # A refusal repeats what was sent, as a real one may.
+    print("ERROR: (gcloud) " + words, " ".join(args), sent, file=sys.stderr)
+    sys.exit(1)
+
+sent, project = "", %(project)r
+def tell(text):
+    log(text)
+    print(text)
+    sys.exit(0)
+
+if args == ["auth", "login"]:
+    if not g["sign_in"]:
+        end("the sign-in was not finished")
+    g.update(g["sign_in"])
+    at.write_text(json.dumps(g))
+    print("You are now logged in as [" + g["account"] + "].")
+    sys.exit(0)
+for form, text in g["says"].items():
+    if form in " ".join(args):
+        tell(text)
+if args == ["config", "list", "--format=json(core.account,auth)"]:
+    tell(json.dumps({**({"core": {"account": g["account"]}} if g["account"] else {}), **({"auth": g["auth"]} if g["auth"] else {})} or None))
+if not g["account"]:
+    end("You do not currently have an active account selected.\nPlease run:\n\n  $ gcloud auth login\n\nto obtain new credentials.")
+if args[:3] == ["secrets", "versions", "add"]:
+    sent = sys.stdin.buffer.read().decode("latin-1")
+for form, words in g["fails"].items():
+    if form in " ".join(args):
+        end(words)
+if g["slow"] and g["slow"] in " ".join(args):
+    print("slow", file=open(str(at) + ".slow", "w"))
+    time.sleep(1)
+if len(args) == 7 and args[:3] == ["iam", "service-accounts", "describe"] and args[4:] == ["--project", project, "--format=value(email,disabled)"]:
+    name, _, where = args[3].partition("@")
+    if where != project + ".iam.gserviceaccount.com" or name not in g["accounts"]:
+        end("NOT_FOUND: Unknown service account.")
+    tell(args[3] + "\t" + ("True" if g["accounts"][name] else ""))
+if args[:3] == ["secrets", "versions", "access"]:
+    n, name = args[3], args[5]
+    assert args[4:] == ["--secret", name, "--project", project, "--format=get(payload.data)"], args
+elif args[:3] == ["secrets", "versions", "list"]:
+    name = args[3]
+    assert args[4:] == ["--project", project, "--sort-by=~createTime", "--limit=1", "--format=value(name.basename(),state)"], args
+elif args[:3] == ["secrets", "versions", "add"]:
+    name = args[3]
+    assert args[4:] == ["--project", project, "--data-file=-", "--quiet"], args
+else:
+    sys.exit("the stand-in does not know this command: " + " ".join(args))
+if name not in g["secrets"]:
+    end("NOT_FOUND: Secret [projects/123/secrets/" + name + "] not found.")
+versions = g["secrets"][name]
+if args[2] == "list":
+    shown = len(versions) - (1 if g["late"] and len(versions) > 1 else 0)
+    if g["late"]:
+        g["late"] -= 1
+        at.write_text(json.dumps(g))
+    tell(str(shown) + "\t" + versions[shown - 1][0] if shown else "")
+if args[2] == "access":
+    state, data = versions[int(n) - 1]
+    if state != "enabled":
+        end("FAILED_PRECONDITION: the version is " + state)
+    tell(data)
+g["late"] = g["late_after_add"]
+versions.append(["enabled", base64.urlsafe_b64encode(sent.encode("latin-1")).decode()])
+at.write_text(json.dumps(g))
+print("Created version [" + str(len(versions)) + "] of the secret [" + name + "].", file=sys.stderr)
+'''
+
+
+class Google:
+    """`account` is whom gcloud is signed in as, `sign_in` what changes when the person signs in. `fails` and
+    `says` answer any command that holds their text. After an adding, `late_after_add` lists show the version
+    before it. A command with the text `slow` takes a second."""
+
+    def __init__(self, at, shims, project):
+        self.at, self.marked = at, []
+        self.write({"account": "person@example.com", "auth": {}, "sign_in": None, "accounts": {"agent-helper": False},
+                    "secrets": {"agent-helper-github-app": []}, "fails": {}, "says": {}, "late": 0, "late_after_add": 0, "slow": ""})
+        shim = shims / "gcloud"
+        shim.write_text(GCLOUD % {"python": sys.executable, "at": str(at), "project": project})
+        shim.chmod(0o755)
+
+    def write(self, state):
+        self.at.write_text(json.dumps(state))
+
+    def state(self):
+        return json.loads(self.at.read_text())
+
+    def set(self, **values):
+        self.write(self.state() | values)
+
+    def put(self, name, value, state="enabled"):
+        """One more version. `value` None makes the place only."""
+        g = self.state()
+        versions = g["secrets"].setdefault(name, [])
+        if value is not None:
+            versions.append([state, base64.urlsafe_b64encode(value).decode()])
+        self.write(g)
+
+    def versions(self, name):
+        return [(state, base64.urlsafe_b64decode(data)) for state, data in self.state()["secrets"][name]]
+
+    def calls(self):
+        """The commands so far, and none of them after this."""
+        file = self.at.with_name(self.at.name + ".calls")
+        rows = [json.loads(row) for row in file.read_text().splitlines()] if file.exists() else []
+        file.unlink(missing_ok=True)
+        return rows
+
+    def seen(self):
+        """Every argument and environment that gcloud was given."""
+        file = self.at.with_name(self.at.name + ".seen")
+        return file.read_bytes() if file.exists() else b""

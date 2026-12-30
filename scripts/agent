@@ -3,8 +3,9 @@
 
   agent setup NAME --repository OWNER/NAME [--check]
 
-Makes the agent's own GitHub app by that person's clicks, and proves with GitHub's answers that it is
-what the definition says. Run again, it does only what is missing. --check opens and changes nothing.
+Makes the agent's own GitHub app by that person's clicks, stores its key, and proves with the answers of
+GitHub, the store of keys and Zulip that all is what the definition says. Run again, it does only what is
+missing. --check opens and changes nothing.
 Exit 0: all is right. 1: something differs or is missing. 2: it stopped. It says what to do next.
 """
 import argparse
@@ -25,10 +26,13 @@ sys.path.insert(0, str(HERE / "lib"))
 import definition  # noqa: E402
 import person  # noqa: E402
 import settings  # noqa: E402
+import zulip  # noqa: E402
 from app import APPS, HIDDEN, MENU, ORGANIZATION, SITE, App, Unanswered, field, ours  # noqa: E402
 from browser import Manifest, show  # noqa: E402
 from common import NO_KEY, REPOSITORY, Refused, Stop  # noqa: E402
+from look import Check  # noqa: E402
 from plugins import Marketplace  # noqa: E402
+from stored import ZULIP, Stored  # noqa: E402
 
 WAIT = 15 * 60  # seconds for a person's click
 EVERY = 5  # seconds between two looks at GitHub
@@ -36,7 +40,7 @@ EVERY_PUBLIC = 30  # without a login GitHub answers 60 times an hour
 SOON, SOON_PUBLIC = (1, 2, 4, 8, 15), (5, 10, 15, 30)  # seconds between looks at an app that is new
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 AGAIN = "Run the same command again: it goes on from here."
-KEPT = f"The key is stored. {AGAIN}"
+HERE_NOW = "The app's key is on this machine."
 
 
 class Product(NamedTuple):
@@ -93,24 +97,125 @@ def read_definition(agent, config):
 
 # --- The person's steps ---------------------------------------------------------------------------------
 
+def show_line(check):
+    say(("ok        " if check.ok else "MISSING   " if check.missing else "DIFFERS   " if check.asked else "NOT READ  ") + check.says,
+        *(f"            {line}" for line in check.differs))
+    return check
+
+
 class Setup:
-    """Works through what differs. `next` is always what to do if it stops now."""
+    """Works through what differs. `next` is always what to do if it stops now. `github`, `keys` and `zulip`
+    are what the last look found. `app` is for an agent that has one; `channels`, if it has a bot, too."""
 
-    def __init__(self, app):
-        self.app, self.next, self.new = app, AGAIN, False
+    def __init__(self, app, has_app, stored, channels):
+        self.app, self.has_app, self.stored, self.channels = app, has_app, stored, channels
+        self.next, self.new, self.kept = AGAIN, False, ""
+        self.github, self.keys, self.zulip, self.bot = [], [], [], None
 
-    def look(self):
-        """Asks GitHub for everything and prints a line for each."""
-        found = []
-        for check in self.app.all():
-            found.append(check)
-            say(("ok        " if check.ok else "MISSING   " if check.missing else "DIFFERS   " if check.asked else "NOT READ  ") + check.says,
-                *(f"            {line}" for line in check.differs))
-        if len(found) == 1:
-            say("            The rest cannot be asked before this is right.")
-        return found
+    # --- The looks
+
+    def look_at_store(self):
+        self.keys = self.stored.look(self.app.key_file)
+        if self.channels is not None:
+            self.bot = self.stored.zuliprc and zulip.Bot(self.stored.zuliprc, self.channels, self.stored.new_one(ZULIP))
+
+    def look(self, store_is_read=False):
+        """Asks for everything and prints a line for each."""
+        say("On GitHub:")
+        if self.has_app:
+            self.github = [show_line(check) for check in self.app.all()]
+            if len(self.github) == 1:
+                say("            The rest cannot be asked before this is right.")
+        else:
+            self.github = [show_line(no_app(self.app))]
+        say("In the store of keys:")
+        if not store_is_read:
+            self.look_at_store()
+        for check in self.keys:
+            show_line(check)
+        if self.channels is None:
+            return
+        say("On Zulip:")
+        if self.bot:
+            self.zulip = [show_line(check) for check in self.bot.all()]
+        else:
+            self.zulip = [show_line(Check("the bot is what the agent needs", ("it cannot be asked before its key is in the store and can be read",), asked=False))]
+
+    @property
+    def found(self):
+        return [*self.github, *self.keys, *self.zulip]
+
+    # --- What this command can do about it
+
+    @property
+    def github_work(self):
+        first = self.github[0]
+        return self.has_app and (first.missing or (first.ok or bool(first.page)) and any(c.page for c in self.github))
+
+    @property
+    def key_work(self):
+        first = self.github[0]
+        return self.has_app and self.stored.app_key_waits and self.stored.ready and (first.ok or first.missing or bool(first.page))
+
+    @property
+    def zulip_work(self):
+        return any(c.page for c in self.zulip)
+
+    def plan(self):
+        """What will happen once the person presses Enter, and what of it is theirs to do."""
+        first, steps = self.github[0], []
+        pages = sum(bool(c.page) for c in self.github)
+        if self.github_work and first.missing:
+            steps.append(f"Your browser opens GitHub twice: to make the app {self.app.name} (2 clicks), and to install it on {self.app.product.name} (1 click).")
+        elif self.github_work:
+            steps.append(f"Your browser opens the page of GitHub for what is not right there: {pages} of the lines above.")
+        if self.key_work:
+            steps.append(f"The app's key is stored as the newest version of {self.stored.name('github-app')}. Its older versions stay.")
+        if self.zulip_work:
+            steps.append(f"Your browser opens the page of Zulip for what is not right there: {sum(bool(c.page) for c in self.zulip)} of the lines above.")
+        steps.append("All of it is asked again, and listed.")
+        say("", "What happens now:", *(f"  {n}. {step}" for n, step in enumerate(steps, 1)))
+        if self.has_app and not self.stored.ready and not self.keys[1].ok:  # the app's key is the first after the accounts
+            say("  The app's key is not stored in this run: the store is not ready for it, as the list says.")
+        makes, others = self.github_work and first.missing, self.zulip_work or self.github_work and not first.missing
+        if makes:
+            say(f"Yours: 3 clicks on GitHub, which may ask for your passkey or password first{', and what the terminal names for Zulip' if others else ''}.")
+        else:
+            say("Yours: what the terminal names for each page." if others else "Yours: nothing more than Enter.")
+
+    # --- The work
 
     def work(self):
+        if self.github[0].ok and self.has_app:
+            self.kept = HERE_NOW
+        if self.github_work:
+            self.work_on_github()
+        if self.key_work:
+            self.store_key()
+        if self.zulip_work:
+            for check in self.bot.checks():
+                self.settle(check)
+
+    def store_key(self):
+        name = self.stored.name("github-app")
+        say("")
+        try:
+            added = self.stored.keep(self.app)
+        except Refused as e:
+            say(f"The app's key could not be stored as {name}: {e}.")
+            return
+        if added is False:  # its line in the list says why
+            say("The app's key is not stored: GitHub did not confirm it just now. The list says why.")
+            return
+        self.kept = "The app's key is stored."
+        self.next = f"{self.kept} {AGAIN}"
+        say(f"The app's key is stored, as the newest version of {name}." if added else f"The app's key was already stored as {name}.")
+        for pause in SOON if added else ():  # the store may need a moment before it shows a new version
+            if self.stored.shows(self.app.key_file):
+                break
+            time.sleep(pause)
+
+    def work_on_github(self):
         app = self.app
         first = app.key()
         if first.missing:
@@ -169,8 +274,9 @@ class Setup:
                         page.done()
                         break
                     say("A code came that GitHub does not know. Still waiting for its answer.")
-            self.new, self.next = True, KEPT
-            say("", f"Received. The key is stored in {app.key_file}")
+            self.new, self.kept = True, HERE_NOW
+            self.next = f"{self.kept} {AGAIN}"
+            say("", f"Received. The app's key is on this machine, in {app.key_file}")
             self.keep_client()
         finally:
             for s, handler in before.items():
@@ -211,7 +317,7 @@ class Setup:
             if found.ok:
                 if shown:
                     say("  Done.")
-                    self.next = KEPT
+                    self.next = f"{self.kept} {AGAIN}".lstrip()
                 return True
             if not found.asked and (shown is None or found.until):
                 say("", *found.differs)
@@ -219,7 +325,7 @@ class Setup:
             if found.asked and (found.differs, found.page) != shown:
                 if not found.page:
                     return False
-                self.next = f"The key is stored. {found.differs[0][:1].upper()}{found.differs[0][1:]}. {AGAIN}"
+                self.next = f"{self.kept} {found.differs[0][:1].upper()}{found.differs[0][1:]}. {AGAIN}".lstrip()
                 say("", *([found.page.head] if found.page.head else ["This is not right yet:", *(f"  {line}" for line in found.differs)]),
                     f"  Open: {found.page.address}", f"        ({found.page.menu})", f"  Do:   {found.page.do}", f"Waiting, at most {WAIT // 60} minutes.")
                 if shown is None or shown[1].address != found.page.address:
@@ -230,7 +336,17 @@ class Setup:
             time.sleep(every)
 
 
-def ending(setup, found, product, agent):
+def what_to_do(check):
+    if check.then:
+        return check.then
+    if check.page:
+        return f"{check.page.do} {check.page.address}\n      Or run the command without --check: it opens the page and waits for you."
+    if check.missing:
+        return "Run the command without --check: it makes the app."
+    return "Run the same command again in a minute. If the same line differs again, this command cannot correct it: it says what GitHub answered."
+
+
+def ending(setup, product, agent):
     """The last words, and the exit code."""
     app = setup.app
     page = f"{APPS}/{app.name}"
@@ -238,41 +354,39 @@ def ending(setup, found, product, agent):
                 f"whether the app has other keys. There should be one: {page}/key_pairs (there, Credentials > Key pairs)"]
     if not product.others_known:
         not_read.append(f"whether it is installed on an organization of yours: {SITE}/apps/{app.name}/installations/new")
-    if len(found) > 1:
+    if len(setup.github) > 1:
         say("", "Not read, because GitHub does not say it here. Look yourself:", *(f"  {line}" for line in not_read))
     if app.notes:
         say("", "Look at this too:", *(f"  {line}" for line in app.notes))
-    wrong = [c for c in found if not c.ok]
+    wrong = [c for c in setup.found if not c.ok]
     if not wrong:
-        say("", "GitHub is ready.", f"{agent} does not run yet: its keys, a test run and its schedule are not part of this command yet.")
+        say("", "All of this is right. Nothing is left to do with this command.",
+            f"{agent} does not run yet: its test run and its schedule are not part of this command yet.")
         return 0
-    first = next((c for c in wrong if c.asked), wrong[0])  # what the person can correct comes before what must wait
-    if first.then:
-        then = first.then
-    elif first.page:
-        then = f"{first.page.do} {first.page.address}\n      Or run the command without --check: it opens the page and waits for you."
-    elif first.missing:
-        then = "Run the command without --check: it makes the app."
-    else:
-        then = "Run the same command again in a minute. If the same line differs again, this command cannot correct it: it says what GitHub answered."
-    say("", f"NOT READY: {len(wrong)} of these {'is' if len(wrong) == 1 else 'are'} not right, or could not be read.", f"Next: {then}")
+    # What the person can correct comes before what this command does, and that before what must wait.
+    wrong.sort(key=lambda c: (not c.asked, c.ours))
+    first = wrong[0]
+    say("", f"NOT READY: {len(wrong)} of these {'is' if len(wrong) == 1 else 'are'} not right, or could not be read.", f"Next: {what_to_do(first)}")
+    # GitHub's follow from each other, and the next run comes to them. The others stand each for itself.
+    others = [what_to_do(c) for c in wrong if c.asked and c not in setup.github]
+    for words in dict.fromkeys(others):
+        if words != what_to_do(first):
+            say(f"Also: {words}")
     return 1
 
 
-def without_app(app):
+def no_app(app):
     """The definition names no GitHub app, so there must be none."""
     page = app.settings_page(app.name, "/advanced", " > Edit > Advanced", "")
     there = app.named(app.name)
     exists, key = there is HIDDEN or there is not None and ours(there), os.path.lexists(app.key_file)
     if not exists and not key:
-        say("Its definition has no github_app, so there is nothing to make on GitHub, and no app is to be seen.",
-            f"A private one would not show here. {APPS} ({MENU}) must not list {app.name}.")
-        return 0
+        return Check("its definition has no github_app, so there is nothing to make on GitHub, and no app is to be seen.\n"
+                     f"            A private one would not show here. {APPS} ({MENU}) must not list {app.name}.")
     what = f"there may be a private app {app.name}" if there is HIDDEN else f"the app {app.name} exists" if exists else "a key of its app is on this machine"
-    say(f"DIFFERS   its definition has no github_app, but {what}",
-        f"Next: If {ORGANIZATION} has the app, delete it at {page.address} ({page.menu}, \"Delete GitHub App\")"
-        + (f". Then delete the folder {app.folder}, which holds its key." if key else "."))
-    return 1
+    return Check("its definition has no github_app, and there is none", (f"its definition has no github_app, but {what}",), None,
+                 f"If {ORGANIZATION} has the app, delete it at {page.address} ({page.menu}, \"Delete GitHub App\")"
+                 + (f". Then delete the folder {app.folder}, which holds its key." if key else "."))
 
 
 def setup(args, state):
@@ -288,33 +402,46 @@ def setup(args, state):
     app = App(config.product, args.agent, rights or {}, product)
     say(f"{args.agent}, defined in {ORGANIZATION}/agents at {commit[:12]} ({config.version})",
         f"for {product.name}, {settings.CONFIG} at {product_commit[:12]}", "")
-    if rights is None:
-        return without_app(app)
-    say(f"Its GitHub app: {app.name}, owned by {ORGANIZATION}, installed on {product.name} only, with these rights:",
-        *(f"  {k}: {v}" for k, v in sorted(rights.items())), "")
-    state.setup = Setup(app)
-    found = state.setup.look()
-    if not args.check and found[0].ok:
-        state.setup.keep_client()  # a copy by hand may lack it
-    if args.check or all(c.ok for c in found):
-        return ending(state.setup, found, product, args.agent)
-    first = found[0]
-    if first.missing:
+    if rights is not None:
+        say(f"Its GitHub app: {app.name}, owned by {ORGANIZATION}, installed on {product.name} only, with these rights:",
+            *(f"  {k}: {v}" for k, v in sorted(rights.items())), "")
+    stored = Stored(config, args.agent, wants, f"{SITE}/{ORGANIZATION}/agents/tree/{commit}/plugins/{args.agent}")
+    work = state.setup = Setup(app, rights is not None, stored, zulip.channels(config.values) if "zulip_bot" in wants.identities else None)
+    say("Asking GitHub and the store of keys. This can take a minute.", "")
+    work.look_at_store()
+    if not args.check and all(c.sign_in for c in work.keys):
+        say(f"You are not signed in to the store of keys: {work.keys[0].differs[0]}.",
+            "Its sign-in opens in your browser. Choose the account that owns the store.")
+        enter("Press Enter to sign in. ")
+        if not stored.sign_in():
+            say("The sign-in did not finish. The list says what is still missing.")
+        say("")
+        work.look_at_store()
+    work.look(store_is_read=True)
+    if not args.check and rights is not None and work.github[0].ok:
+        work.keep_client()  # a copy by hand may lack it
+    if args.check or not (work.github_work or work.key_work or work.zulip_work):
+        return ending(work, product, args.agent)
+    if work.github[0].missing:
         say("", f"Missing: the app {app.name} and its installation on {product.name}.")
-    if not first.missing and not any(c.page for c in found):
-        return ending(state.setup, found, product, args.agent)
-    say("", "Your browser opens a page for each step. Ctrl-C stops at any time.")
-    print("Press Enter to begin. ", end="", flush=True)
+    work.plan()
+    say("Ctrl-C stops at any time.")
+    enter("Press Enter to begin. ")
+    work.work()
+    say("", "Reading all of it back:")
+    work.look()
+    return ending(work, product, args.agent)
+
+
+def enter(asks):
+    print(asks, end="", flush=True)
     if not sys.stdin.readline():
         raise KeyboardInterrupt
-    state.setup.work()
-    say("", "Reading all of it back:")
-    return ending(state.setup, state.setup.look(), product, args.agent)
 
 
 def read_arguments():
     ap = argparse.ArgumentParser(prog="agent", description="Make what an agent's definition names real.")
-    s = ap.add_subparsers(dest="command", required=True).add_parser("setup", help="make the agent's own GitHub app, and check it")
+    s = ap.add_subparsers(dest="command", required=True).add_parser("setup", help="make the agent's own GitHub app, store its key, and check all it needs")
     s.add_argument("agent", metavar="NAME", help="the agent: its plugin's folder in the marketplace")
     s.add_argument("--repository", required=True, metavar="OWNER/NAME", help="the product's repository")
     s.add_argument("--check", action="store_true", help="open and change nothing, list what differs")

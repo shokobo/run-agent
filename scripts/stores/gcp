@@ -5,21 +5,31 @@
   gcp login gcp_service_account   the same, and prints a login of the agent's own account, for its work
   gcp read NAME                   prints the key NAME
 
-From the environment: STORE_FOLDER, where the first login is kept; STORE_AGENT; STORE_SETTINGS, the
-fields of `store` in the product's file, as JSON; and what GitHub gives a job that may ask for a
-signed note. Exit 0, or 1 with one line that says what failed and never holds a login.
+For the person who sets an agent up, with the login that their `gcloud` keeps:
+
+  gcp person login                opens Google's sign-in
+  gcp person place [IDENTITY]     whether the agent's accounts are there
+  gcp person read NAME            prints the newest version of the key NAME
+  gcp person add NAME             stores the key on the standard input as the newest version
+  gcp person line NAME            prints the command that stores the key from a file
+
+From the environment: STORE_AGENT; STORE_SETTINGS, the fields of `store` in the product's file, as JSON;
+and for a run STORE_FOLDER, where the first login is kept, and what GitHub gives a job that may ask for
+a signed note. Exit 0, or 1 with one line that says what failed and never holds a key or a login. For a
+person also 3, 4 or 5: SIGN_IN, NO_PLACE and UNUSABLE in lib/common.py.
 """
 import base64
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.parse
 from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
-from common import LIFETIME, NAME, Refused, call, text_of  # noqa: E402
+from common import LIFETIME, NAME, NO_PLACE, SIGN_IN, UNUSABLE, Refused, call, text_of, whole  # noqa: E402
 
 STS = "https://sts.googleapis.com/v1/token"
 ACCOUNTS = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts"
@@ -83,10 +93,134 @@ def read(name, project, kept):
     sys.stdout.buffer.write(value)
 
 
+# --- For a person -----------------------------------------------------------------------------------------
+
+# gcloud copies all that it prints to a log file, a key among it, and prints what it sends when log_http is
+# on. These win over what the person has set.
+QUIET = {"CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "true", "CLOUDSDK_CORE_LOG_HTTP": "false",
+         "CLOUDSDK_CORE_USER_OUTPUT_ENABLED": "true", "CLOUDSDK_CORE_VERBOSITY": "error"}
+# Settings with which gcloud signs in as somebody else than its account.
+OTHERS = ("impersonate_service_account", "access_token_file", "credential_file_override", "authorization_token_file")
+
+
+class Ended(Refused):
+    def __init__(self, code, text):
+        super().__init__(text)
+        self.code = code
+
+
+def gcloud(what, *args, stdin=subprocess.DEVNULL):
+    """What gcloud prints. Its own words for a failure are not shown: they could repeat what it was given."""
+    try:
+        ran = subprocess.run(["gcloud", *args], env=os.environ | QUIET, stdin=stdin, capture_output=True, timeout=120)
+    except FileNotFoundError:
+        raise Refused("gcloud is not installed, or not on the PATH. Install it: https://cloud.google.com/sdk/docs/install") from None
+    except (OSError, subprocess.TimeoutExpired):
+        raise Refused(f"{what}: gcloud gave no answer") from None
+    if ran.returncode == 0:
+        return ran.stdout
+    said = ran.stderr.decode("utf-8", "replace")
+    if "gcloud auth login" in said or "reauth" in said.lower():
+        raise Ended(SIGN_IN, "Google does not accept the login that gcloud has: it has ended, or was never complete")
+    if "NOT_FOUND" in said:
+        raise Ended(NO_PLACE, f"Google has no {what}")
+    if "SERVICE_DISABLED" in said or "has not been used in project" in said:
+        raise Ended(NO_PLACE, f"{what}: the project has this service of Google switched off")
+    if "PERMISSION_DENIED" in said:
+        raise Ended(SIGN_IN, f"{what}: Google does not show it to the account that gcloud is signed in with")
+    raise Refused(f"{what}: gcloud gave no usable answer")
+
+
+def person():
+    """Stops unless gcloud works as a person. It asks nobody: whether Google takes the login shows later."""
+    what = "who gcloud is signed in as"
+    try:
+        given = json.loads(gcloud(what, "config", "list", "--format=json(core.account,auth)")) or {}
+        account, auth = given.get("core", {}).get("account"), given.get("auth", {})
+        other = next((name for name in OTHERS if auth.get(name)), None)
+    except (ValueError, AttributeError):
+        raise Refused(f"{what}: gcloud gave no usable answer") from None
+    if other:
+        raise Refused(f"gcloud is set to work as somebody else than you. Run: gcloud config unset auth/{other}, and unset CLOUDSDK_AUTH_{other.upper()} if it is set")
+    if not account:
+        raise Ended(SIGN_IN, "gcloud has no login of yours")
+    if not isinstance(account, str) or not re.fullmatch(r"[^@\s]+@[^@\s]+", account) or account.lower().endswith("gserviceaccount.com"):
+        raise Ended(SIGN_IN, "gcloud is signed in as a service account, and this needs a login of yours")
+
+
+def newest(name, project):
+    """The newest version, which is the one that a run gets."""
+    what = f"key {name}"
+    row = gcloud(what, "secrets", "versions", "list", name, "--project", project, "--sort-by=~createTime", "--limit=1",
+                 "--format=value(name.basename(),state)").decode("utf-8", "replace").split()
+    if not row:
+        raise Ended(UNUSABLE, f"nothing is stored yet as {name}")
+    if len(row) != 2 or not re.fullmatch("[0-9]{1,18}", row[0]) or row[1].lower() not in ("enabled", "disabled", "destroyed"):
+        raise Refused(f"{what}: gcloud gave no usable answer")
+    version, state = row[0], row[1].lower()
+    if state != "enabled":
+        raise Ended(UNUSABLE, f"the newest version of {name}, {version}, is {state}")
+    # As base64, which gcloud says is the way to get the exact bytes.
+    data = gcloud(what, "secrets", "versions", "access", version, "--secret", name, "--project", project, "--format=get(payload.data)")
+    try:
+        value = base64.b64decode(data.strip().translate(bytes.maketrans(b"-_", b"+/")), validate=True)
+    except ValueError:
+        raise Refused(f"{what}: gcloud gave no usable answer") from None
+    if not value.strip():
+        raise Ended(UNUSABLE, f"the newest version of {name}, {version}, is empty")
+    return value
+
+
+def place(accounts, project):
+    for name in accounts:
+        email, what = f"{name}@{project}.iam.gserviceaccount.com", f"account {name}"
+        row = gcloud(what, "iam", "service-accounts", "describe", email, "--project", project,
+                     "--format=value(email,disabled)").decode("utf-8", "replace").split()
+        if row[:1] != [email] or len(row) > 2 or row[1:] and row[1].lower() not in ("true", "false"):
+            raise Refused(f"{what}: gcloud gave no usable answer")
+        if row[1:] and row[1].lower() == "true":
+            raise Ended(UNUSABLE, f"the account {name} is disabled, which stops the agent. To let it work again, run: "
+                                  f"gcloud iam service-accounts enable {email} --project {project}")
+
+
+def for_person(agent, project, args):
+    if args == ["login"]:
+        try:
+            if subprocess.run(["gcloud", "auth", "login"], env=os.environ | QUIET).returncode:
+                raise Refused("Google's sign-in did not finish")
+        except OSError:
+            raise Refused("gcloud could not be started") from None
+    elif args[:1] == ["place"] and args[1:] in ([], ["gcp_service_account"]):
+        person()
+        place([f"agent-{agent}", f"agent-{agent}-run"][:len(args)], project)
+    elif len(args) == 2 and args[0] in ("read", "add", "line") and NAME.fullmatch(args[1]):
+        name = args[1]
+        store = ["secrets", "versions", "add", name, "--project", project]
+        if args[0] == "line":
+            print("gcloud", *store, "--data-file=FILE")
+            return
+        person()
+        if args[0] == "read":
+            sys.stdout.buffer.write(newest(name, project))
+            return
+        key = sys.stdin.buffer.read()
+        if not key.strip():
+            raise Refused(f"there is no key to store as {name}")
+        with whole(key) as end:
+            gcloud(f"key {name}", *store, "--data-file=-", "--quiet", stdin=end)
+    else:
+        raise Refused("for a person this store knows login, place, place gcp_service_account, read NAME, add NAME and line NAME")
+
+
 def main(args):
     os.umask(0o077)
     try:
-        agent, kept = os.environ["STORE_AGENT"], Path(os.environ["STORE_FOLDER"]) / "login"
+        agent = os.environ["STORE_AGENT"]
+        if args[:1] == ["person"] and NAME.fullmatch(agent):
+            for_person(agent, settings()["project"], args[1:])
+            sys.stdout.flush()
+            return 0
+        kept = Path(os.environ["STORE_FOLDER"]) / "login"
         if args in (["login"], ["login", "gcp_service_account"]) and NAME.fullmatch(agent):
             sign_in(agent, **settings(), kept=kept, own=len(args) == 2)
         elif len(args) == 2 and args[0] == "read" and NAME.fullmatch(args[1]):
@@ -95,6 +229,9 @@ def main(args):
             raise Refused("this store knows login, login gcp_service_account, and read NAME")
         sys.stdout.flush()
         return 0
+    except Ended as e:
+        print(e, file=sys.stderr)
+        return e.code
     except Refused as e:
         print(e, file=sys.stderr)
     except Exception as e:  # noqa: BLE001 - its own text could repeat a login

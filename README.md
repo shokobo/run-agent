@@ -4,7 +4,7 @@ A GitHub action that starts one agent in a container, and the images it runs in.
 
 `main` changes only when the owner approves a pull request. Issues are switched off, and pull requests are open to collaborators only.
 
-**State:** the action runs an agent. `scripts/agent setup` makes an agent's GitHub app; its keys are still stored by hand. There is one image and one kind of result, and no version tag yet: name a commit.
+**State:** the action runs an agent. `scripts/agent setup` makes an agent's GitHub app, stores its key, and checks the agent's other keys and its bot on Zulip. It does not yet test the agent or start its schedule. There is one image and one kind of result, and no version tag yet: name a commit.
 
 ## Running an agent
 
@@ -198,28 +198,57 @@ A key is called `agent-<agent>-<key>`, such as `agent-helper-claude`. The privat
 
 Both logins last an hour, and are asked for again while the agent works. `login` replaces the one in the folder in one step. The program finds the agent's name in `STORE_AGENT`, the other fields of `store` as JSON in `STORE_SETTINGS`, and GitHub's `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`. If it fails, it exits with 1 and says why in one line on the error output, without a secret: that line is shown. It leaves no process behind, and starts none in a session of its own.
 
+[`scripts/agent setup`](#setting-an-agent-up) calls the same program for the person who runs it, with a login of theirs and their whole environment. It finds `STORE_AGENT` and `STORE_SETTINGS` there, and no `STORE_FOLDER`:
+
+| Call | It |
+|---|---|
+| `person login` | Has the person sign in, in their terminal |
+| `person place [<identity>]` | Finds out whether the accounts are there that the agent signs in with, for `login` and for `login <identity>` |
+| `person read <name>` | Prints the newest version of the key, which is the one that a run gets, and nothing else |
+| `person add <name>` | Stores what is on the standard input, byte for byte, as the newest version. Older versions stay |
+| `person line <name>` | Prints the command with which a person stores the key from a file, called `FILE` in it |
+
+All but `login` and `line` refuse a login that is not a person's. When one fails, its exit code says how, and one line on the error output says why:
+
+| Exit code | |
+|---|---|
+| 1 | It could not find out, or could not do it |
+| 3 | The person has to sign in, or with another account |
+| 4 | The store has no place for this key, or no such account: the product's set-up of the store was not applied |
+| 5 | There is a place, and nothing in it that a run can use: no version, or the newest is empty or switched off |
+
+An answer that it does not understand is a 1, never a 0. It puts no key in an argument, in the environment, in a message or in a file, and that holds for the programs it calls and their logs.
+
 ## Setting an agent up
 
-`scripts/agent setup` makes the agent's own GitHub app with you, one click after the other, and then asks GitHub whether the app is what the agent's definition says. You need Python 3.10 or later, git, openssl, a browser on the same machine, and `gh` signed in as you, the owner of the product's repository and of the organization `shokobo`. Run it in a terminal, from a fresh copy:
+`scripts/agent setup` makes the agent's own GitHub app with you, one click after the other, and stores the app's key. Then it asks GitHub, the store of keys and Zulip whether all is what the agent's definition says. You need Python 3.10 or later, git, openssl, a browser on the same machine, and `gh` signed in as you, the owner of the product's repository and of the organization `shokobo`. For keys in Google you need `gcloud`; if it is not signed in as you, the command opens Google's sign-in. The product's own set-up of the store has to be applied first: it makes the agent's accounts and a place for each key. Run the command in a terminal, from a fresh copy:
 
 ```sh
 d=$(mktemp -d) && gh api repos/shokobo/run-agent/tarball/main | tar -xz -C "$d" --strip-components=1
 "$d"/scripts/agent setup helper --repository example/product
 ```
 
-It reads `.agents/config.yml` from the product's `main`, and the definition from the marketplace at the version named there. Then it lists what is missing, and opens a page for each step:
+It reads `.agents/config.yml` from the product's `main`, and the definition from the marketplace at the version named there. Then it prints one list of all that the agent needs, "ok" or what is wrong, and says what it will do and what of it is yours. After you press Enter it opens a page for each step:
 
 | Page | You do |
 |---|---|
 | One from your own machine, which leads to GitHub's "Create GitHub App" | "Continue to GitHub". GitHub may ask for your passkey or password ("Confirm access"). Leave the name as it is, "Create GitHub App for shokobo" |
 | "Install" | Check that only the product's repository is selected, "Approve & Install" |
 | When the definition's rights have changed: the app's "Permissions & events", then its installation | Set what the terminal lists, save, then accept it |
+| When the bot is an administrator, or not in a channel: Zulip's page for it | What the terminal says |
+
+| It looks at | Right is | If not |
+|---|---|---|
+| The key of the GitHub app, `agent-<agent>-github-app` | The newest version is the app's key | The command stores it, once GitHub has accepted it as this agent's in the same run |
+| Every other key: each of the definition's `secrets`, and `zulip` for a `zulip_bot` | The newest version is enabled and not empty | It says where a new one is made, and the line that stores it from a file. You run that |
+| The agent's accounts in the store | They are there, and not disabled | It says what to do, and stores nothing before they are there |
+| The bot on Zulip, for a `zulip_bot` | Its key works, is a bot's, the bot is no administrator, and it is subscribed to every channel that the product's file names in a value `PRODUCT_ZULIP_…_CHANNEL`, written exactly like that | It opens the page and waits, or says how to store a new key |
 
 **You can stop at any time.** It says what to do next. Mostly that is to run the same command again: it goes on with what is missing. When all is right, it opens nothing and changes nothing. `--check` never opens or changes anything, and needs no terminal.
 
 | Exit code | |
 |---|---|
-| 0 | GitHub is ready. Each line that says "ok" was asked of GitHub in this run |
+| 0 | All is right. Each line that says "ok" was asked in this run |
 | 1 | Something is missing or differs |
 | 2 | It stopped: by you, or because something could not be read or made |
 
@@ -228,11 +257,14 @@ After 1 and 2 it says what to do next.
 - **The private key** is only in `~/.config/<product>-agents/<agent>/app.pem` (`$XDG_CONFIG_HOME` in place of `~/.config` if it is set), which only you can open. GitHub gives it out once. The app's client secret and webhook secret are thrown away. Beside the key, `app.json` holds the app's client id, which is public. Copy both when you move to another machine.
 - **Nobody else on the machine can take the key on its way.** GitHub sends a one-time code for it to an address on your machine. If the command ends without the key, close GitHub's page. A small process stays for a day and answers a late click on that page, so that no other program can. The command prints its number, and you can end it once the page is closed.
 - **The app is public,** because the product's repository can belong to another account than `shokobo`. So anyone can see its name and rights, and install it on their own repositories. That gives them nothing of yours. The command passes over such installations.
-- **Your `gh` login only reads.** Every change is a click of yours.
+- **Your `gh` login only reads.** Every change on GitHub is a click of yours.
+- **Your login at the store of keys** reads the agent's keys and adds one, the app's. Its older versions stay. A login that is not a person's is refused.
+- **No key is shown or written to a file,** but for the app's own on this machine, and `gcloud` is told to keep none in its log files.
+- **Zulip is only read,** with the bot's own key. The key goes only to the address in its `zuliprc`, over https, and no redirect is followed. No message is sent.
 - **GitHub answers calls without a login 60 times an hour,** for all programs at your address together. The command makes a few, to see that the app is public. When the limit is reached, everything else still goes on, and it says when to run it again.
 - **What GitHub's API does not show** is listed as "not read", with the page to look at.
 
-It does not yet store the agent's keys, test it or start its schedule.
+It does not yet test the agent or start its schedule.
 
 ## Tests
 
@@ -240,4 +272,4 @@ It does not yet store the agent's keys, test it or start its schedule.
 python3 -m unittest discover -s tests
 ```
 
-They take 20 to 45 minutes, need no key, and use stand-ins for Google and GitHub on the same machine. Those of the action need PyYAML and read `action.yml` as GitHub's runner does, as far as this action uses it. Those of the container need Docker and the internet: [what they do](scripts/run-container.md#tests). `-s tests/action`, `-s tests/prepare` and `-s tests/setup` run without either. One test compares the reader of `.agents/config.yml` with PyYAML and is skipped where that is missing.
+They take 20 to 45 minutes, need no key, and use stand-ins for Google, GitHub and Zulip on the same machine. Those of the action need PyYAML and read `action.yml` as GitHub's runner does, as far as this action uses it. Those of the container need Docker and the internet: [what they do](scripts/run-container.md#tests). `-s tests/action`, `-s tests/prepare` and `-s tests/setup` run without either. One test compares the reader of `.agents/config.yml` with PyYAML and is skipped where that is missing.

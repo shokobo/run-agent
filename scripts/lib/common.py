@@ -1,11 +1,16 @@
-"""What the scripts share: how a run stops, names, and calls to an API."""
+"""What the scripts share: how a run stops, names, calls to an API, and how a key is passed on."""
+import contextlib
 import json
+import os
 import re
 import time
 import urllib.error
 import urllib.request
 
 NO_KEY, NO_PLUGIN = "no key", "no plugin"
+# How a store's script ends for a person, when it is neither done (0) nor could not say (1): they have to
+# sign in; the store was never set up for this; or it was, and what is there cannot be used.
+SIGN_IN, NO_PLACE, UNUSABLE = 3, 4, 5
 LIFETIME = 3600  # seconds: how long GitHub's logins last, and Google's are asked to
 # An agent's or a key's name. It becomes part of paths, accounts and addresses, so nothing else passes.
 NAME = re.compile(r"(?=.{1,64}$)[a-z][a-z0-9]*(-[a-z0-9]+)*")
@@ -81,3 +86,21 @@ def text_of(answer, field, what):
     if not isinstance(value, str) or not value:
         raise Refused(f"{what}: no usable answer")
     return value
+
+
+@contextlib.contextmanager
+def whole(value):
+    """What a program reads `value` from. All of it is there before the program starts, so whatever is
+    stopped in the middle, nobody takes half a key for a whole one."""
+    reading, writing = os.pipe()
+    with open(reading, "rb") as end:
+        try:
+            os.set_blocking(writing, False)
+            passed = os.write(writing, value)
+        except OSError:
+            passed = -1
+        finally:
+            os.close(writing)
+        if passed != len(value):
+            raise Refused("the key is too long to be passed on")
+        yield end

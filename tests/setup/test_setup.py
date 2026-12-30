@@ -20,7 +20,7 @@ from github_site import FULL, ORG, ORG_ID, OWNER_ID, RIGHTS, Site, account, answ
 APPS = f"https://github.com/organizations/{ORG}/settings/apps/example-helper"
 INSTALL = "https://github.com/apps/example-helper/installations/new/permissions?suggested_target_id=4242&repository_ids[]=5150"
 PLACE = "https://github.com/settings/installations/77"
-SEVEN = 7  # lines, one for each thing that is read back
+LINES = 11  # one for each thing that is read back: seven of GitHub, the accounts, three keys
 
 
 class Case(unittest.TestCase):
@@ -34,8 +34,8 @@ class Case(unittest.TestCase):
     def ready(self, ran, opened=None):
         self.assertEqual(ran.code, 0, ran.text)
         last = ran.text.split("Reading all of it back:")[-1]
-        self.assertEqual((last.count("\nok  "), "DIFFERS" in last, "NOT READ" in last), (SEVEN, False, False), ran.text)
-        self.assertIn("GitHub is ready.\nhelper does not run yet", ran.text)
+        self.assertEqual((last.count("\nok  "), "DIFFERS" in last, "NOT READ" in last), (LINES, False, False), ran.text)
+        self.assertIn("All of this is right. Nothing is left to do with this command.\nhelper does not run yet: its test run and its schedule are not part", ran.text)
         self.assertIn("webhook", ran.text)
         self.clean(ran)
         if opened is not None:
@@ -44,7 +44,7 @@ class Case(unittest.TestCase):
 
     def not_ready(self, ran, *says, code=1, opened=()):
         self.assertEqual(ran.code, code, ran.text)
-        self.assertNotIn("GitHub is ready", ran.text)
+        self.assertNotIn("All of this is right", ran.text)
         self.assertIn("Next: ", ran.text)
         for text in says:
             self.assertIn(text, ran.text)
@@ -56,7 +56,7 @@ class Case(unittest.TestCase):
         """No secret anywhere but in its one file, no login left alive, and nothing changed with gh."""
         site = self.site
         places = {"output": ran.text.encode(), "arguments": site.seen_by("arguments"), "environment": site.seen_by("environment"),
-                  "pages": "".join(site.pages_seen).encode(), "addresses": site.opened.read_bytes()}
+                  "gcloud": site.google.seen(), "pages": "".join(site.pages_seen).encode(), "addresses": site.opened.read_bytes()}
         places |= {str(p): p.read_bytes() for p in site.home.rglob("*") if p.is_file() and p != site.key}
         for secret in site.secret_values():
             for place, text in places.items():
@@ -75,7 +75,7 @@ class TheJourney(Case):
         self.ready(ran, opened=[INSTALL])
         for text in ("defined in shokobo/agents at " + site.git("rev-parse", "main")[:12], ".agents/config.yml at c0ffeec0ffee",
                      "  contents: read\n  issues: write", "Missing: the app example-helper and its installation on example/product",
-                     f"The key is stored in {site.key}", INSTALL):
+                     f"The app's key is on this machine, in {site.key}", INSTALL):
             self.assertIn(text, ran.text)
         self.assertEqual({k: v for k, v in site.manifest.items() if k != "redirect_url"}, {
             "name": "example-helper", "url": "https://github.com/shokobo", "public": True, "default_permissions": FULL, "default_events": [],
@@ -134,8 +134,9 @@ class TheJourney(Case):
 
     def test_a_definition_without_an_app(self):
         site = self.site
-        site.agent_json["identities"] = {"zulip_bot": {}}
+        site.agent_json["identities"] = {"gcp_service_account": {}}
         site.write_market()
+        site.google.set(accounts={"agent-helper": False, "agent-helper-run": False})
         ran = site.setup(enter=False)
         self.assertEqual((ran.code, ran.opened, self.files()), (0, [], []), ran.text)
         self.assertIn("no github_app, so there is nothing to make", ran.text)
@@ -306,7 +307,7 @@ class WhatArrivedIsKeptOrNamed(Case):
                             site.create(address)
                             time.sleep(wait)
                             site.run.send_signal(sent)
-                    self.not_ready(site.setup(person=person), "The key is stored in", "Next: The key is stored.", code=2, opened=None)
+                    self.not_ready(site.setup(person=person), "key is on this machine, in", "Next: The app's key is on this machine.", code=2, opened=None)
                     self.assertEqual(site.key.read_bytes(), site.app_file.read_bytes())
         self.ready(site.setup(), opened=[INSTALL])
 
@@ -321,7 +322,7 @@ class WhatArrivedIsKeptOrNamed(Case):
                     time.sleep(0.02)
             return real(method, url, login, body)
         site.answer = answered
-        self.not_ready(site.setup(), "Next: The key is stored.", code=2, opened=None)
+        self.not_ready(site.setup(), "Next: The app's key is on this machine.", code=2, opened=None)
         self.ready(site.setup(), opened=[INSTALL])
 
     def test_a_browser_that_is_gone_before_the_answer(self):
@@ -465,7 +466,7 @@ class GitHubsLimits(Case):
                 self.not_ready(ran, f"too many calls. The limit ends at {when}, in 12 min", "Next: Run the same command again after ", opened=None)
                 self.assertEqual(ran.opened[1:], [INSTALL])
                 last = ran.text.split("Reading all of it back:")[1]
-                self.assertEqual((last.count("\nok  "), last.count("\nNOT READ ")), (SEVEN - 1, 1), ran.text)
+                self.assertEqual((last.count("\nok  "), last.count("\nNOT READ ")), (LINES - 1, 1), ran.text)
                 site.fails.clear()
                 self.ready(site.setup(enter=False), opened=[])
 
@@ -536,7 +537,7 @@ class WhenItGoesOtherwise(Case):
                 if creates:
                     self.assertEqual(self.files(), [])
                 else:
-                    self.assertIn("The key is stored. It is not installed on example.", ran.text)
+                    self.assertIn("The app's key is on this machine. It is not installed on example.", ran.text)
                 again = site.setup()
                 self.ready(again, opened=opened)
                 self.assertEqual(len([u for u in again.opened if u.startswith("file:")]), creates)
