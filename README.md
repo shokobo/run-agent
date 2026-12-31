@@ -28,7 +28,7 @@ That is the whole workflow, `.github/workflows/agent-helper.yml` on `main`. The 
 
 | Input | |
 |---|---|
-| `agent` | Required. The agent's name in the marketplace |
+| `agent` | Required. The agent's name: its plugin is in the marketplace, or [the product keeps it](#an-agent-that-the-product-keeps) |
 | `task` | Required. What it is asked, at most 100 KB. **Put nothing secret in it:** GitHub prints the inputs of a step, so the whole task is in the run's log |
 | `time-limit` | Minutes for the whole action, from its start to the agent's end, building the image included. `25` unless given, `9999` at most |
 
@@ -48,7 +48,7 @@ The line with `if:` keeps the schedule off until the repository variable `AGENTS
 | `reason` | |
 |---|---|
 | `no key` | A login or a key is missing or was refused |
-| `no plugin` | What was asked for cannot be used: an input, the product's file, the marketplace, a plugin, its definition or its image |
+| `no plugin` | What was asked for cannot be used: an input, the product's file, the marketplace, a plugin, its definition or its image. Also when the agent's plugin is in both the marketplace and the product, or in neither |
 | `usage limit` | Anthropic refused to go on, for the plan's limit, a rate or the balance |
 | `time limit` | `time-limit` was over |
 | `crash` | Anything else: the checkout, the runner, Docker, Claude Code, keeping the answer, or cleaning up |
@@ -59,7 +59,7 @@ The line with `if:` keeps the schedule off until the repository variable `AGENTS
 A later step reads them with `if: always()` and `steps.<id>.outputs.reason`. A job that ends before the action's first step has no outputs.
 
 - **The answer** is the agent's last message. It is the file `answer.md` in the run's artifact `answer-<agent>`, for as long as the repository keeps artifacts: after `answered`, and after `unsaved work`, as it can hold the text that was lost. It is in neither the log nor the summary. One agent can run once in a workflow run: a second artifact of the same name is refused, and that run says `crash`.
-- **The run's summary** shows the state, the reason with its detail, and the commits of the action and of the marketplace. After a failure in the container it also shows the last error from inside, without keys, at most 600 plain characters. Whoever can see the run can read that. If the workflow names a branch or tag of the action, its commit is asked of GitHub when the run starts.
+- **The run's summary** shows the state, the reason with its detail, and the commits of the action and of the marketplace. For [an agent that the product keeps](#an-agent-that-the-product-keeps) it also shows the commit that its plugin was read at. After a failure in the container it also shows the last error from inside, without keys, at most 600 plain characters. Whoever can see the run can read that. If the workflow names a branch or tag of the action, its commit is asked of GitHub when the run starts.
 - **The versions of its keys** that a run was given stand in a notice on its page after an answer, such as `Agent helper used these versions of its keys: claude 3, github-app 2`. The numbers are no secret. [`scripts/agent setup`](#setting-an-agent-up) reads them there.
 
 ### Work that is lost
@@ -96,12 +96,13 @@ AGENT_TASK="Daily check" scripts/prepare --agent helper --config .agents/config.
   --container "$MEMORY/container" --outside "$MEMORY/outside" --caller $$
 ```
 
-It needs Python 3.10 or later, git and openssl, and a GitHub Actions job with `permissions: id-token: write`. Give it two folders in memory, new or empty, neither inside the other. `--caller` is the process whose end ends the run, `$$` in a shell. An agent's own GitHub app is looked up by its name, `<product>-<agent>`, with the job's login in `GITHUB_TOKEN`; it must belong to `shokobo`. `--github-app` gives its client id instead. The app must be installed on the repository, by its owner: another installation is never used. `--repository` and `--owner-id`, the owner's number, are the job's own unless given.
+It needs Python 3.10 or later, git and openssl, and a GitHub Actions job with `permissions: id-token: write`. Give it two folders in memory, new or empty, neither inside the other. `--caller` is the process whose end ends the run, `$$` in a shell. An agent's own GitHub app is looked up by its name, `<product>-<agent>`, with the job's login in `GITHUB_TOKEN`; it must belong to `shokobo`. `--github-app` gives its client id instead. The app must be installed on the repository, by its owner: another installation is never used. `--repository` and `--owner-id`, the owner's number, are the job's own unless given. So are `--checkout`, a clone of the product's repository, and `--commit`, the commit that the run started on: `GITHUB_WORKSPACE` and `GITHUB_SHA`. Without them nobody knows whether the product keeps a plugin of that name, so nothing is prepared.
 
 ```mermaid
 flowchart LR
   config["The product's<br/>.agents/config.yml"] --> prepare["scripts/prepare"]
   market["The marketplace<br/>of plugins"] -->|"common, the agent's plugin"| prepare
+  own["The product's<br/>.agents/helper/"] -.->|"or the agent's plugin from here"| prepare
   store["Store of keys"] -->|"the agent's keys"| prepare
   github["GitHub"] -->|"a login for one repository"| prepare
   prepare --> inside["container/"]
@@ -126,11 +127,11 @@ GitHub's signed note about the run, which opens the first login, is only passed 
 
 Then [`scripts/run-container`](scripts/run-container.md) runs the agent with what is in `container/`. Given `outside/` with `--renew`, it has the logins that last an hour renewed for as long as the agent works. `scripts/renew` does that, outside the container; its first lines say how it is called.
 
-Everything written can be opened by the caller only. On success it prints `image=`, `result=` and `marketplace=` (the commit it read), one a line. Otherwise it exits with 1, prints one reason, and explains it in one line on the error output. A cancelled run gives no reason.
+Everything written can be opened by the caller only. On success it prints `image=`, `result=` and `marketplace=` (the commit it read), one a line, and `product=`, the commit of the product, if the agent's plugin came from there. Otherwise it exits with 1, prints one reason, and explains it in one line on the error output. A cancelled run gives no reason.
 
 | | |
 |---|---|
-| `reason=no plugin` | What was asked for cannot be used: the command line, the agent's name, the product's file, the marketplace, a plugin or its `agent.json` |
+| `reason=no plugin` | What was asked for cannot be used: the command line, the agent's name, the product's file, the marketplace, the product's commit, a plugin or its `agent.json` |
 | `reason=no key` | What was asked for was not given: a login or a key |
 
 **However it ends before it has printed its success, nothing more is fetched, both folders are empty again, and nothing that it started runs on.** That holds for a failure, for a signal to `prepare`, for the end of any process above it, such as the step's shell when GitHub cancels a run, for a caller that is gone before `prepare` has begun, and for more signals during the clean-up. It ends too when one of its own processes is killed. Two limits:
@@ -163,7 +164,7 @@ settings:                    # for each agent, what its plugin takes from the pr
 
 ## An agent's definition, `agent.json`
 
-In `plugins/<agent>/` of the marketplace, beside `.claude-plugin/plugin.json`:
+In the agent's plugin, beside `.claude-plugin/plugin.json`. The plugin is `plugins/<agent>/` of the marketplace, or [`.agents/<agent>/` of the product](#an-agent-that-the-product-keeps):
 
 ```json
 {
@@ -198,7 +199,23 @@ All but `image` are required, and `identities` and `secrets` may be empty. An un
 
 Another system is one more entry in `scripts/lib/identities.py`. It declares the one key it needs, if any, and whether that key goes into the container. Every run checks the entries. A login made with a key that stays outside, or with none, has to last an hour: it is renewed. One that is itself the key is not.
 
-A link in a plugin may lead only to files in the marketplace's `skills/`.
+A link in a plugin may lead only to files in `skills/`, at the top of the repository that holds the plugin.
+
+## An agent that the product keeps
+
+The marketplace is public. A product keeps an agent to itself when its texts would tell strangers something: a plan, a limit, or exactly what the agent checks. An agent that only one product needs can stay there too. Its plugin is then the folder `.agents/<agent>/` of the product's repository, in the same form as in the marketplace, `agent.json` included. The workflow, the keys and the product's file are the same as for any other agent, and the plugin `common` still comes from the marketplace.
+
+- **It is in one of the two places, never in both.** An agent that is found in both, or in neither, stops the run with `no plugin`, and the detail says which. Half a plugin counts as found. Only two things in `.agents/` do not count: a file beside the folder, such as `.agents/helper.md`, and a folder that holds nothing but `skills/`. `.agents` and `.agents/<agent>` have to be folders, not links.
+- **It is read at the commit that the run started on,** from git's objects in the job's clone. Changed files, settings, hooks and branches of the clone do not count. **The objects themselves are trusted:** a program that could write into the clone's `.git` can change what the agent gets, and the summary still names the commit. So run nothing that you do not trust in an earlier step, nor in another job on a runner that keeps its workspace.
+- **It can do no more than one of the marketplace.** The same code reads it and refuses the same things. It gets the keys that the store gives to this agent's workflow and no others, and it cannot take another name, another image or a key that is never given.
+- **A link in it may lead only to plain files in the product's own `skills/`,** not in the marketplace's.
+
+**Nobody reviews it in the marketplace.** What a plugin gets there is missing here: the approval of the marketplace's owner, the check that looks for keys, hidden characters and files in a wrong place, and a version that you raise when you choose to. A change is in force with the first run after it reaches the product's main branch. So this is the product's to do:
+
+- **Let nobody change `.agents/`, the workflow, or `skills/` if a plugin links there, without a review by a person,** such as by code owners and a rule for the main branch. An agent that could change them itself could give itself new instructions, and every right that its GitHub app has.
+- **Put no key in it.** Whoever can read the repository can read the plugin, and so can each of its agents: all get the checkout.
+
+[`scripts/agent setup`](#setting-an-agent-up) does not know such an agent yet: it looks for the definition in the marketplace only.
 
 ## Keys in the store
 

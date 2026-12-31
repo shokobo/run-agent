@@ -79,6 +79,10 @@ class World:
             "id": "helper", "identities": {"github_app": {"issues": "write", "contents": "read"}, "gcp_service_account": {}, "zulip_bot": {}},
             "secrets": ["claude", "chat"], "result": "github_workflow_artifact"}
         self.write_market()
+        self.product = self.folder / "product"  # what a job has checked out
+        self.product.mkdir()
+        self.git("init", "--quiet", "--initial-branch=main", at=self.product)
+        self.write_product({".agents/config.yml": self.CONFIG})
 
     def close(self):
         self.closing.set()
@@ -88,8 +92,8 @@ class World:
 
     # --- the marketplace
 
-    def git(self, *args):
-        return subprocess.run(["git", "-C", str(self.market), *args], env=GIT_ENV, check=True, capture_output=True, text=True).stdout.strip()
+    def git(self, *args, at=None):
+        return subprocess.run(["git", "-C", str(at or self.market), *args], env=GIT_ENV, check=True, capture_output=True, text=True).stdout.strip()
 
     def write_market(self, files=None, links=None, agent_json=None):
         for name in ("common", "helper", "other"):
@@ -105,19 +109,28 @@ class World:
             self.link(path, target)
         return self.commit()
 
-    def commit(self):
-        self.git("add", "--all")
-        self.git("commit", "--quiet", "--allow-empty", "-m", "change")
-        return self.git("rev-parse", "HEAD")
+    def write_product(self, files=None, links=None):
+        """Changes the product, and the next run starts on that commit."""
+        for path, text in (files or {}).items():
+            self.put(path, text, at=self.product)
+        for path, target in (links or {}).items():
+            self.link(path, target, at=self.product)
+        self.started_on = self.commit(at=self.product)
+        return self.started_on
 
-    def put(self, path, text, mode=0o644):
-        at = self.market / path
+    def commit(self, at=None):
+        self.git("add", "--all", at=at)
+        self.git("commit", "--quiet", "--allow-empty", "-m", "change", at=at)
+        return self.git("rev-parse", "HEAD", at=at)
+
+    def put(self, path, text, mode=0o644, at=None):
+        at = (at or self.market) / path
         at.parent.mkdir(parents=True, exist_ok=True)
         at.write_text(text)
         at.chmod(mode)
 
-    def link(self, path, target):
-        at = self.market / path
+    def link(self, path, target, at=None):
+        at = (at or self.market) / path
         at.parent.mkdir(parents=True, exist_ok=True)
         at.unlink(missing_ok=True)
         at.symlink_to(target)
@@ -169,6 +182,7 @@ settings:
         self.config.write_bytes(config if isinstance(config, bytes) else config.encode())
         self.container, self.outside = Path(container or self.folder / "container"), Path(outside or self.folder / "outside")
         env = {"PATH": f"{self.shims}:{os.environ['PATH']}", "HOME": str(self.folder), "GITHUB_REPOSITORY": repository, "GITHUB_REPOSITORY_OWNER_ID": "4242",
+               "GITHUB_WORKSPACE": str(self.product), "GITHUB_SHA": self.started_on,
                "ACTIONS_ID_TOKEN_REQUEST_URL": f"{self.address}/note?v=1", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": self.ask,
                **({} if task is None else {"AGENT_TASK": task}), **(environment or {})}
         self.env = {k: v for k, v in env.items() if v is not None}

@@ -59,6 +59,8 @@ def summary(agent, failed, said):
     if kept():
         rows.append(("Answer", f"the artifact `answer-{agent}` of this run"))
     rows += [("Commit of the action", code(given("ACTION", ""))), ("Commit of the marketplace", code(given("MARKETPLACE", "")))]
+    if given("PRODUCT"):  # the agent's plugin is the product's own
+        rows.append(("Commit of the plugin in this repository", code(given("PRODUCT"))))
     return f"### Agent {agent}\n\n| | |\n|---|---|\n" + "".join(f"| {name} | {text} |\n" for name, text in rows) + "\n"
 
 

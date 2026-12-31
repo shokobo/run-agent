@@ -219,6 +219,49 @@ class Answered(Shell):
         self.assertIn("| Commit of the action | `not known` |", self.shown)
 
 
+class TheProductsOwn(Shell):
+    """An agent whose plugin is `.agents/<agent>/` in what the job has checked out."""
+
+    def setUp(self):
+        super().setUp()
+        w, self.own = self.world, self.workspace / ".agents/helper"
+        shutil.copytree(w.market / "plugins/helper", self.own, symlinks=True)
+        shutil.copytree(w.market / "skills", self.workspace / "skills")
+        w.git("rm", "-r", "--quiet", "plugins/helper")
+        w.commit()
+
+    def test_one_line_runs_it_too(self):
+        w = self.world
+        self.how(f'cp -r "$(dirname "$keys")/plugins" {w.folder}/given; {self.ANSWER}')
+        (self.own / "agents/helper.md").write_text("You are the product's own.\n")
+        job = self.job()
+        self.assertEqual(job.outputs, {"state": "answered", "reason": ""}, self.said)
+        self.assertEqual(job.artifacts, {"answer-helper": {"answer.md": b"The answer is forty-two.\n"}})
+        self.assertEqual(self.shown, "### Agent helper\n\n| | |\n|---|---|\n| State | `answered` |\n"
+                         f"| Answer | the artifact `answer-helper` of this run |\n| Commit of the action | `{ACTION}` |\n"
+                         f"| Commit of the marketplace | `{w.git('rev-parse', 'main')}` |\n"
+                         f"| Commit of the plugin in this repository | `{job.started_on}` |\n\n")
+        self.assertEqual((w.folder / "given/helper/agents/helper.md").read_text(), "You are the product's own.\n")
+        self.assertEqual((w.folder / "given/common/agents/common.md").read_text(), "You are common.\n")
+        self.assertIn(("--agent", "helper:helper"), self.called())
+
+    def test_in_both_places_or_in_neither(self):
+        self.world.write_market()
+        self.failed(self.job(), "no plugin", "in both the marketplace and .agents/helper/")
+        self.world.git("rm", "-r", "--quiet", "plugins/helper")
+        self.world.commit()
+        shutil.rmtree(self.own)
+        self.failed(self.job(), "no plugin", "in neither the marketplace nor .agents/helper/")
+        self.assertFalse((self.world.folder / "arguments").exists())
+
+    def test_no_other_image(self):
+        (self.own / "agent.json").write_text(json.dumps(self.world.agent_json | {"image": "web"}))
+        (self.workspace / ".agents/images/web").mkdir(parents=True)
+        (self.workspace / ".agents/images/web/Dockerfile").write_text("ARG BASE\nFROM $BASE\n")
+        self.failed(self.job(), "no plugin", "the agent's image is web")
+        self.assertFalse((self.world.folder / "arguments").exists())
+
+
 class OneReason(Shell):
     def test_each_that_the_container_names(self):
         for reason, code in (("no key", 10), ("no plugin", 11), ("usage limit", 12), ("time limit", 13), ("crash", 14), ("ended without an answer", 15)):

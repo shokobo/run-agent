@@ -16,7 +16,7 @@ from pathlib import Path
 import yaml  # PyYAML: GitHub reads action.yml with a full reader, so a test may not have a smaller one
 
 sys.path.append(str(Path(__file__).resolve().parent.parent / "prepare"))
-from standins import heard  # noqa: E402
+from standins import GIT_ENV, heard  # noqa: E402
 
 TOKENS = re.compile(r"\s*(?:('(?:[^']|'')*')|([a-z_][\w-]*(?:\.[\w-]+)*(?:\(\))?)|(==|!=|\|\||&&))", re.I)
 SIGINT_WAIT, SIGTERM_WAIT = 7.5, 2.5
@@ -135,7 +135,17 @@ class Job:
     def late(self):
         return self.minutes is not None and time.monotonic() >= self.began + 60 * self.minutes
 
+    def commit(self):
+        """What is in the workspace, as the commit that the run started on. GitHub's checkout leaves a clone."""
+        def git(*args):
+            return subprocess.run(["git", "-C", str(self.workspace), "-c", "maintenance.auto=false", *args], env=GIT_ENV, check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "--quiet", "--initial-branch=main")
+        git("add", "--all")
+        git("commit", "--quiet", "--allow-empty", "-m", "change")
+        return git("rev-parse", "HEAD")
+
     def run(self):
+        self.started_on = self.commit()
         self.began = time.monotonic()
         for step in self.definition["runs"]["steps"]:
             assert set(step) <= {"name", "id", "if", "shell", "working-directory", "run", "env", "uses", "with"}, step
@@ -174,6 +184,7 @@ class Job:
         output.touch()
         self.echo += "".join(f"  {k}: {v}\n" for k, v in env.items()).replace(self.token, "***")
         env = {**self.environment, "GITHUB_WORKSPACE": str(self.workspace), "GITHUB_ACTION_PATH": str(self.action), "GITHUB_ACTIONS": "true",
+               "GITHUB_SHA": self.started_on,
                "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(self.summary), **env}
         with self.log.open("a") as log:
             try:

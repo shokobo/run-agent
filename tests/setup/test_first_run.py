@@ -192,6 +192,7 @@ class WhatDidNotPass(Ready):
     def test_every_reason_of_the_action_has_its_next_step(self):
         listed = re.findall(r"^\| `([a-z ]+)` \|", README.split("| `reason` | |")[1].split("A later step")[0], re.M)
         self.assertEqual((set(runs.NEXT), set(listed)), (set(REASONS), set(REASONS)))
+        self.assertIn("in the marketplace or in .agents/helper/ of example/product", runs.NEXT["no plugin"].format(file="x", agent="helper", product="example/product"))
         steps = set()
         for reason in REASONS:
             with self.subTest(reason=reason):

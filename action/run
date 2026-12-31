@@ -121,7 +121,7 @@ def run():
     until = float(os.environ["BEGAN"]) + 60 * int(os.environ["TIME_LIMIT"])
     container, outside = memory / "container", memory / "outside"
     wants = prepare(agent, container, outside, until)
-    output(marketplace=wants["marketplace"], versions=wants.get("versions", ""))
+    output(marketplace=wants["marketplace"], product=wants.get("product", ""), versions=wants.get("versions", ""))
     if wants["image"] != IMAGE:
         raise Failed(NO_PLUGIN, f"the agent's image is {wants['image']}, and only {IMAGE} can be built so far")
     lost = run_container(agent, container, outside, memory / "answer", until)
