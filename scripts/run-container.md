@@ -61,7 +61,7 @@ flowchart LR
 
 ## Out
 
-`answer.md` in the folder `--out`: the session's last message. Or `reason`: one of these on the first line, the detail below.
+`answer.md` in the folder `--out`: the session's last message. Or `reason`: one of these on the first line, the detail below. After "unsaved work" there are both.
 
 | Exit | Reason | When |
 |---|---|---|
@@ -72,14 +72,31 @@ flowchart LR
 | 13 | time limit | The agent was still working |
 | 14 | crash | Anything else, the machine's Docker, the image and the network included |
 | 15 | ended without an answer | The last message was empty |
+| 16 | unsaved work | Answered, but [work of the agent is lost](#the-look-for-unsaved-work), or it could not be looked at whether it is |
 | 2 | (no file) | Called wrongly. Nothing was started, and the keys were not touched |
-| 130, 143 | (no file) | Cancelled |
+| 130, 143 | (no file) | Cancelled. During the look for unsaved work: both files, with "unsaved work" |
 
 **The log** is at most 25 lines, all of them the script's own words, or those of `renew` on why it failed. Nothing from inside the container is in it, so an agent cannot give a command to what reads the log, as GitHub's runner does. A log that nobody reads is not waited for.
 
 **`reason`** has three lines at most: the reason, the script's detail, and after `It said:` up to 600 characters of the last error from inside, on that one line, with any sign but the plainest replaced by `?`.
 
 **`answer.md`** is the agent's own text, unchanged but for keys. Do not print it to a log.
+
+## The look for unsaved work
+
+All that the agent wrote is gone with its container. So `start-agent` waits for Claude Code to end. If its exit code is 0, `start-agent` ends whatever the agent has left running and starts `find-unsaved`, in the container, as the agent's user and behind the same walls.
+
+- **Where:** every folder that the agent can write to, at any depth. Links are not followed.
+- **What a clone is:** a folder with files whose `.git` has what git needs to call it a repository (a `HEAD` with a branch or commit, `objects` and `refs`), or a worktree of a repository. An empty `.git`, a marker file, a bare repository and pieces of a repository are none, and say nothing.
+- **Which clones:** those of the product's repository. That is one with a remote at the same address as a remote of `--checkout`, in any form of address, or one without a remote on another machine that has the commit that was checked out. If `--checkout` names no remote, every clone counts.
+- **Files:** those that `git status` shows as changed or new. Ignored ones do not count, nor does a file that is exactly as git itself writes it. One that was moved counts as two. Missing files count, unless more are missing than there: such a clone was made without its files, or with a few of them. So an agent that deletes more than half of all files, and does not commit that, is not found out.
+- **Commits:** those on a `HEAD`, a branch or a stash that no remote branch in the clone has, and that nothing holds which the remote lists: its branches, tags and pull requests, as they are at that moment. The remote is asked only if there are any. Then git may load the history of what is listed, without files, into the clone. Without an answer in 20 seconds, what is known by then counts. GitHub keeps a pull request's commits after its branch was merged in another form and deleted. What the remote lists no more, such as a branch that was deleted without a pull request, counts as lost.
+- **How long:** 60 seconds at most, and within `--time-limit`.
+- **If the agent stops all programs of its user,** `start-agent` is one of them. Once there is a result, `run-container` tells it to go on, every 2 seconds.
+- **What comes out:** the two numbers. If a clone of the product, or one of which it cannot be told whose it is, cannot be read, or the look takes too long, that is "unsaved work" as well, and the detail says that it could not be looked at. A closed folder in such a clone is enough, unless git ignores it. One elsewhere is no reason.
+- **What is not found:** work in a clone that was deleted, or broken so that it is none any more, such as one without its `HEAD`. Work in a bare repository that no worktree belongs to. A clone whose folder, or one around it, the agent closed. Work that an agent hides.
+
+A run that failed for another reason keeps that one, and nothing is looked for.
 
 ## What holds
 
@@ -105,11 +122,13 @@ flowchart LR
 9. **A crash of the script stores no key.** The script and the docker clients that it starts are kept out of core dumps, whatever the machine's settings. Where the limit on core dumps is 0 and cannot be raised to 1, and crashes go to a program, the script refuses to start: with 0, the kernel would still hand the memory over.
 10. **An agent cannot disturb a renewal.** The logins that are renewed are files that only the outside can change: in the container their folder is mounted read-only. Each is replaced in one step, so a program reads the old one or the new one, whole. Nothing for it runs in the container, and nothing is read from there. An agent that removes its own link in `/run/agent/keys` harms only itself; `/run/logins/<name>` stays.
 11. **What renews is out of reach:** the app's private key, the login that reads the agent's keys, GitHub's signed note and what a job asks for it with are in no file, environment or process that the container can see.
+12. **What the agent prints or leaves running does not hide unsaved work.** The result of the look is the last line from the container, written after all other processes of the agent's user were killed: once before the look and once after it, as git runs programs that a clone's settings name. If that line is missing, or is anything but two numbers, it could not be looked at. Nothing of a clone leaves the container but these numbers.
 
 ## What does not
 
 - **The agent can send out what it can read:** all public addresses are open to it, and so are names. It can also write a key in another form (encoded, or in parts), which is then not recognised in the answer.
 - **Building `--image` is not behind these walls.** Its `RUN` lines run as root in an ordinary build container, on Docker's normal network: they reach the internet, this machine and what is around it. They get no key. Give only a Dockerfile that you would run yourself, never one that an agent or a stranger can change.
+- **The look for unsaved work finds what was forgotten, not what an agent hides.** It has the agent's own rights. An agent can delete its clone, have git ignore a file, or note a push that never was. On a machine that lets a process change another one of the same user (`kernel.yama.ptrace_scope` 0), it can also change `start-agent` itself. Commits that only git's own log of the clone still has, and ignored files, are not counted.
 - **A flaw in the kernel** is not stopped by a container.
 - **A key that was given can be misused** as long as it is valid.
 - **When the script is killed outright** (SIGKILL), its network stays, empty: `docker network ls --filter label=run-agent`. So does the folder of `--keys` with the logins that are renewed, which end within the hour.

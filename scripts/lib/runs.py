@@ -54,6 +54,10 @@ NEXT = {
     "crash": "Open the run: the end of its log says what failed. If that is the runner, or Docker on it, correct it there. If it names nothing that you can correct, a second try may be enough. " + SAME,
     "ended without an answer": "The agent ended, and its last message was empty. Run the same command again: it makes a new test run. If that ends the same way, "
                                "the agent's plugin has to say that it ends with an answer.",
+    "unsaved work": "The agent changed something in its clone that it did not push, and the clone is gone. Read its answer, which can hold the lost text: "
+                    "it is at the end of the run's page, under Artifacts. If work is lost again, "
+                    "the agent's plugin has to say that it pushes all before it ends. If the run says that it could not be looked at, and says so again, the plugin has to say that "
+                    "it removes a broken or very large clone, and one with a folder that it has closed to itself, before it ends. " + SAME,
     "cancelled": "Somebody cancelled it, or a `timeout-minutes` of {file} was over. If it was the time, give the job more there, on main. " + SAME,
 }
 REFUSED = ("Open the run: its page says why GitHub did not start it. If it says that an action is not allowed, allow shokobo/run-agent@* and actions/* at "

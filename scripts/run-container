@@ -33,8 +33,12 @@ IN_CONTAINER = "/run/agent"  # in memory; start-agent unpacks everything there
 LOGINS = "/run/logins"  # in the container, read-only: the logins that are renewed
 
 NO_KEY, NO_PLUGIN, USAGE_LIMIT = "no key", "no plugin", "usage limit"
-TIME_LIMIT, CRASH, NO_ANSWER = "time limit", "crash", "ended without an answer"
-EXIT = {NO_KEY: 10, NO_PLUGIN: 11, USAGE_LIMIT: 12, TIME_LIMIT: 13, CRASH: 14, NO_ANSWER: 15}
+TIME_LIMIT, CRASH, NO_ANSWER, UNSAVED = "time limit", "crash", "ended without an answer", "unsaved work"
+EXIT = {NO_KEY: 10, NO_PLUGIN: 11, USAGE_LIMIT: 12, TIME_LIMIT: 13, CRASH: 14, NO_ANSWER: 15, UNSAVED: 16}
+
+LOOK = 60  # seconds that start-agent gives the look for unsaved work, within the time limit
+WAKE = 2  # seconds
+SESSION_ENDED, FOUND = b"run-agent: the session has ended", rb"run-agent: unsaved (\d{1,9}) (\d{1,9})"  # its last lines
 
 MAX_KEYS, MAX_VALUES, MAX_PLUGIN, MAX_TASK = 64 << 10, 1 << 20, 32 << 20, 4 << 20  # bytes
 # What the agent prints is read in steps of READ. Of it, at most LAST_LINES lines of at most MAX_LINE
@@ -59,6 +63,14 @@ class Failed(Exception):
     def __init__(self, reason, detail, said=""):
         super().__init__(detail)
         self.reason, self.detail, self.said = reason, detail, said
+
+
+class Unsaved(Failed):
+    """The agent has answered, and work of its own is lost with its container, or may be."""
+
+    def __init__(self, detail, answer):
+        super().__init__(UNSAVED, detail)
+        self.answer = answer
 
 
 class Cancelled(Exception):
@@ -262,12 +274,14 @@ class Tail:
 
 
 class Events:
-    """Of all that Claude Code prints, its first event and its result. The agent runs as the same user
-    and can write here too, so any line may be anything."""
+    """Of all that Claude Code prints, its first event and its result; and the last line, which is start-agent's
+    own if that ended well. The agent runs as the same user and can write here too, so any other line may
+    be anything."""
 
     def __init__(self):
         self.line, self.too_long, self.skipped = bytearray(), False, False
         self.init, self.tries, self.last = None, 0, collections.deque(maxlen=LAST_LINES)
+        self.ending = b""
 
     def take(self, data):
         first, *more = data.split(b"\n")
@@ -289,6 +303,8 @@ class Events:
             self.init = self.event(self.line, "system", "init")
         if re.search(rb'"type"\s*:\s*"result"', self.line):
             self.last.append(bytes(self.line))
+        if self.line or self.too_long:
+            self.ending = bytes(self.line[:100])
         self.line.clear()
         self.too_long = False
 
@@ -671,6 +687,18 @@ class Run:
                          else "the last message is empty")
         return text
 
+    @staticmethod
+    def check_saved(events, answer):
+        """Raises if work is lost, or if it is not known. Only numbers of what start-agent says are used."""
+        found = re.fullmatch(FOUND, events.ending)
+        if not found:
+            raise Unsaved("whether all of the agent's work was pushed could not be looked at: a clone cannot be read, "
+                          f"or it took more than {LOOK} seconds", answer)
+        files, commits = map(int, found.groups())
+        if files or commits:
+            raise Unsaved(f"the agent left {files} changed or new file{'s' * (files != 1)} and {commits} commit{'s' * (commits != 1)} "
+                          "that the remote does not have", answer)
+
     def go(self):
         args = self.args
         if not self.keys.get("claude", b"").strip():
@@ -720,7 +748,7 @@ class Run:
             "--memory", args.memory, "--memory-swap", args.memory, "--pids-limit", str(args.processes),
             "--tmpfs", f"{IN_CONTAINER}:{memory}", "--tmpfs", f"/home/node:{memory}", "--tmpfs", f"/tmp:{memory}",
             *mount(args.checkout, "/checkout"), *(mount(self.logins.folder, LOGINS) if self.logins.inside else ()),
-            "--env", "HOME=/home/node", "--env", f"AGENT={args.agent or ''}"])
+            "--env", "HOME=/home/node", "--env", f"AGENT={args.agent or ''}", "--env", f"LOOK_SECONDS={LOOK}"])
         agent = self.child("docker", "start", "--attach", "--interactive", self.agent,
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         started = time.monotonic()
@@ -738,11 +766,34 @@ class Run:
             raise over
         if events.init:
             self.check_plugins(events.init, plugins)
-        if not self.wait(lambda: self.ended(agent), left()):
-            raise over
+        woken = 0
+
+        def ended():
+            """An agent that stops all its processes stops start-agent as well. So once there is a result, that is
+            told to go on, from outside."""
+            nonlocal woken
+            if self.ended(agent):
+                return True
+            if events.last and time.monotonic() - woken > WAKE:
+                with contextlib.suppress(Failed):
+                    docker("kill", "--signal", "CONT", self.agent, timeout=5)
+                woken = time.monotonic()
+            return False
+        stopped = None
+        try:
+            if not self.wait(ended, left()):
+                stopped = over
+        except Cancelled as e:
+            stopped = e
+        if stopped:
+            if events.ending != SESSION_ENDED:
+                raise stopped
+            raise Unsaved("whether all of the agent's work was pushed could not be looked at before the run had to end",
+                          self.verdict(0, events, ""))
         if wall.poll() is not None:
             raise Failed(CRASH, "the container that holds the agent's network ended before the agent")
         text = self.verdict(agent.returncode, events, errors.text())
+        self.check_saved(events, text)
         log(f"the agent has answered after {time.monotonic() - started:.0f} seconds")
         return text
 
@@ -827,6 +878,8 @@ def main():
         answer = Keys(run.given).out_of(text)
     except Failed as e:
         failed = e
+        if isinstance(e, Unsaved):
+            answer = Keys(run.given).out_of(e.answer)
     except Cancelled:
         pass
     except Exception as e:  # noqa: BLE001 - anything else must be reported and cleaned up after too
@@ -841,12 +894,13 @@ def main():
         except Failed as e:
             failed = Failed(CRASH, f"{failed.reason}, {failed.detail}; and what it made {e.detail}" if failed else f"what it made {e.detail}",
                             failed.said if failed else "")
-    if run.signal and not (failed and failed.reason == CRASH):
+    if run.signal and not (failed and failed.reason in (CRASH, UNSAVED)):
         log("cancelled; nothing is left")
         return 128 + run.signal
     try:
-        if not failed:
+        if not failed or failed.reason == UNSAVED:
             (out / "answer.md").write_text(answer, encoding="utf-8", errors="replace")
+        if not failed:
             return 0
     except OSError as e:
         failed = Failed(CRASH, "answer.md cannot be written", str(e))
@@ -855,7 +909,8 @@ def main():
     log(f"{failed.reason}: {failed.detail}" + ("; more in the file named reason" if said else ""))
     with contextlib.suppress(OSError):
         (out / "reason").write_text(f"{failed.reason}\n{plain(failed.detail)}\n" + (f"It said: {said}\n" if said else ""))
-    return EXIT[failed.reason]
+    # Whoever ended the run while the look went on can still have the answer.
+    return 128 + run.signal if run.signal and failed.reason == UNSAVED else EXIT[failed.reason]
 
 
 if __name__ == "__main__":

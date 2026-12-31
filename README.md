@@ -42,7 +42,7 @@ The line with `if:` keeps the schedule off until the repository variable `AGENTS
 
 | Output | |
 |---|---|
-| `state` | `answered` or `failed`. The step is green only for `answered`: the agent ended normally, its answer is not empty, and the answer is kept |
+| `state` | `answered` or `failed`. The step is green only for `answered`: the agent ended normally, left no unsaved work, its answer is not empty, and the answer is kept |
 | `reason` | Empty for `answered`, otherwise one of these |
 
 | `reason` | |
@@ -53,13 +53,25 @@ The line with `if:` keeps the schedule off until the repository variable `AGENTS
 | `time limit` | `time-limit` was over |
 | `crash` | Anything else: the checkout, the runner, Docker, Claude Code, keeping the answer, or cleaning up |
 | `ended without an answer` | The agent's last message was empty |
+| `unsaved work` | The agent answered, and [work of its own is lost](#work-that-is-lost), or it could not be looked at whether it is. The answer is kept |
 | `cancelled` | Somebody cancelled the run, or a `timeout-minutes` of the workflow was over |
 
 A later step reads them with `if: always()` and `steps.<id>.outputs.reason`. A job that ends before the action's first step has no outputs.
 
-- **The answer** is the agent's last message. It is the file `answer.md` in the run's artifact `answer-<agent>`, for as long as the repository keeps artifacts. It is in neither the log nor the summary. One agent can run once in a workflow run: a second artifact of the same name is refused, and that run says `crash`.
+- **The answer** is the agent's last message. It is the file `answer.md` in the run's artifact `answer-<agent>`, for as long as the repository keeps artifacts: after `answered`, and after `unsaved work`, as it can hold the text that was lost. It is in neither the log nor the summary. One agent can run once in a workflow run: a second artifact of the same name is refused, and that run says `crash`.
 - **The run's summary** shows the state, the reason with its detail, and the commits of the action and of the marketplace. After a failure in the container it also shows the last error from inside, without keys, at most 600 plain characters. Whoever can see the run can read that. If the workflow names a branch or tag of the action, its commit is asked of GitHub when the run starts.
 - **The versions of its keys** that a run was given stand in a notice on its page after an answer, such as `Agent helper used these versions of its keys: claude 3, github-app 2`. The numbers are no secret. [`scripts/agent setup`](#setting-an-agent-up) reads them there.
+
+### Work that is lost
+
+An agent that changes the product works in a clone inside its container, and the clone is gone when the container is. So when the agent has ended normally, a program in the container [looks at every clone and worktree of the product's repository](scripts/run-container.md#the-look-for-unsaved-work). The run fails with `unsaved work` if one holds
+
+- a file that is changed or new, and not ignored, or
+- a commit on its `HEAD`, a branch or a stash that nothing at the remote holds: no branch, tag or pull request there.
+
+It fails so too if that could not be looked at. An agent that made no clone, or pushed everything, has nothing to fear, also when its pull request was merged and the branch deleted meanwhile. A clone of another repository does not count. The log, the summary and the outputs say how many files and commits there were, and no name or text of them.
+
+**This finds work that was forgotten, not work that an agent hides.** The look has the agent's own rights: one that deletes its clone, or changes what git ignores in it, is not found out. Nor is work in a clone so broken that it is no repository any more, in one inside a closed folder, or in a bare repository: [what is not found](scripts/run-container.md#the-look-for-unsaved-work).
 
 ### What it needs
 

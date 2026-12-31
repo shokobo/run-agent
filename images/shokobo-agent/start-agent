@@ -1,6 +1,7 @@
 #!/bin/bash
-# Starts Claude Code in the agent's container. Standard input is a tar with all that the agent gets:
-# task, keys/, values/ and plugins/. It is unpacked in memory; no key is ever an argument.
+# Runs Claude Code in the agent's container, and then looks for work that would be lost with it. Standard
+# input is a tar with all that the agent gets: task, keys/, values/ and plugins/. It is unpacked in memory;
+# no key is ever an argument.
 set -euo pipefail
 umask 077
 cd /run/agent
@@ -29,4 +30,19 @@ done
 [ -z "${AGENT:-}" ] || args+=(--agent "$AGENT")
 
 cd /checkout
-exec claude "${args[@]}" </run/agent/task
+# Its exit code decides, as if it were this program's own. The agent's errors go out, and none of this shell's.
+exec 3>&2 2>/dev/null
+# An agent that ends programs by their name can hit this one too. What it starts hears these signals as before.
+trap : TERM INT HUP
+code=0
+claude "${args[@]}" </run/agent/task 2>&3 3>&- || code=$?
+[ "$code" = 0 ] || exit "$code"
+
+# run-container reads the last line that is printed here. So before each of these two, all else that runs as
+# this user is ended: whatever the agent has left running, and what git started for the look. This shell
+# and what belongs to root stay. Only numbers are said, never a name or a text from a clone.
+kill -9 -1 || true
+printf '\nrun-agent: the session has ended\n'
+found=$(timeout --signal=KILL "$LOOK_SECONDS" find-unsaved 3>&-) || found=unknown
+kill -9 -1 || true
+printf '\nrun-agent: unsaved %s\n' "$found"

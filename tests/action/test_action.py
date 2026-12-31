@@ -2,6 +2,7 @@
 `prepare` is the real one, against the stand-ins for Google and GitHub of tests/prepare. A few lines of
 shell take the place of `run-container`; tests/container/test_whole_action.py has the real one.
 """
+import contextlib
 import json
 import os
 import re
@@ -70,15 +71,29 @@ class Case(unittest.TestCase):
         else:
             self.assertEqual(state, "failed", self.said)
             self.assertIn(job.conclusion, ("failure", "cancelled"))
-            self.assertIn(reason, ("no key", "no plugin", "usage limit", "time limit", "crash", "ended without an answer", "cancelled"))
+            self.assertIn(reason, ("no key", "no plugin", "usage limit", "time limit", "crash", "ended without an answer", "unsaved work", "cancelled"))
             self.assertIn(f"| Reason | `{reason}` |", self.shown)
-            self.assertEqual(job.artifacts, {})
+            self.assertIn(list(job.artifacts), ([], [f"answer-{job.inputs['agent']}"]) if reason == "unsaved work" else ([],))
+        self.assertEqual(f"| Answer | the artifact `answer-{job.inputs['agent']}` of this run |" in self.shown, bool(job.artifacts))
         self.assertIn(f"| State | `{state}` |", self.shown)
         self.assertRegex(self.shown, r"\A### Agent [a-z(][^\n]*\n\n\| \| \|\n\|---\|---\|\n(\| [A-Z][a-z ]+ \| [^|\n]+ \|\n)+\n\Z")
         for secret in self.world.secrets():
             for text in (self.said, self.shown, job.echo):
                 self.assertNotIn(secret, text)
             self.assertNotIn(secret.encode(), self.world.seen_by("arguments"))
+
+    @contextlib.contextmanager
+    def tells_why(self):
+        """Prints a failure at once, with what was going on: unittest does so only when all tests are done, and
+        a run of them that is ended before says nothing."""
+        began = time.monotonic()
+        try:
+            yield
+        except BaseException as e:
+            running = subprocess.run(["ps", "-eo", "pid,ppid,stat,etimes,wchan:20,args"], capture_output=True, text=True).stdout.splitlines()
+            print(f"\n{self.id()} failed after {time.monotonic() - began:.1f} s, load {os.getloadavg()}: {type(e).__name__}: {e}", getattr(self, "said", ""),
+                  *(line for line in running if str(self.world.folder) in line), sep="\n", file=sys.stderr, flush=True)
+            raise
 
     def nothing_runs(self):
         """Only this test's programs have its folder in their command line. `keeper` needs a moment to see that
@@ -207,7 +222,7 @@ class Answered(Shell):
 class OneReason(Shell):
     def test_each_that_the_container_names(self):
         for reason, code in (("no key", 10), ("no plugin", 11), ("usage limit", 12), ("time limit", 13), ("crash", 14), ("ended without an answer", 15)):
-            with self.subTest(reason):
+            with self.subTest(reason), self.tells_why():
                 self.ends(reason, code, "it's so; (really)", said="Resets at 3pm, unique words")
                 job = self.job()
                 self.failed(job, reason, "it's so; (really)")
@@ -225,6 +240,31 @@ class OneReason(Shell):
             with self.subTest(lines):
                 self.how(lines)
                 self.failed(self.job(), reason, says)
+
+    LOST = "the agent left 1 changed or new file and 2 commits that the remote does not have"
+
+    def loses(self, code=16):
+        """Lines for `how`: an answer, and work that is lost."""
+        return f"""{self.ANSWER}; printf '%s\\n' "unsaved work" "{self.LOST}" >"$out/reason"; exit {code}"""
+
+    def test_work_that_is_lost_fails_the_run_and_its_answer_is_kept(self):
+        self.how(self.loses())
+        job = self.job()
+        self.failed(job, "unsaved work", self.LOST)
+        self.assertEqual(job.artifacts, {"answer-helper": {"answer.md": b"The answer is forty-two.\n"}})
+        self.assertIn(f"::error::Agent helper failed: unsaved work: {self.LOST} (its answer is the artifact answer-helper of this run)\n", self.said)
+        self.assertNotIn("::notice::", self.said)
+        for text in (self.said, self.shown, job.echo):
+            self.assertNotIn("forty-two", text)
+
+    def test_work_that_is_lost_and_an_answer_that_is_not_kept(self):
+        self.quick_prepare()
+        self.how(self.loses())
+        job = self.job(prepare_job=lambda job: setattr(job, "upload", lambda given: False))
+        self.failed(job, "unsaved work", f"{self.LOST}; and its answer could not be kept")
+        self.assertEqual(job.artifacts, {})
+        self.how(self.loses().replace(self.ANSWER, "true"))
+        self.failed(self.job(), "unsaved work", f"{self.LOST}; and its answer could not be kept")
 
     def test_what_prepare_says(self):
         w = self.world
@@ -306,6 +346,13 @@ class TheTime(Shell):
         self.how(f"trap '{self.ANSWER}; exit 0' TERM; sleep 60 & wait")
         self.assertEqual(self.job(time_limit="1").outputs["state"], "answered")
 
+    def test_it_is_over_while_lost_work_is_looked_for(self):
+        self.minutes_of(3)
+        self.how(f"trap '{self.ANSWER}; printf \"unsaved work\\nnot looked at\\n\" >\"$out/reason\"; exit 143' TERM; sleep 60 & wait")
+        job = self.job(time_limit="1")
+        self.failed(job, "unsaved work", "not looked at")
+        self.assertEqual(list(job.artifacts), ["answer-helper"])
+
     def test_it_fits_into_the_jobs(self):
         """The README's example leaves 5 minutes of the job's own."""
         default = int(Job(self.world.folder, self.workspace, {}, {}, "").inputs["time-limit"])
@@ -340,6 +387,11 @@ class Cancelled(Shell):
         started = self.world.folder / "started"
         self.how(f"trap 'kill %1; exit 143' TERM; sleep 60 & touch {started}; wait")
         self.assertLess(self.cancelled(lambda at: started.exists()), 7)
+
+    def test_while_lost_work_is_looked_for(self):
+        started = self.world.folder / "started"
+        self.how(f"trap '{self.ANSWER}; printf \"unsaved work\\nnot looked at\\n\" >\"$out/reason\"; kill %1; exit 143' TERM; sleep 60 & touch {started}; wait")
+        self.cancelled(lambda at: started.exists())
 
     def test_when_the_step_has_to_be_killed(self):
         """A container that takes long to end: GitHub kills the step after 10 seconds, and only the step."""
@@ -452,6 +504,10 @@ sys.stdin.read()"""
     def test_it_is_over_after_the_agent_failed(self):
         self.how("""trap '' TERM; sleep 4; printf '%s\\n' "usage limit" "as it says" >"$out/reason"; exit 12""")
         self.assertEqual(self.late(minutes=3 / 60), "usage limit")
+
+    def test_it_is_over_before_the_answer_of_lost_work_is_kept(self):
+        self.how("""echo x >"$out/answer.md"; printf '%s\\n' "unsaved work" "as it says" >"$out/reason"; exit 16""")
+        self.assertEqual(self.late(minutes=8 / 60, slow={"keep": 9}), "unsaved work")
 
     def test_it_is_over_in_the_steps_around_it(self):
         self.assertEqual(self.late(folders=0, minutes=0), "crash")

@@ -13,9 +13,9 @@ sys.path.insert(0, str(SCRIPTS / "lib"))
 from common import NO_KEY, NO_PLUGIN  # noqa: E402
 
 USAGE_LIMIT, TIME_LIMIT, CRASH, NO_ANSWER = "usage limit", "time limit", "crash", "ended without an answer"
-CANCELLED = "cancelled"
+CANCELLED, UNSAVED = "cancelled", "unsaved work"
 KEYS_IN = ("container", "outside")  # the folders of a run's memory that hold keys
-REASONS = (NO_KEY, NO_PLUGIN, USAGE_LIMIT, TIME_LIMIT, CRASH, NO_ANSWER, CANCELLED)
+REASONS = (NO_KEY, NO_PLUGIN, USAGE_LIMIT, TIME_LIMIT, CRASH, NO_ANSWER, UNSAVED, CANCELLED)
 
 
 class Failed(Exception):
