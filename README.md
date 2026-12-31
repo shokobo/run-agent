@@ -276,15 +276,17 @@ Then, only if every line up to here is "ok":
 | Destroys the app's keys that were replaced | Every older version of `agent-<agent>-github-app`, so that no run can fetch one, whatever you said about the schedule. Never the version that the test used, nor one that holds the same key. If one of them cannot be read, or the run did not say that it used the newest, none is destroyed. The list before you press Enter names them |
 
 - **A test counts** only if the run says that it used the newest version of each of the agent's keys, and it had the workflow file and the `.agents/config.yml` that `main` has now. For some minutes, seldom hours, after a key was stored, Google can still give out the one before it. An older commit of this action does not say which version it was, so its runs do not count: write a newer one into the workflow. Otherwise the next run of the command makes a new one. Once the schedule is on, the last daily run counts as a test too. A run that GitHub skipped never does.
+- **That the schedule is on does not show that the agent runs by it.** GitHub can start a schedule many hours late, or not at all. So the command, with `--check` too, names the last run by the schedule since `AGENTS_ON` was last changed: when it was, how it ended, and its link. If there was none yet, it says so, and when to look again. Once a run that was due after that is more than 12 hours late, it says that one is missing, since when, and what to do. If it cannot know that the workflow file had the same times then, it says that first. It works out the times only of a schedule that is every day and in UTC. For any other it names the rule, and you compare. The exit code is 0 all the same.
+- **"It is at work"** is said of the test once a runner has begun a job of it. Until then it waits.
 - **Ctrl-C or a closed terminal does not end the test.** The same command finds the run again, by its number in `~/.config/<product>-agents/<agent>/test.json`, and starts no second one. It never starts one while another run of that workflow is going.
 - **What others wrote stands apart.** The agent's answer, and what GitHub or a run says, is printed in short rows that begin with `  | `. Every other line is the command's own.
-- **It never switches a schedule off.** If something is not right any more, it says so, and that the schedule stays on.
+- **It never switches a schedule off.** If something is not right any more, it says so, and that the schedule stays on, or, if the workflow itself is not right, that `AGENTS_ON` still names the agent.
 
 **You can stop at any time.** It says what to do next. Mostly that is to run the same command again: it goes on with what is missing. When all is right, it opens nothing and changes nothing. `--check` never opens or changes anything, and needs no terminal.
 
 | Exit code | |
 |---|---|
-| 0 | All is right, and the agent runs by its schedule. Each line that says "ok" was asked in this run |
+| 0 | All is right, and the schedule is on. The last lines say whether a run by it was seen, or is missing. Each line that says "ok" was asked in this run |
 | 1 | Something is missing or differs, or the schedule is off |
 | 2 | It stopped: by you, or because something could not be read or made |
 

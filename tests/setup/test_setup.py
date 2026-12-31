@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent.parent / "scripts/lib")]
 import browser  # noqa: E402
+from actions_site import stamp  # noqa: E402
 from github_site import FULL, ORG, ORG_ID, OWNER_ID, RIGHTS, Site, account, answer  # noqa: E402
 
 APPS = f"https://github.com/organizations/{ORG}/settings/apps/example-helper"
@@ -26,8 +27,12 @@ CHANGES = ("POST", "/gh/repos/example/product/actions/workflows/agent-helper.yml
     ("PATCH", "/gh/repos/example/product/actions/variables/AGENTS_ON")
 
 
-RUNS = ("All of this is right. Nothing is left to do with this command.\n"
-        "helper runs every day, at 12:40 UTC: https://github.com/example/product/actions/workflows/agent-helper.yml\n")
+DUE = "helper is to run every day, at 12:40 UTC: https://github.com/example/product/actions/workflows/agent-helper.yml\n"
+UTC = r"\d{4}-\d\d-\d\d \d\d:\d\d UTC"
+# The last words when all is right: a run by the schedule was seen since the list was changed, or none was.
+SEEN = rf"\nAll of this is right\. Nothing is left to do with this command\.\nThe last run by the schedule: {UTC}\. It ended [^\n]+: https://\S+/actions/runs/\d+\n" + re.escape(DUE)
+NOT_SEEN = (rf"\nAll of this is right, as far as it can be known now\.\nGitHub shows no run by the schedule since AGENTS_ON was last changed, {UTC}\. "
+            rf"So it is not known that helper runs by itself\.\n(The last one before that: [^\n]+\n)?{re.escape(DUE)}Look again after {UTC}, with --check: ")
 
 
 def oks(text):
@@ -47,12 +52,18 @@ class Case(unittest.TestCase):
         self.assertEqual(ran.code, 0, ran.text)
         last = ran.text.split("Reading all of it back:")[-1]
         self.assertEqual((len(oks(last)), "DIFFERS" in last, "NOT READ" in last), (LINES, False, False), ran.text)
-        self.assertIn(RUNS, ran.text)
+        self.all_right(ran)
         self.assertIn("webhook", ran.text)
         self.clean(ran)
         if opened is not None:
             self.assertEqual([u for u in ran.opened if not u.startswith("file:")], opened)
             self.assertEqual(len([u for u in ran.opened if u.startswith("file:")]), len(ran.opened) - len(opened))
+
+    def all_right(self, ran):
+        """That the agent runs by itself is said only if a run by the schedule was seen."""
+        there = self.site.actions
+        seen = any(r["event"] == "schedule" and r["conclusion"] not in (None, "skipped") and r["created_at"] > stamp(there.changed) for r in there.runs)
+        self.assertRegex(ran.text, SEEN if seen else NOT_SEEN)
 
     def not_ready(self, ran, *says, code=1, opened=()):
         self.assertEqual(ran.code, code, ran.text)

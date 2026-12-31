@@ -506,7 +506,7 @@ class Setup:
             say(f"The schedule could not be turned on: {e}.", *in_their_words(getattr(e, "said", "")))
             return
         self.next = f"The schedule of {agent} is on. {AGAIN}"
-        say(f"The schedule is on: {agent} runs {self.runs.when}.")
+        say(f"The schedule is on: {agent} is to run {self.runs.when}.")
 
 
 def what_to_do(check, checked):
@@ -558,18 +558,19 @@ def ending(setup, product, agent, checked):
     if app.notes:
         say("", "Look at this too:", *(f"  {line}" for line in app.notes))
     wrong = [c for c in setup.found if not c.ok]
-    runs_by_itself = f"{agent} runs {setup.runs.when or 'by its schedule'}: {setup.runs.page}"
+    can_start = setup.workflow and setup.workflow.ok and setup.schedule and setup.schedule.ok
+    all_right, by_schedule = setup.runs.by_schedule(setup.switch.since) if can_start else ("", ())
     if not wrong:
-        say("", "All of this is right. Nothing is left to do with this command.", runs_by_itself)
+        say("", all_right, *by_schedule)
         return 0
     if wrong == [setup.schedule] and setup.schedule.missing:
         head = f"{agent} answered. Its schedule is off, so it does not run by itself."
     elif wrong == [setup.older]:
-        head = f"{runs_by_itself}\nOne thing is left: a replaced key."
+        head = "\n".join((*by_schedule, "One thing is left: a replaced key."))
     else:
         head = f"NOT READY: {len(wrong)} of these {'is' if len(wrong) == 1 else 'are'} not right, or could not be read."
         if setup.schedule and setup.schedule.ok:
-            head += f"\nThe schedule is on, and stays on: {runs_by_itself}"
+            head = "\n".join((head, "The schedule is on, and stays on." if can_start else f"{schedule.NAME} names {agent}, and that stays so.", *by_schedule))
     steps = next_steps(setup)
     first = what_to_do(steps[0], checked)
     say("", head, f"Next: {first}")

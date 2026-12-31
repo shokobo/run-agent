@@ -6,6 +6,7 @@ replaced, against a stand-in for GitHub Actions. What must hold, whatever happen
 - The schedule goes on only after that and a typed `yes`, and no other name in the list is lost.
 - Only replaced versions of the app's key are destroyed, only after that, and nothing if one was not read.
 """
+import calendar
 import concurrent.futures
 import fcntl
 import json
@@ -15,16 +16,17 @@ import signal
 import subprocess
 import sys
 import time
+import types
 import unicodedata
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent.parent / "action")]
-from actions_site import WORKFLOW, names, packed  # noqa: E402
+from actions_site import WORKFLOW, names, packed, stamp  # noqa: E402
 from google_store import DAY  # noqa: E402
 from test_keys_and_bot import APP, BOT, CLAUDE, Whole  # noqa: E402
-from test_setup import RUNS  # noqa: E402
+from test_setup import DUE, UTC  # noqa: E402
 
 import look  # noqa: E402
 import runs  # noqa: E402
@@ -89,7 +91,7 @@ class TheTest(Ready):
                      "Yours: one answer, which you type."):
             self.assertIn(text, first)
         parts = ("Testing helper: starting agent-helper.yml on main of example/product.", f"The run: {self.actions.link()}", "It waits for a runner.", "It is at work.",
-                 "  | All is well.\n  | Nothing was filed.\n", QUESTION, "The schedule is on: helper runs every day, at 12:40 UTC.", "The state now:", RUNS)
+                 "  | All is well.\n  | Nothing was filed.\n", QUESTION, "The schedule is on: helper is to run every day, at 12:40 UTC.", "The state now:", "as far as it can be known now.", DUE)
         self.assertEqual(sorted(parts, key=last.index), list(parts))
         self.assertEqual((self.actions.starts, self.actions.variables), ([{"ref": "main"}], {"AGENTS_ON": '["helper"]'}))
         self.assertEqual(ran.opened, [])
@@ -410,6 +412,45 @@ class TheWaiting(Ready):
                 self.right(ran)
                 self.assertEqual(len(self.actions.starts), 1)
 
+    def test_at_work_only_once_a_runner_has_begun_a_job(self):
+        """GitHub calls a run "in_progress" also when it is cancelled before that."""
+        self.actions.next = {"states": ("queued", "in_progress"), "steps": 0, "conclusion": "cancelled"}
+        ran = self.site.setup()
+        self.failed(ran, "It waits for a runner.", "it was cancelled before a runner took it")
+        self.assertNotIn("It is at work", ran.text)
+
+        self.untested()
+        self.actions.next = {"states": ("in_progress",), "steps": 0, "conclusion": None}
+
+        def begins():
+            if "It waits for a runner." in self.site.printed:
+                self.actions.runs[-1]["steps"] = 1
+            if "It is at work." in self.site.printed:
+                self.actions.end(self.actions.runs[-1], ends="success")
+                return True
+            return False
+        ran = self.site.setup(stop_when=begins, sent=signal.SIGCONT)
+        self.right(ran)
+        self.assertLess(ran.text.index("It waits for a runner."), ran.text.index("It is at work."))
+
+    def test_no_runner_for_a_run_that_github_calls_in_progress(self):
+        self.values("runs", NO_RUNNER=0.6)
+        self.actions.next = {"states": ("in_progress",), "steps": 0, "conclusion": None}
+        self.failed(self.site.setup(), "The test has no result yet: no runner took it", "`runs-on`")
+
+    def test_the_jobs_cannot_be_read_for_a_while(self):
+        left = [3]
+
+        def fails():
+            left[0] -= 1
+            return 502 if left[0] >= 0 else None
+        self.actions.next = {"states": ("in_progress",) * 8}
+        self.actions.fails["GET .*/actions/runs/\\d+/jobs"] = fails
+        ran = self.site.setup()
+        self.right(ran)
+        self.assertIn("It is at work.", ran.text)
+        self.assertNotIn("It waits for a runner.", ran.text)
+
     def test_github_says_nothing_for_a_while(self):
         gone = []
 
@@ -702,7 +743,7 @@ class TheSchedule(Ready):
 
     def test_a_look_that_fails_after_the_change(self):
         """L2: the change came about, so it is not said that it did not."""
-        for fails, says in ((1, "The schedule is on: helper runs every day"), (99, "GitHub took the change. It could not be read back: ")):
+        for fails, says in ((1, "The schedule is on: helper is to run every day"), (99, "GitHub took the change. It could not be read back: ")):
             with self.subTest(fails=fails):
                 site, left = self.untested(), [fails]
 
@@ -811,7 +852,7 @@ class TheSchedule(Ready):
         on = dict(self.actions.variables)
         self.google.set(secrets=self.google.state()["secrets"] | {CLAUDE: []})
         ran = site.setup(enter=0)
-        self.not_ready(ran, f"MISSING   the key {CLAUDE}", f"The schedule is on, and stays on: helper runs every day, at 12:40 UTC: {PAGE}", "Next: To make a new one")
+        self.not_ready(ran, f"MISSING   the key {CLAUDE}", f"The schedule is on, and stays on.\nThe last run by the schedule: ", DUE, "Next: To make a new one")
         self.assertEqual((self.actions.variables, self.actions.starts), (on, []))
 
     def test_it_is_on_and_the_last_daily_run_failed(self):
@@ -833,7 +874,7 @@ class TheSchedule(Ready):
             if at == 7200:
                 self.right(ran)
         self.not_ready(ran, "DIFFERS   the schedule is on", f"AGENTS_ON names helper, but GitHub skipped its scheduled run of ", self.actions.link(), "Next: Look at that page")
-        self.assertNotIn("helper runs every day", ran.text)
+        self.assertNotRegex(ran.text, "is to run every day|The last run by the schedule")
         self.assertEqual(len(self.actions.starts), 1)
 
     def test_a_daily_run_counts_only_while_the_schedule_is_on(self):
@@ -846,11 +887,188 @@ class TheSchedule(Ready):
             self.untested()
             self.actions.change(WORKFLOW.replace("40 12 * * *", cron))
             ran = self.site.setup()
-            self.assertIn(f"helper runs {says}: {PAGE}\n", ran.text)
+            self.assertIn(f"helper is to run {says}: {PAGE}\n", ran.text)
         for text, minutes in ((WORKFLOW.replace("    timeout-minutes: 30\n", ""), 360), (WORKFLOW.replace("30", "45"), 45)):
             self.untested()
             self.actions.change(text)
             self.assertIn(f"It can take {minutes} minutes, and longer", self.passed().text)
+
+
+class TheScheduleIsOn(Ready):
+    """That it is on is one thing, and that a run by it was seen another."""
+
+    def on(self, ago=7200):
+        """The agent was tested, and is in the list since then."""
+        self.untested()
+        self.actions.add(at=time.time() - ago - DAY, states=(), actor=4242)
+        (self.site.key.parent / "test.json").write_text(json.dumps({"repository": 5150, "run": self.actions.runs[-1]["id"]}))
+        self.actions.variables, self.actions.changed = {"AGENTS_ON": '["helper"]'}, time.time() - ago
+        self.google.set(secrets={k: [[s, d, t - ago - 2 * DAY] for s, d, t in v] for k, v in self.google.state()["secrets"].items()})
+
+    def words(self, *args):
+        ran = self.site.setup(*(args or ("--check",)), enter=0, says=None)
+        self.right(ran)
+        return ran.text
+
+    def utc(self, seconds):
+        return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(seconds))
+
+    def test_no_run_by_it_was_seen(self):
+        self.on()
+        for args in (("--check",), ()):
+            text = self.words(*args)
+            self.assertIn(f"GitHub shows no run by the schedule since AGENTS_ON was last changed, {self.utc(self.actions.changed)}. So it is not known that helper runs by itself.\n{DUE}", text)
+            self.assertNotRegex(text, "helper runs every day|Nothing is left|The last ")
+
+    def test_a_run_by_it_was_seen(self):
+        for conclusion, says in (("success", "ended green"), ("failure", 'ended as "failure"'), ("startup_failure", 'ended as "startup_failure"')):
+            with self.subTest(conclusion=conclusion):
+                self.on()
+                at = time.time() - 3600
+                run = self.actions.add("schedule", at=at, states=(), conclusion=conclusion)
+                if conclusion != "success":  # the test that passed is a later one
+                    self.actions.add(at=time.time() - 1800, states=())
+                    (self.site.key.parent / "test.json").write_text(json.dumps({"repository": 5150, "run": self.actions.runs[-1]["id"]}))
+                self.assertIn(f"All of this is right. Nothing is left to do with this command.\nThe last run by the schedule: {self.utc(at)}. It {says}: {self.actions.link(run)}\n{DUE}", self.words())
+
+    def test_one_that_has_not_ended(self):
+        self.on()
+        at = time.time() - 60
+        run = self.actions.add("schedule", at=at, states=("in_progress",), conclusion=None)
+        ran = self.site.setup("--check")
+        self.assertEqual(ran.code, 0, ran.text)
+        self.assertIn(f"as far as it can be known now.\nThe last run by the schedule: {self.utc(at)}. It has not ended yet: {self.actions.link(run)}\n", ran.text)
+
+    def test_one_from_before_the_list_was_changed(self):
+        """The list was changed for this agent or for another. Nobody can say which."""
+        self.on()
+        at = time.time() - 9000
+        run = self.actions.add("schedule", at=at, states=())
+        self.assertIn(f"runs by itself.\nThe last one before that: {self.utc(at)}. It ended green: {self.actions.link(run)}\n{DUE}Look again after ", self.words())
+
+    def test_one_that_was_skipped_and_done_again_by_hand_is_not_by_the_schedule(self):
+        self.on()
+        run = self.actions.add("schedule", at=time.time() - 9000, states=())
+        run["run_started_at"] = run["artifacts"][0]["created_at"] = stamp(time.time() - 60)
+        self.assertIn("GitHub shows no run by the schedule since", self.words())
+
+    def test_the_runs_cannot_be_read_at_the_end(self):
+        """What was asked before stands, and so does the exit code."""
+        self.on()
+        real, asked = self.site.answer, []
+
+        def answer(method, url, login, body):
+            if url.path.endswith("/agent-helper.yml/runs"):
+                asked.append(1)
+                if len(asked) > 2:
+                    return 502, None
+            return real(method, url, login, body)
+        self.site.answer = answer
+        ran = self.site.setup("--check")
+        self.assertEqual(ran.code, 0, ran.text)
+        self.assertIn("as far as it can be known now.\nWhether GitHub started a run by the schedule could not be read: ", ran.text)
+        self.assertNotIn("no run by the schedule", ran.text)
+
+    def test_one_that_github_skipped_with_another_workflow_file(self):
+        self.on()
+        at = time.time() - 3600
+        run = self.actions.add("schedule", at=at, states=(), conclusion="skipped")
+        self.actions.commits.insert(0, ("e" * 40, WORKFLOW + "# older\n"))
+        run["head_sha"] = "e" * 40
+        ran = self.site.setup("--check")
+        self.assertEqual(ran.code, 0, ran.text)
+        self.assertIn(f"as far as it can be known now.\nThe last run by the schedule: {self.utc(at)}. GitHub skipped it: {self.actions.link(run)}\n{DUE}Look again after ", ran.text)
+
+    def test_one_behind_a_hundred_others(self):
+        self.on(ago=5 * DAY)
+        run = self.actions.add("schedule", at=time.time() - 3600, states=())
+        for _ in range(100):
+            self.actions.add(at=time.time() - 1800, states=())
+        self.assertIn(f"It ended green: {self.actions.link(run)}\n", self.words())
+
+    def test_a_workflow_that_cannot_start_is_not_waited_for(self):
+        for change in (lambda: self.actions.change(None), lambda: setattr(self.actions, "state", "disabled_manually"), lambda: self.actions.change(WORKFLOW.replace("'helper'", "'other'"))):
+            self.on(ago=21 * DAY)
+            change()
+            ran = self.site.setup("--check")
+            self.not_ready(ran, "\nAGENTS_ON names helper, and that stays so.\nNext: ")
+            self.assertNotRegex(ran.text, "is to run|[Ll]ook again|is missing|The schedule is on")
+
+    def test_weeks_later(self):
+        """On for three weeks: none ever came, or they stopped."""
+        for ran_ago, says in ((None, "GitHub shows no run by the schedule since"), (20 * DAY, "The last run by the schedule: ")):
+            with self.subTest(ran_ago=ran_ago):
+                self.on(ago=21 * DAY)
+                if ran_ago:
+                    self.actions.add("schedule", at=time.time() - ran_ago, states=(), used={"claude": 1, "github-app": 1, "zulip": 1})
+                ran = self.site.setup("--check")
+                self.assertEqual(ran.code, 0, ran.text)
+                self.assertIn(f"\nAll that this command sets is right, but a run by the schedule is missing.\n{says}", ran.text)
+                self.assertRegex(ran.text, "A run is missing since 20[0-9-]{8} 12:40 UTC: one was due then, and GitHub shows none since.")
+                self.assertNotRegex(ran.text, "Look again after|Nothing is left|as far as|was changed after")
+
+    def test_the_file_may_have_had_other_times_when_the_run_was_due(self):
+        """It was edited, and the agent tested again after that. Then no run is flatly called missing."""
+        for old in ("0 6 * * 1", "17 3 * * *"):
+            with self.subTest(old=old):
+                self.on(ago=21 * DAY)
+                self.actions.commits.insert(0, ("e" * 40, WORKFLOW.replace("40 12 * * *", old)))
+                run = self.actions.add("schedule", at=time.time() - 5 * DAY, states=(), commit="e" * 40)
+                self.actions.add(at=time.time() - 1200, states=())
+                (self.site.key.parent / "test.json").write_text(json.dumps({"repository": 5150, "run": self.actions.runs[-1]["id"]}))
+                ran = self.site.setup("--check")
+                self.assertEqual(ran.code, 0, ran.text)
+                self.assertRegex(ran.text, rf"as far as it can be known now\.\nThe last run by the schedule: {UTC}\. It ended green: {self.actions.link(run)}\n{re.escape(DUE)}"
+                                 rf"If \.github/workflows/agent-helper\.yml was changed after {UTC}, look again 12 hours after its next time, with --check\. If it was not, a run is missing: one was due then")
+                self.assertNotIn("A run is missing", ran.text)
+                self.assertNotIn("schedule is missing", ran.text)
+
+    def test_stopped_for_weeks_and_tested_again_after_that(self):
+        """From the start of that test on, the times are known. So a run is missing since the first one after it."""
+        for edited in (True, False):
+            with self.subTest(edited=edited):
+                self.on(ago=25 * DAY)
+                if edited:
+                    self.actions.commits.insert(0, ("e" * 40, WORKFLOW.replace("40 12 * * *", "0 6 * * 1")))
+                self.actions.add("schedule", at=time.time() - 23 * DAY, states=(), commit="e" * 40 if edited else None)
+                tested = time.time() - 20 * DAY
+                run = self.actions.add(at=tested, states=(), used={"claude": 1, "github-app": 1, "zulip": 1})
+                (self.site.key.parent / "test.json").write_text(json.dumps({"repository": 5150, "run": run["id"]}))
+                ran = self.site.setup("--check")
+                self.assertEqual(ran.code, 0, ran.text)
+                since = next(at for at in range(int(tested) + 1, int(tested) + DAY + 1) if at % DAY == (12 * 60 + 40) * 60)
+                self.assertIn("\nAll that this command sets is right, but a run by the schedule is missing.\nThe last run by the schedule: ", ran.text)
+                self.assertIn(f"\n{DUE}A run is missing since {self.utc(since)}: one was due then, and GitHub shows none since.", ran.text)
+                self.assertNotIn("was changed after", ran.text)
+
+    def test_what_is_said_as_time_goes_by(self):
+        def at(text):
+            return calendar.timegm(time.strptime(text, "%Y-%m-%d %H:%M"))
+        daily, two, weekly, berlin = "40 12 * * *", "0 18 * * *'\ncron: '0 6 * * *", "0 6 * * 1", "40 12 * * *'\ntimezone: 'Europe/Berlin"
+        for cron, since, last, now, wanted in (
+                (daily, "2026-12-01 01:00", None, "2026-12-01 01:01", "Look again after 2026-12-02 00:40 UTC"),
+                (daily, "2026-12-01 01:00", None, "2026-12-02 00:40", "Look again after 2026-12-02 00:40 UTC"),
+                (daily, "2026-12-01 01:00", None, "2026-12-02 00:41", "A run is missing since 2026-12-01 12:40 UTC"),
+                (daily, "2026-12-01 01:00", None, "2026-12-22 01:00", "A run is missing since 2026-12-01 12:40 UTC"),
+                (daily, "2026-12-01 12:40", None, "2026-12-02 12:00", "Look again after 2026-12-03 00:40 UTC"),  # that time was over
+                (daily, "2026-12-01 01:00", "2026-12-01 20:00", "2026-12-02 23:00", "Nothing is left"),  # it came late, and so may the next
+                (daily, "2026-12-01 01:00", "2026-12-01 20:00", "2026-12-03 00:41", "A run is missing since 2026-12-02 12:40 UTC"),
+                (daily, "2026-12-01 01:00", "2026-12-02 13:00", "2026-12-22 01:00", "A run is missing since 2026-12-03 12:40 UTC"),
+                (daily, "2026-12-10 01:00", "2026-12-02 13:00", "2026-12-10 01:01", "Look again after 2026-12-11 00:40 UTC"),  # the list was changed since
+                (two, "2026-12-01 07:00", None, "2026-12-02 05:00", "Look again after 2026-12-02 06:00 UTC"),
+                (two, "2026-12-01 07:00", None, "2026-12-02 06:01", "A run is missing since 2026-12-01 18:00 UTC"),
+                (weekly, "2026-12-01 01:00", None, "2026-12-01 01:01", None), (weekly, "2026-12-01 01:00", None, "2026-12-22 01:00", None),
+                (weekly, "2026-12-01 01:00", "2026-12-07 08:00", "2026-12-22 01:00", None), (berlin, "2026-12-01 01:00", None, "2026-12-22 01:00", None)):
+            with self.subTest(cron=cron, since=since, last=last, now=now):
+                its = runs.Runs(types.SimpleNamespace(name="example/product"), "helper", 1, None, None, "")
+                its.read_times(f"cron: '{cron}'\n")
+                its.last, its.outcome = runs.Run(6, 6, "workflow_dispatch", "completed", "success", at(since), at(since), "a" * 40, 1, True), runs.Outcome("x")
+                rows = [runs.Run(7, 7, "schedule", "completed", "success", at(last), at(last), "a" * 40, 1, True)] if last else []
+                with mock.patch.object(its, "newest", return_value=(rows, at(now))):
+                    says = "\n".join([(told := its.by_schedule(at(since)))[0], *told[1]])
+                self.assertEqual([w for w in ("Look again after", "A run is missing since", "Nothing is left", "If none of the times after") if w in says],
+                                 [next((w for w in ("Look again after", "A run is missing since", "Nothing is left") if wanted and wanted.startswith(w)), "If none of the times after")])
+                self.assertIn(wanted or f"If none of the times after {last or since} UTC is more than 12 hours past, look again once one is, with --check. Otherwise a run is missing.", says)
 
 
 class TheReplacedKeys(Ready):
@@ -910,7 +1128,7 @@ class TheReplacedKeys(Ready):
                 self.versions(b"old", b"older", self.KEY)
                 change()
                 ran = self.site.setup()
-                self.not_ready(ran, says, "The schedule is on: helper runs every day", "One thing is left: a replaced key.")
+                self.not_ready(ran, says, "The schedule is on: helper is to run every day", "One thing is left: a replaced key.")
                 self.assertEqual(destroys(self.google.calls()), [])
                 self.assertEqual(names(self.actions), ["helper"])
 
@@ -929,8 +1147,8 @@ class TheReplacedKeys(Ready):
             self.versions(b"old", self.KEY)
             self.google.set(fails={"versions destroy": words})
             ran = self.site.setup()
-            self.not_ready(ran, "Version 1 was not destroyed: ", f"\n      gcloud secrets versions destroy 1 --secret={APP} --project example-agents\n", "The schedule is on: helper runs",
-                           f"helper runs every day, at 12:40 UTC: {PAGE}\nOne thing is left: a replaced key.")
+            self.not_ready(ran, "Version 1 was not destroyed: ", f"\n      gcloud secrets versions destroy 1 --secret={APP} --project example-agents\n", "The schedule is on: helper is to run",
+                           "with --check: GitHub can start a schedule many hours late.\nOne thing is left: a replaced key.")
             self.assertEqual("Have person@example.com given the role Secret Manager Admin" in ran.text, "DENIED" in words)
             self.google.set(fails={})
             self.right(self.site.setup())

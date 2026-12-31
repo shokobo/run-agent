@@ -14,7 +14,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve
 from common import Refused, whole  # noqa: E402
 from github_site import Site  # noqa: E402
 from standins import PROVIDER, mark  # noqa: E402
-from test_setup import INSTALL, RUNS, Case  # noqa: E402
+from test_setup import INSTALL, Case  # noqa: E402
 
 APP, CLAUDE, BOT = "agent-helper-github-app", "agent-helper-claude", "agent-helper-zulip"
 BACK = "Reading all of it back:"
@@ -44,7 +44,7 @@ class Whole(Case):
     def right(self, ran):
         self.assertEqual(ran.code, 0, ran.text)
         self.assertNotRegex(re.split(f"{BACK}|The state now:", ran.text)[-1], r"\n(DIFFERS|MISSING|NOT READ) ")
-        self.assertIn(RUNS, ran.text)
+        self.all_right(ran)
         self.clean(ran)
 
     def clean(self, ran):

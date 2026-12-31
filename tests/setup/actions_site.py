@@ -128,7 +128,7 @@ class Actions:
         if path == f"actions/workflows/{name}":
             return found({"id": 1, "name": "Agent: helper", "state": self.state}) if self.text("main") else (404, None)
         if path == f"actions/workflows/{name}/runs":
-            return found({"total_count": len(self.runs), "workflow_runs": [row(r) for r in self.runs[::-1][:int(query["per_page"][0])] if not (self.hidden and r is self.runs[-1])]})
+            return found({"total_count": len(self.runs), "workflow_runs": [row(r) for r in [r for r in self.runs[::-1] if r["event"] in query.get("event", [r["event"]])][:int(query["per_page"][0])] if not (self.hidden and r is self.runs[-1])]})
         if (method, path) == ("POST", f"actions/workflows/{name}/dispatches"):
             self.starts.append(body)
             run = self.add(actor=me["id"], **self.next)
