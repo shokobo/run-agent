@@ -793,7 +793,9 @@ class OkOnlyAfterAsking(Case):
         site = self.site
         site.new_owner = ("someone", 12, "User")
         site.finished()
-        self.not_ready(site.setup(enter=False), "belongs to another owner than shokobo")
+        ran = site.setup(enter=False)
+        self.not_ready(ran, "belongs to another owner than shokobo")
+        self.assertRegex(ran.text, '(?m)^Next: An agent may run with this app, so transfer it to shokobo: .*"Transfer ownership".* Only if nothing uses it, delete the app')
 
     def test_a_key_that_others_can_read(self):
         site = self.site
