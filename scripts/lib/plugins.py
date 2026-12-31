@@ -16,7 +16,7 @@ SHARED = "skills/"  # where a plugin's links may lead
 PART = re.compile(r"[A-Za-z0-9._-]+")
 NO_PART = (".", "..", ".git")  # git refuses them too, in what it fetches itself
 MOST = 100_000_000  # bytes: GitHub takes no larger file
-FILES, LINK = {"100644": 0o600, "100755": 0o700}, "120000"
+FILES, LINK, FOLDER = {"100644": 0o600, "100755": 0o700}, "120000", "040000"
 
 
 def git(folder, *args, failed, key=None):
@@ -51,14 +51,16 @@ class Commit:
 
     def read_tree(self, commit, *only):
         self.commit = commit
-        self.tree = {}  # path -> (mode, object)
-        for row in git(self.folder, "ls-tree", "-r", "-z", commit, *only, failed=f"{self.name} cannot be listed").split(b"\0")[:-1]:
+        self.tree, seen = {}, set()  # path -> (mode, object), without folders
+        for row in git(self.folder, "ls-tree", "-r", "-t", "-z", commit, *only, failed=f"{self.name} cannot be listed").split(b"\0")[:-1]:
             head, path = row.split(b"\t", 1)
             mode, _, oid = head.decode().split()
             path = path.decode("utf-8", "surrogateescape")
-            if path in self.tree:
-                raise Stop(NO_PLUGIN, f"{self.name} holds a file twice")
-            self.tree[path] = (mode, oid)
+            if path in seen:
+                raise Stop(NO_PLUGIN, f"{self.name} has a file or folder twice, under one name")
+            seen.add(path)
+            if mode != FOLDER:
+                self.tree[path] = (mode, oid)
 
     def content(self, path):
         return git(self.folder, "cat-file", "blob", self.tree[path][1], failed=f"a file of {self.name} cannot be read")
@@ -69,7 +71,7 @@ class Commit:
     def has(self, agent):
         """Whether there is anything of a plugin with this name, whole or not."""
         for path in (self.holder.rstrip("/"), self.holder + agent):
-            if path in self.tree:  # git lists no folders
+            if path in self.tree:
                 raise Stop(NO_PLUGIN, f"{path} of {self.name} is not a folder")
         return bool(self.below(self.holder + agent))
 
@@ -122,7 +124,8 @@ class Marketplace(Commit):
 
 class Product(Commit):
     """The repository that the job has checked out, at the commit that the run started on. Of the clone only
-    git's store of objects is used: not its files, settings, branches or replacements."""
+    git's store of objects is used: not its files, settings, branches or replacements. The objects are trusted:
+    git does not compare a file's text with its hash when it reads it."""
 
     holder, name = ".agents/", "this repository"
 

@@ -783,7 +783,9 @@ class TheProductsOwn(Case):
         inside, asks = tree(("100644", "escaped", blob)), ("100644", "agent.json", asks)
         manifest = ("40000", ".claude-plugin", tree(("100644", "plugin.json", blob)))
         for more, says in (([], None), ([("40000", "..", tree(("40000", "..", inside)))], "plain names"), ([("40000", ".", inside)], "plain names"), ([("40000", ".git", inside)], "plain names"),
-                           ([("40000", ".GIT", inside)], "plain names"), ([("160000", "part", w.started_on)], "plain files"), ([asks], "twice")):
+                           ([("40000", ".GIT", inside)], "plain names"), ([("160000", "part", w.started_on)], "plain files"), *((twice, "twice") for twice in (
+                               [asks], [("40000", "agents", inside), ("40000", "agents", manifest[2])], [("120000", "part", blob), ("40000", "part", inside)],
+                               [("100644", "part", blob), ("40000", "part", inside)], [("40000", "skills", tree(("40000", "x", inside), ("40000", "x", manifest[2])))]))):
             with self.subTest(more=str(more)):
                 top = tree(("40000", ".agents", tree(("40000", "helper", tree(*more, manifest, asks)))))
                 w.started_on = w.git("commit-tree", top, "-m", "x", at=w.product)

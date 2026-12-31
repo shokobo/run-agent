@@ -199,16 +199,16 @@ All but `image` are required, and `identities` and `secrets` may be empty. An un
 
 Another system is one more entry in `scripts/lib/identities.py`. It declares the one key it needs, if any, and whether that key goes into the container. Every run checks the entries. A login made with a key that stays outside, or with none, has to last an hour: it is renewed. One that is itself the key is not.
 
-A link in a plugin may lead only to files in the marketplace's `skills/`.
+A link in a plugin may lead only to files in `skills/`, at the top of the repository that holds the plugin.
 
 ## An agent that the product keeps
 
 The marketplace is public. A product keeps an agent to itself when its texts would tell strangers something: a plan, a limit, or exactly what the agent checks. An agent that only one product needs can stay there too. Its plugin is then the folder `.agents/<agent>/` of the product's repository, in the same form as in the marketplace, `agent.json` included. The workflow, the keys and the product's file are the same as for any other agent, and the plugin `common` still comes from the marketplace.
 
 - **It is in one of the two places, never in both.** An agent that is found in both, or in neither, stops the run with `no plugin`, and the detail says which. Half a plugin counts as found. Only two things in `.agents/` do not count: a file beside the folder, such as `.agents/helper.md`, and a folder that holds nothing but `skills/`. `.agents` and `.agents/<agent>` have to be folders, not links.
-- **It is read at the commit that the run started on,** from git's objects. What a step before has changed in the files does not count.
+- **It is read at the commit that the run started on,** from git's objects in the job's clone. Changed files, settings, hooks and branches of the clone do not count. **The objects themselves are trusted:** a program that could write into the clone's `.git` can change what the agent gets, and the summary still names the commit. So run nothing that you do not trust in an earlier step, nor in another job on a runner that keeps its workspace.
 - **It can do no more than one of the marketplace.** The same code reads it and refuses the same things. It gets the keys that the store gives to this agent's workflow and no others, and it cannot take another name, another image or a key that is never given.
-- **A link in it may lead only to plain files in `skills/`,** at the top of the product's repository.
+- **A link in it may lead only to plain files in the product's own `skills/`,** not in the marketplace's.
 
 **Nobody reviews it in the marketplace.** What a plugin gets there is missing here: the approval of the marketplace's owner, the check that looks for keys, hidden characters and files in a wrong place, and a version that you raise when you choose to. A change is in force with the first run after it reaches the product's main branch. So this is the product's to do:
 
