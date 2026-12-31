@@ -87,6 +87,12 @@ class Whole(ActionCase):
         self.world.keys["agent-helper-claude"] = b""
         self.failed(self.go("echo x"), "no key")
 
+    def test_unsaved_work(self):
+        job = self.go("git init -q /tmp/unique-words; echo unique words >/tmp/unique-words/unique-words; echo the answer")
+        self.failed(job, "unsaved work", "the agent left 1 changed or new file and 0 commits that the remote does not have")
+        self.assertEqual(job.artifacts, {"answer-helper": {"answer.md": b"the answer\n"}})
+        self.assertNotIn("unique", self.said + self.shown)
+
     def test_the_time_limit(self):
         file = self.world.folder / "action/run"
         file.write_text(file.read_text().replace("+ 60 * int(", "+ 40 * int("))

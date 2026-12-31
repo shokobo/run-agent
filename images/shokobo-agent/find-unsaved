@@ -1,0 +1,246 @@
+#!/usr/bin/env -S python3 -I
+"""Counts the work that is only in this container: start-agent asks when the agent's session is over.
+
+It looks at every clone and worktree of the product's repository in the folders that can be written to, and
+prints two numbers: the files that are changed or new and not ignored, and the commits on a HEAD, a branch or
+a stash that nothing at the remote holds: no branch, tag or pull request. If one of them cannot be read, it ends
+with an error and prints nothing. It never prints a name or a text. It is for work that was forgotten: a bare
+repository, or what is left of a broken one, is no clone to it.
+
+Called as `find-unsaved [CHECKOUT FOLDER...]`; without arguments, for the agent's container. git runs what the settings of
+a clone name, so this belongs in the container, never outside."""
+import contextlib
+import os
+import re
+import stat
+import subprocess
+import sys
+
+NOT_FILES = {"proc", "sysfs", "cgroup", "cgroup2", "devpts", "mqueue"}  # kinds of mounts
+ASK = 20  # seconds for one answer of the remote
+# What git says when it goes on without something that it could not read. Its other remarks leave nothing out.
+PASSED_OVER = re.compile(r"^(error|fatal):|^warning: (could not|cannot|unable|failed|ignoring)|denied$", re.M)
+
+
+class Unknown(Exception):
+    """It cannot be told. That is never the same as nothing found."""
+
+
+def writable():
+    """Every mounted folder that the agent can write to, or closed itself: all the rest is read-only."""
+    out = []
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as file:
+        for line in file:
+            before, after = line.split(" - ", 1)
+            path = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), before.split()[4])
+            if "rw" in before.split()[5].split(",") and after.split()[0] not in NOT_FILES and os.path.isdir(path):
+                if os.stat(path).st_uid == os.geteuid() or os.access(path, os.W_OK):
+                    out.append(path)
+    return out
+
+
+def repository(git):
+    """The folder with the settings, branches and objects behind this `.git`, or None if git would not call it a
+    repository. An error if it is closed."""
+    try:
+        if not os.path.isdir(git):
+            with open(git, encoding="utf-8", errors="surrogateescape") as file:
+                kind, _, to = file.read().partition(":")
+            if kind != "gitdir":
+                return None
+            git = os.path.join(os.path.dirname(git), to.strip())
+        with open(os.path.join(git, "HEAD"), encoding="utf-8", errors="surrogateescape") as file:
+            if not re.match(r"ref:\s*refs/|[0-9a-f]{40}", file.read()):
+                return None
+        with contextlib.suppress(FileNotFoundError), open(os.path.join(git, "commondir"), encoding="utf-8", errors="surrogateescape") as file:
+            git = os.path.join(git, file.read().strip())
+        parts = [os.stat(os.path.join(git, name)) for name in ("objects", "refs")]
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return os.path.realpath(git) if all(stat.S_ISDIR(part.st_mode) for part in parts) else None
+
+
+def clones(folders):
+    """Each clone and worktree. Links are not followed, and what is in a closed folder is not found."""
+    left, seen = list(folders), set()
+    while left:
+        at = left.pop()
+        if at in seen:
+            continue
+        seen.add(at)
+        found = {}
+        with contextlib.suppress(PermissionError), os.scandir(at) as entries:
+            found = {e.name: e.is_dir(follow_symlinks=False) for e in entries}
+        if ".git" in found and (shared := repository(os.path.join(at, ".git"))):
+            yield Clone(at, shared)
+        left += [os.path.join(at, name) for name, folder in found.items() if folder and name != ".git"]
+
+
+class Clone:
+    def __init__(self, tree, shared):
+        self.tree, self.shared = tree, shared
+
+    def git(self, *args, given="", also=(), seconds=None, text=True):
+        """What git prints. An exit code in `also` counts as an answer too, an empty one. `seconds` is for what asks
+        the remote, whose remarks do not matter."""
+        # Named, so that git does not take a folder around a broken clone in its place.
+        env = {**os.environ, "GIT_DIR": os.path.join(self.tree, ".git"), "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
+        try:
+            done = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", *args], input=os.fsencode(given), env=env,
+                                  cwd=self.tree, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=seconds)
+        except subprocess.TimeoutExpired:
+            raise Unknown from None
+        if seconds is None and PASSED_OVER.search(os.fsdecode(done.stderr)):
+            raise Unknown
+        if done.returncode in also:
+            return ""
+        if done.returncode:
+            raise Unknown
+        return os.fsdecode(done.stdout) if text else done.stdout
+
+    def check(self):
+        """An error if a part of git's folder is closed: git takes some of them for empty."""
+        def stop(error):
+            raise error
+        for at, _, files in os.walk(self.shared, onerror=stop):
+            if not all(os.access(path, os.R_OK) or os.path.islink(path) for path in (os.path.join(at, name) for name in files)):
+                raise Unknown
+
+    def remotes(self):
+        """name -> its addresses, as git calls them with its settings applied."""
+        out = {}
+        for line in self.git("remote", "-v").splitlines():
+            name, _, url = line.partition("\t")
+            out.setdefault(name, set()).add(re.sub(r" \((fetch|push)\)( \[.*\])?$", "", url))
+        return out
+
+    def address(self, url):
+        """(host, path). The host is empty for a folder on this machine."""
+        url = re.sub(r"^file://", "", url)
+        m = re.match(r"[a-z][a-z0-9+.-]*://(?:[^/@]*@)?([^/:]+)(?::\d*)?/(.*)", url, re.I) or re.match(r"(?:[^/@:]*@)?([^/:]+):(.*)", url)
+        if not m:
+            return "", re.sub(r"(/\.git)?/*$", "", os.path.realpath(os.path.join(self.tree, url)))
+        return re.sub(r"^(www|ssh)\.", "", m[1].lower()), re.sub(r"(\.git)?/*$", "", m[2].strip("/").lower())
+
+    def has(self, commit):
+        return bool(self.known([commit]))
+
+    def known(self, ids):
+        """Those that are commits here. Nothing is loaded for it."""
+        said = self.git("--no-lazy-fetch", "cat-file", "--batch-check", given="".join(f"{i}\n" for i in ids if i))
+        return {line.split()[0] for line in said.splitlines() if " commit " in line}
+
+    def files(self):
+        """A clone inside this one, which git shows as a folder, is looked at by itself."""
+        said = self.git("status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=dirty", "--no-renames")
+        shown = [(entry[:2], entry[3:]) for entry in said.split("\0") if entry]
+        gone = [path for how, path in shown if "D" in how]
+        there = self.git("ls-files", "-z").count("\0") - sum(how[1] == "D" for how, _ in shown)
+        # Where more is missing than is there, the clone was made without its files, or with a few of them.
+        out = len(gone) if len(gone) <= there else 0
+        return out + sum(not (how == "??" and path.endswith("/")) and not (how == " M" and self.as_checked_out(path))
+                         for how, path in shown if "D" not in how)
+
+    def as_checked_out(self, path):
+        """Whether git itself wrote the file like this. Where the attributes and what was committed do not agree, as
+        for the ends of lines, git shows a file as changed that nobody has touched."""
+        try:
+            mode = self.git("ls-files", "--stage", "-z", "--", ":(literal)" + path)[:6]
+            file = os.path.join(self.tree, path)
+            state = os.lstat(file)
+            if not stat.S_ISREG(state.st_mode) or mode != ("100755" if state.st_mode & 0o100 else "100644"):
+                return False
+            with open(file, "rb") as content:
+                return content.read() == self.git("cat-file", "--filters", ":./" + path, text=False)
+        except (Unknown, OSError):
+            return False
+
+    def commits(self, ask, checked_out):
+        """The ids of those that nothing at the remote holds, nor is the commit that was checked out. Of a stash
+        only the one that it is called by counts, not the one or two that git makes beside it. `ask` are the
+        remotes to ask if this clone knows of none: name -> address, or None if the clone has the remote itself."""
+        checked_out = [checked_out] if self.has(checked_out) else []
+        heads = {e[5:] for e in self.git("worktree", "list", "--porcelain", "-z").split("\0") if e.startswith("HEAD ")}
+        tips = ["--branches", *(h for h in heads if h.strip("0"))]
+        newest = self.git("rev-parse", "--verify", "--quiet", "refs/stash", also=(1,)).split()
+        stashes = {*newest, *(self.git("rev-list", "--walk-reflogs", "refs/stash", "--").split() if newest else ())}
+
+        def lacking(saved=()):
+            def those(more):
+                return set(self.git("rev-list", "--stdin", given="\n".join([*tips, *more, "--not", "--remotes", *checked_out, *saved, ""])).split())
+            return those(f"{s}^1" for s in stashes) | (those(stashes) & stashes)
+
+        out = lacking()
+        for remote, url in ask.items():
+            if not out:
+                break
+            # A clone does not note all that the remote has: a push to a branch that it does not follow, a pull
+            # request, or a branch that was merged and deleted, whose commits stay with its pull request.
+            as_named = ["-c", f"remote.{remote}.url={url}"] if url else []
+            try:
+                listed = dict(line.split("\t") for line in self.git(*as_named, "ls-remote", remote, seconds=ASK).splitlines())
+                saved = self.known(listed)
+                out &= lacking(saved)
+                new = [i for i, name in listed.items() if i not in saved and not name.endswith(("/merge", "^{}"))]
+                if out and new:  # what is listed may have gone on from what is here: only with its history is that known
+                    self.git(*as_named, "-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+                             "--refmap=", "--filter=tree:0", "--stdin", remote, given="".join(f"{i}\n" for i in new), seconds=ASK)
+                    out &= lacking(self.known(listed))
+            except Unknown:
+                continue  # what is known by now counts then
+        return out
+
+
+class Product:
+    """What says whether a clone is of the product's repository."""
+
+    def __init__(self, checkout):
+        self.addresses, self.urls, self.commit = None, [], None
+        if os.path.exists(os.path.join(checkout, ".git")):
+            its = Clone(checkout, None)
+            self.urls = sorted(set().union(*its.remotes().values()))
+            self.addresses = {its.address(url) for url in self.urls} or None
+            self.commit = its.git("rev-parse", "--verify", "--quiet", "HEAD", also=(1,)).strip()
+
+    def remotes_of(self, clone):
+        """The remotes to ask for its commits, as Clone.commits takes them, or None if it is another repository's."""
+        remotes = clone.remotes()
+        if self.addresses is None:
+            return dict.fromkeys(remotes)  # without a checkout that names the product, any may be it
+        addresses = {name: {clone.address(url) for url in urls} for name, urls in remotes.items()}
+        ask = {name: None for name, its in addresses.items() if its & self.addresses}
+        if ask:
+            return ask
+        # One that was cloned from another folder here is told by the commit that was checked out.
+        if any(host for its in addresses.values() for host, _ in its):
+            return None
+        clone.check()
+        return {f"product-{n}": url for n, url in enumerate(self.urls)} if clone.has(self.commit) else None
+
+
+def unsaved(checkout, folders):
+    product = Product(checkout)
+    files, commits, seen = 0, set(), set()
+    for clone in clones(folders):
+        ask = product.remotes_of(clone)
+        if ask is None or clone.git("rev-parse", "--is-bare-repository").strip() == "true":
+            continue
+        files += clone.files()
+        if clone.shared not in seen:  # worktrees of one clone have the same branches
+            seen.add(clone.shared)
+            clone.check()
+            commits |= clone.commits(ask, product.commit)
+    return files, len(commits)
+
+
+def main():
+    checkout, *folders = sys.argv[1:] or ("/checkout", *writable())
+    try:
+        print(*unsaved(checkout, folders))
+    except (Unknown, OSError, ValueError):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

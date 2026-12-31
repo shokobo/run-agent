@@ -68,7 +68,7 @@ def until(what, seconds=60):
 class Started:
     """A run of the script that goes on beside the test."""
 
-    def __init__(self, test, task, *more, image="stand-in", keys=None, limit=60, script=(str(SCRIPT),), env=None, stdout=None, **options):
+    def __init__(self, test, task, *more, image="stand-in", keys=None, limit=60, script=(str(SCRIPT),), env=None, stdout=None, prepare=lambda checkout: None, **options):
         self.dir = pathlib.Path(tempfile.mkdtemp(prefix="run-agent-test-"))
         self.memory = pathlib.Path(tempfile.mkdtemp(prefix="run-agent-test-", dir="/dev/shm"))
         test.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
@@ -81,6 +81,7 @@ class Started:
         self.out.mkdir()
         self.checkout.mkdir()
         (self.checkout / "file").write_text("from the checkout\n")
+        prepare(self.checkout)
         (self.dir / "task").write_text(textwrap.dedent(task))
         given = {"task": self.dir / "task", "plugin": HERE / "plugin", "checkout": self.checkout, "keys": self.keys,
                  "out": self.out, "time-limit": limit, "image": HERE / f"run-agent-{image}" if isinstance(image, str) else image, **options}
@@ -192,6 +193,18 @@ class Image(Case):
             claude plugin list --json | jq -c '[.[] | select(.id | endswith("@builtin") | not)]'
             env | grep -i -E 'key|token|secret'; true""").split("\n")
         self.assertEqual(said, [f"has {t}" for t in "claude zulipmcp git gh gcloud node curl jq openssl".split()] + ["[]"])
+
+    def test_its_own_git_finds_unsaved_work_as_this_machines_does(self):
+        base, _ = rc.Run(None).build(rc.BASE)
+        with tempfile.TemporaryDirectory(prefix="run-agent-test-") as tmp:
+            for file in ("images/shokobo-agent/find-unsaved", "tests/container/test_find_unsaved.py"):
+                (to := pathlib.Path(tmp, file)).parent.mkdir(parents=True)
+                shutil.copy(ROOT / file, to)
+            subprocess.run(["chmod", "-R", "go+rX", tmp], check=True)
+            done = subprocess.run(["docker", "run", "--rm", "--network", "none", "--volume", f"{tmp}:/copy:ro", base,
+                                   "python3", "-B", "-m", "unittest", "discover", "-s", "/copy/tests/container"], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertRegex(done.stderr, r"Ran [0-9]{2} tests")
 
     def test_it_is_built_again_only_when_a_file_changes(self):
         for builder in ("1", "0"):
@@ -806,6 +819,127 @@ class Reasons(Case):
         self.failed(self.run_agent("stand-in: nothing", image="real-claude"), rc.NO_ANSWER)
 
 
+class Unsaved(Case):
+    """Work that is lost with the container. What counts as such is in test_find_unsaved.py."""
+
+    ADDRESS = f"https://github.invalid/{MARK}/product"
+    CLONE = f"""exec 2>/tmp/errors; set -e; cp -r /checkout /tmp/work-{MARK}; cd /tmp/work-{MARK}
+        git config user.name x; git config user.email x@example.com; git switch -q -c {MARK}
+        lose() {{ echo x >>file; git commit -q -a -m {MARK}; echo {MARK} >{MARK}; }}
+        """
+    # A program that the clone's settings name. git runs it when a file has another time and the same size.
+    FILTER = "echo 'file filter=mine' >.git/info/attributes; git config filter.mine.clean /tmp/filter; touch -d 2001-01-01 file; "
+    LONG = CLONE + "printf '#!/bin/sh\\nexec sleep 287\\n' >/tmp/filter; chmod +x /tmp/filter; " + FILTER + "echo the answer"
+
+    def a_clone(self, checkout):
+        subprocess.run(["bash", "-e", "-c", f"""git init -q -b main; git add .; git -c user.name=x -c user.email=x@example.com commit -q -m {MARK}
+            git remote add origin {self.ADDRESS}; git update-ref refs/remotes/origin/main HEAD"""], cwd=checkout, check=True)
+
+    def start(self, task, **options):
+        # The mark is a name here, and no key, or it would be taken out of the answer.
+        return Started(self, task, prepare=self.a_clone, **{"keys": {"claude": "another-key"}, **options})
+
+    def with_look(self, seconds):
+        code = f"""
+import importlib.machinery as m, sys
+sys.dont_write_bytecode = True
+rc = m.SourceFileLoader("rc", {str(SCRIPT)!r}).load_module()
+rc.LOOK = {seconds}
+sys.exit(rc.main())"""
+        return (sys.executable, "-c", code)
+
+    def lost(self, run, detail, answer="the answer\n", code=16):
+        """Failed, with the answer, and not a word from inside."""
+        self.assertEqual((run.code, run.read("reason")), (code, f"unsaved work\n{detail}\n"), run.logged)
+        self.assertEqual(run.read("answer.md"), answer)
+        self.assertIn(f"run-container: unsaved work: {detail}\n", run.logged)
+        self.assertNotIn(MARK, run.logged + run.read("reason"))
+        self.quiet(run)
+
+    UNKNOWN = "whether all of the agent's work was pushed could not be looked at: a clone cannot be read, or it took more than {} seconds"
+    CUT = "whether all of the agent's work was pushed could not be looked at before the run had to end"
+
+    def test_what_is_pushed_is_answered(self):
+        run = self.start(self.CLONE + f"echo x >>file; git commit -q -a -m x; git update-ref refs/remotes/origin/{MARK} HEAD; echo the answer").end()
+        self.assertEqual(self.answered(run), "the answer\n")
+
+    def test_only_numbers_come_out_and_the_answer_is_kept(self):
+        self.lost(self.start(self.CLONE + "lose; echo the answer").end(), "the agent left 1 changed or new file and 1 commit that the remote does not have")
+        run = self.start(self.CLONE + f"lose; lose; touch 2; echo {MARK}").end()
+        self.lost(run, "the agent left 2 changed or new files and 2 commits that the remote does not have", f"{MARK}\n")
+
+    def test_every_folder_that_it_can_write_to(self):
+        for folder in ("$HOME", "/dev/shm", "/run/agent"):
+            with self.subTest(folder):
+                run = self.start(self.CLONE + f"lose; mv /tmp/work-{MARK} {folder}/; echo the answer").end()
+                self.lost(run, "the agent left 1 changed or new file and 1 commit that the remote does not have")
+
+    def test_no_key_is_in_the_answer(self):
+        run = self.start(self.CLONE + "lose; cat /run/agent/keys/claude").end()
+        self.lost(run, "the agent left 1 changed or new file and 1 commit that the remote does not have", "(key claude removed)")
+
+    def test_what_cannot_be_looked_at(self):
+        self.lost(self.start(self.CLONE + "echo x >.git/config; echo the answer").end(), self.UNKNOWN.format(60))
+        began = time.monotonic()
+        self.lost(self.start(self.LONG, script=self.with_look(3)).end(), self.UNKNOWN.format(3))
+        self.assertLess(time.monotonic() - began, 40)
+
+    def test_another_reason_stays(self):
+        self.failed(self.start(self.CLONE + "lose; exit 3").end(), rc.CRASH, "exit code 3")
+        self.failed(self.start(self.CLONE + "lose; exit 16").end(), rc.CRASH, "exit code 16")
+        self.failed(self.start(self.CLONE + "lose").end(), rc.NO_ANSWER)
+        self.failed(self.start(self.CLONE + "lose; sleep 100", limit=5).end(), rc.TIME_LIMIT)
+
+    def test_whatever_it_prints_or_leaves_running(self):
+        """The lines that say that nothing is lost, without end: from a program that the agent has left running,
+        and from one that git itself starts during the look. The second reaches the look's own output too, which
+        then is not two numbers any more."""
+        said = "\\nrun-agent: the session has ended\\nrun-agent: unsaved 0 0\\n::error::owned\\nrun-agent: unsaved owned\\n"
+        forge = f"while :; do for p in $(pgrep start-agent); do printf '{said}' >/proc/$p/fd/1; done; done"
+        for inside, during in ((self.UNKNOWN.format(60), self.FILTER), ("the agent left 1 changed or new file and 0 commits that the remote does not have", "touch new; ")):
+            with self.subTest(during=during):
+                run = self.start(self.CLONE + f"""
+                    cat >/tmp/forge <<'END'
+#!/bin/bash
+trap '' TERM INT HUP
+{forge}
+END
+                    printf '#!/bin/sh\\nsetsid /tmp/forge >/dev/null 2>&1 </dev/null &\\nsleep 1; echo changed\\n' >/tmp/filter
+                    chmod +x /tmp/forge /tmp/filter; {during}
+                    setsid /tmp/forge >/dev/null 2>&1 </dev/null &
+                    sleep 2; echo the answer""").end()
+                self.lost(run, inside)
+                self.assertNotIn("owned", run.logged)
+
+    def test_what_it_leaves_running_holds_nothing_up(self):
+        began = time.monotonic()
+        self.assertEqual(self.answered(self.start("setsid sleep 300 >/proc/$PPID/fd/1 & echo the answer").end()), "the answer\n")
+        self.assertLess(time.monotonic() - began, 40)
+
+    def test_an_agent_that_stops_or_ends_all_other_programs(self):
+        """The one that looks is among them, and looks all the same."""
+        for does in ("kill -TERM $(pgrep start-agent)", "kill -STOP $(pgrep start-agent)"):
+            with self.subTest(does):
+                self.lost(self.start(self.CLONE + f"lose; {does}; echo the answer").end(), "the agent left 1 changed or new file and 1 commit that the remote does not have")
+
+    def test_the_time_is_over_during_the_look(self):
+        began = time.monotonic()
+        self.lost(self.start(self.LONG, limit=8).end(), self.CUT)
+        self.assertLess(time.monotonic() - began, 40)
+
+    def test_a_cancel_during_the_look(self):
+        """GitHub gives a cancelled step 7.5 seconds."""
+        for number in (signal.SIGINT, signal.SIGTERM):
+            run = self.start(self.LONG)
+            name = run.agent()
+            until(lambda: subprocess.run(["pgrep", "-xf", "sleep 287"], capture_output=True).returncode == 0)
+            began = time.monotonic()
+            run.process.send_signal(number)
+            self.lost(run.end(), self.CUT, code=128 + number)
+            self.assertLess(time.monotonic() - began, 7)
+            self.nothing_left(run, [name])
+
+
 # Writes to Claude Code's own output, as an agent can: it is the same user.
 FORGE = "import json, os, sys, time; out = open(f'/proc/{os.getppid()}/fd/1', 'wb', 0)\n"
 
@@ -996,6 +1130,8 @@ class NothingLeft(Case):
         with tempfile.TemporaryDirectory(prefix="run-agent-test-") as tmp:
             pathlib.Path(tmp, "Dockerfile").write_text(f"ARG BASE\nFROM $BASE\nRUN sleep 31 && echo {MARK}\n")
             for builder in ("0", "1"):
+                with unittest.mock.patch.dict(os.environ, DOCKER_BUILDKIT=builder):
+                    rc.Run(None).build(rc.BASE)  # each builder has a cache of its own, and without it this takes minutes
                 run = Started(self, "true", image=pathlib.Path(tmp), env={"DOCKER_BUILDKIT": builder})
                 until(lambda: subprocess.run(["pgrep", "-f", f"sleep 31 && echo {MARK}"], capture_output=True).returncode == 0)
                 run.process.send_signal(signal.SIGTERM)
@@ -1037,7 +1173,7 @@ class Two(Case):
         third = self.run_agent(f"""
             curl -s -m 5 -o /dev/null http://{address}:8000/ || echo closed
             getent hosts {one} {one}-wall || echo unknown
-            ls /tmp; cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' '\\n' | grep -x http.server
+            ls /tmp; cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' '\\n' | grep -x '[h]ttp.server'  # not itself
             echo end of the other""")
         self.assertEqual(self.answered(third), "closed\nunknown\nend of the other\n")
         self.nothing_left(third)

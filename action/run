@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from step import CANCELLED, CRASH, NO_ANSWER, NO_PLUGIN, REASONS, SCRIPTS, TIME_LIMIT, Failed, main, output, plain  # noqa: E402
+from step import CANCELLED, CRASH, NO_ANSWER, NO_PLUGIN, REASONS, SCRIPTS, TIME_LIMIT, UNSAVED, Failed, log, main, output, plain  # noqa: E402
 
 from definition import IMAGE  # noqa: E402
 
@@ -75,6 +75,12 @@ def prepare(agent, container, outside, until):
 
 
 def run_container(agent, container, outside, answer, until):
+    """Returns if there is an answer to keep: None, or what is said of the work that was lost."""
+    def answered():
+        try:
+            return bool((answer / "answer.md").read_bytes().strip())
+        except OSError:
+            return False
     values = container / "values"
     ran = Program("run-container", "--task", container / "task", "--agent", f"{agent}:{agent}",
                   "--plugin", container / "plugins/common", "--plugin", container / "plugins" / agent,
@@ -86,16 +92,17 @@ def run_container(agent, container, outside, answer, until):
                   # Neither is for it. What it needs to have logins renewed stays in its environment.
                   without=("GITHUB_TOKEN", "AGENT_TASK"), until=until)
     if ran.code == 0:
-        try:
-            if (answer / "answer.md").read_bytes().strip():
-                return
-        except OSError:
-            pass
+        if answered():
+            return None
         raise Failed(NO_ANSWER, "run-container left no answer")
     try:
         reason, detail, *said = (answer / "reason").read_text(encoding="utf-8").splitlines()
     except (OSError, ValueError):
         reason, detail, said = None, "", []
+    if reason == UNSAVED and signals:
+        ran.ended_early()
+    if reason == UNSAVED and answered():
+        return detail
     if reason in REASONS:
         # The last error from inside is for the summary and not for the log, so it goes there by a file.
         (answer / "said").write_text(plain(" ".join(said)).removeprefix("It said: "), encoding="utf-8")
@@ -117,7 +124,11 @@ def run():
     output(marketplace=wants["marketplace"], versions=wants.get("versions", ""))
     if wants["image"] != IMAGE:
         raise Failed(NO_PLUGIN, f"the agent's image is {wants['image']}, and only {IMAGE} can be built so far")
-    run_container(agent, container, outside, memory / "answer", until)
+    lost = run_container(agent, container, outside, memory / "answer", until)
+    if lost is not None:
+        # This step ends well all the same, so that the next one keeps the answer. The last one is red.
+        log(f"{UNSAVED}: {lost}")
+        output(reason=UNSAVED, detail=plain(lost))
     output(result=wants["result"])
 
 

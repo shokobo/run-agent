@@ -255,7 +255,9 @@ class App:
                 return self.another_key(f"GitHub does not accept the key in {self.key_file}")
             if not ours(record):
                 return [f"the app belongs to another owner than {ORGANIZATION}"], \
-                    f"Delete the app and the folder {self.folder}, then run the same command again."
+                    (f"An agent may run with this app, so transfer it to {ORGANIZATION}: under its owner's Settings > Developer settings > GitHub Apps, click its name, "
+                     f"\"Advanced\", \"Transfer ownership\", and give {ORGANIZATION} as the new owner. Only if nothing uses it, delete the app and the folder {self.folder} "
+                     "instead. Then run the same command again.")
             if other := self.other_product(record):
                 return other
             if record["slug"] != self.name:
