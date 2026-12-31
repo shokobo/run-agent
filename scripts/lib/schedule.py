@@ -30,7 +30,8 @@ class Broken(Exception):
 
 
 class NotSeen(Exception):
-    """GitHub took the change, but did not show it. `said` is what it said to the look."""
+    """The name was sent, and it is not known that the list is as it must be: GitHub took the change and does not
+    show it, or never said whether it did. `said` is its own words."""
 
     def __init__(self, text, said=""):
         super().__init__(text)
@@ -120,7 +121,7 @@ class Schedule:
             os.close(lock)
 
     def turn_on(self):
-        """Adds the agent and reads it back. Refused or Broken: it was not added. NotSeen: GitHub took it."""
+        """Adds the agent and reads it back. Refused or Broken: it was not added. NotSeen: it is, or may be."""
         with self.alone():
             self.add()
 
@@ -146,10 +147,10 @@ class Schedule:
             except (Refused, Broken) as e:
                 no = e
             programs.pause(pause)
-        if failed:
-            raise failed
+        if no and failed:
+            raise NotSeen(f"It is not known whether the schedule is on. GitHub did not confirm the change: {failed}. And it could not be read back: {no}", failed.said or getattr(no, "said", ""))
         if no:
-            raise NotSeen(f"It could not be read back: {no}", getattr(no, "said", ""))
+            raise NotSeen(f"GitHub took the change. It could not be read back: {no}", getattr(no, "said", ""))
         if self.agent in lost:
-            raise NotSeen(f"But {NAME} does not show it yet")
-        raise NotSeen(f"But these names were in the list and are not any more: {', '.join(map(plain, lost))}. Something else changed it at the same time. Add them again at {self.page}")
+            raise failed or NotSeen(f"GitHub took the change. But {NAME} does not show it yet")
+        raise NotSeen(f"GitHub took the change. But these names were in the list and are not any more: {', '.join(map(plain, lost))}. Something else changed it at the same time. Add them again at {self.page}")

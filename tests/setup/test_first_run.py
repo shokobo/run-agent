@@ -274,6 +274,38 @@ class WhatDidNotPass(Ready):
                 ran = self.site.setup(enter=0)
                 self.failed(ran, "DIFFERS   the workflow agent-helper.yml", f"not each of its jobs has this line, so AGENTS_ON does not turn helper's schedule on and off:\n              {line.strip()}\n", starts=0)
 
+    def test_another_workflow_that_this_agents_name_would_start(self):
+        """A second agent's file is a copy of the first one's, and the name in it was forgotten."""
+        right = runs.condition("writer")
+        for name, text, says in (("agent-writer.yml", WORKFLOW, f"agent-writer.yml names helper, so it would start too. The line there has to be:\n              {right}\n"),
+                                 ("agent-writer.yaml", WORKFLOW + "# x\n", f"agent-writer.yaml names helper, so it would start too. The line there has to be:\n              {right}\n"),
+                                 ("agent-writer.yml", WORKFLOW.replace("'helper')", "'Helper')"), f"agent-writer.yml asks AGENTS_ON in another way than the agents' workflows, so it may start too. The line there has to be:\n              {right}\n"),
+                                 ("nightly.yml", "on: push\njobs:\n  x:\n    if: vars.agents_on != ''\n", "nightly.yml asks AGENTS_ON in another way than the agents' workflows, so it may start too. AGENTS_ON is only for")):
+            with self.subTest(name=name, text=text):
+                self.untested()
+                self.actions.others = {"ci.yml": "on: push\n", name: text}
+                self.failed(self.site.setup(enter=0), "DIFFERS   no other workflow on main starts when AGENTS_ON names helper", says, "Next: Correct that file on main of example/product", starts=0)
+        for text in (WORKFLOW.replace("helper", "writer"), WORKFLOW.replace("helper", "writer").replace("'writer')", "'writer')  # its schedule"), "# vars.AGENTS_ON 'helper'\non: push\n"):
+            self.untested()
+            self.actions.others = {"agent-writer.yml": text}
+            self.passed()
+        for fails in ("GET .*contents/.github/workflows", "GET .*git/blobs/.*"):
+            self.untested()
+            self.actions.fails[fails] = 500
+            self.failed(self.site.setup(enter=0), "NOT READ  no other workflow on main starts", starts=0)
+
+    def test_another_workflow_that_comes_while_the_test_runs(self):
+        real = self.site.answer
+
+        def answer(method, url, login, body):
+            if url.path.endswith("/dispatches"):
+                self.actions.others["agent-third.yml"] = WORKFLOW
+            return real(method, url, login, body)
+        self.site.answer = answer
+        ran = self.site.setup()
+        self.not_ready(ran, QUESTION, "The schedule was not turned on:\nDIFFERS   no other workflow", "agent-third.yml names helper", "Next: Correct that file")
+        self.assertEqual((len(self.actions.starts), self.actions.sets), (1, []))
+
     def test_the_answer_has_to_be_there(self):
         good = {"id": 9, "name": "answer-helper", "expired": False}
         late = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 60))
@@ -568,6 +600,22 @@ class WhatCounts(Ready):
         self.right(ran)
         self.assertEqual(len(self.actions.starts), 2)
 
+    def test_a_run_with_another_product_file(self):
+        """It names the store. In another one the same numbers are other keys, which no run ever used."""
+        site = self.untested()
+        self.google.empty(APP)
+        for n, value in enumerate((b"old", site.key.read_bytes())):
+            self.google.put(APP, value, ago=DAY - n)
+        self.actions.next = {"commit": "e" * 40}
+        self.actions.commits.insert(0, ("e" * 40, WORKFLOW))
+        site.old_configs = {"e" * 40: site.product_config + "# of another store\n"}
+        ran = site.setup()
+        self.failed(ran, "does not count any more: it did not have the .agents/config.yml that this command read")
+        site.old_configs = {}
+        ran = site.setup()  # the same run, and the file is the same after all
+        self.right(ran)
+        self.assertEqual((len(self.actions.starts), self.google.versions(APP)[0][0]), (1, "destroyed"))
+
     def test_the_run_is_gone_or_of_another_repository(self):
         self.passed()
         self.actions.runs = []
@@ -669,6 +717,29 @@ class TheSchedule(Ready):
                 self.assertNotIn("could not be turned on", ran.text)
                 self.assertEqual(names(self.actions), ["helper"])
                 self.right(ran) if fails == 1 else self.not_ready(ran, "status 502")
+
+    def test_no_answer_to_the_change_and_none_after_it(self):
+        """N2: then nobody knows, whether it came about or not."""
+        for passes in (True, False):
+            with self.subTest(passes=passes):
+                site, sent = self.untested(), []
+                real = site.answer
+
+                def answer(method, url, login, body, real=real, passes=passes, sent=sent):
+                    if not url.path.split("/variables")[0].endswith("/actions") or method == "GET" and not sent:
+                        return real(method, url, login, body)
+                    if method == "POST":
+                        sent.append(body)
+                        if passes:
+                            real(method, url, login, body)
+                    return 502, None
+                site.answer = answer
+                ran = site.setup()
+                self.not_ready(ran, "It is not known whether the schedule is on. GitHub did not confirm the change: setting AGENTS_ON: refused with status 502. And it could not be read back: ")
+                self.assertNotRegex(ran.text, "could not be turned on|GitHub took the change|The schedule is on:")
+                site.answer = real
+                self.right(site.setup())
+                self.assertEqual((len(self.actions.starts), names(self.actions)), (1, ["helper"]))
 
     def test_two_agents_at_the_same_time(self):
         """Each writes the whole list. So one waits for the other, and a name that is lost all the same is told."""

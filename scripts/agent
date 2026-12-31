@@ -119,12 +119,12 @@ def show_line(check):
 
 class Setup:
     """Works through what differs. `next` is always what to do if it stops now. `github`, `keys` and `zulip`
-    are what the last look found, and so are `workflow`, `test`, `schedule` and `older`. `app` is for an agent that
+    are what the last look found, and so are `workflow`, `others`, `test`, `schedule` and `older`. `app` is for an agent that
     has one; `channels`, if it has a bot, too."""
 
     def __init__(self, app, has_app, stored, channels, its_runs, switch):
         self.app, self.has_app, self.stored, self.channels, self.runs, self.switch = app, has_app, stored, channels, its_runs, switch
-        self.workflow = self.test = self.schedule = self.older = None
+        self.workflow = self.others = self.test = self.schedule = self.older = None
         self.next, self.new, self.kept = AGAIN, False, ""
         self.github, self.keys, self.zulip, self.bot = [], [], [], None
         self.failed = None  # why the app's key was not stored
@@ -147,7 +147,7 @@ class Setup:
     def look(self, store_is_read=False):
         """Asks for everything and prints a line for each. The store comes first: what it holds changes what
         is to be done when the app's key is not on this machine."""
-        self.workflow = self.test = self.schedule = self.older = None
+        self.workflow = self.others = self.test = self.schedule = self.older = None
         if not store_is_read:
             self.look_at_store()
         say("On GitHub:")
@@ -172,6 +172,7 @@ class Setup:
             return
         say("Its runs:")
         self.workflow = show_line(self.runs.workflow())
+        self.others = show_line(self.runs.others())
         self.schedule = self.switch.check()
         if self.workflow.ok:  # without it there is no run
             self.test = show_line(self.runs.check(self.schedule.ok, wait=not self.checked))
@@ -188,7 +189,7 @@ class Setup:
     @property
     def before(self):
         """All that has to be right before the agent is tested."""
-        return [c for c in (*self.github, *self.keys, *self.zulip, self.workflow, None if self.schedule and self.schedule.missing else self.schedule) if c]
+        return [c for c in (*self.github, *self.keys, *self.zulip, self.workflow, self.others, None if self.schedule and self.schedule.missing else self.schedule) if c]
 
     @property
     def found(self):
@@ -490,11 +491,16 @@ class Setup:
         if read_line(f"Turn the schedule on? {agent} then runs {self.runs.when}. Type yes, or anything else to leave it off: ").strip() != "yes":
             say("Nothing was changed: the schedule is off.")
             return
+        self.others = self.runs.others()  # the test took its time, and a file may have come since
+        if not self.others.ok:
+            say("The schedule was not turned on:")
+            show_line(self.others)
+            return
         self.next = f"Run the same command again: it says whether the schedule of {agent} is on."
         try:
             self.switch.turn_on()
         except schedule.NotSeen as e:
-            say(f"GitHub took the change. {e}.", *in_their_words(e.said))
+            say(f"{e}.", *in_their_words(e.said))
             return
         except (Refused, schedule.Broken) as e:
             say(f"The schedule could not be turned on: {e}.", *in_their_words(getattr(e, "said", "")))
@@ -609,7 +615,7 @@ def setup(args, state):
             *(f"  {k}: {v}" for k, v in sorted(rights.items())), "")
     stored = Stored(config, args.agent, wants, f"{SITE}/{ORGANIZATION}/agents/tree/{commit}/plugins/{args.agent}")
     work = state.setup = Setup(app, rights is not None, stored, zulip.channels(config.values) if "zulip_bot" in wants.identities else None,
-                               runs.Runs(product, args.agent, me[0], stored, app.folder), schedule.Schedule(product, args.agent, app.folder.parent))
+                               runs.Runs(product, args.agent, me[0], stored, app.folder, product_commit), schedule.Schedule(product, args.agent, app.folder.parent))
     work.checked = args.check
     say("Asking GitHub and the store of keys. This can take a minute.", "")
     work.look_at_store()

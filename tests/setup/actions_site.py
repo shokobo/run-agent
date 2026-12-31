@@ -34,6 +34,10 @@ def stamp(at):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
 
 
+def number(text):
+    return hashlib.sha1(text.encode()).hexdigest()
+
+
 class Actions:
     """`next` is what the next run that is started will do; `test` below has the fields. `starts` keeps what each start sent."""
 
@@ -44,6 +48,7 @@ class Actions:
         self.variables, self.above, self.changed = {}, {}, time.time() - 7200
         self.newest = lambda: {"claude": 1}
         self.runs, self.next, self.no_number, self.hidden = [], {}, False, False
+        self.others = {"ci.yml": "on: push\n", "agent-writer.yml": WORKFLOW.replace("helper", "writer"), "README.md": "AGENTS_ON"}  # the other files beside it
         self.fails = {}  # "METHOD path" -> status, or a function that is called and may give one
 
     # --- What is there
@@ -113,7 +118,13 @@ class Actions:
             return {k: v for k, v in run.items() if k not in ("left", "ends", "answer", "said", "notices", "steps", "jobs", "artifacts")}
         if path == f"contents/.github/workflows/{name}":
             text = self.text(query["ref"][0])
-            return found({"sha": hashlib.sha1(text.encode()).hexdigest(), "encoding": "base64", "content": base64.encodebytes(text.encode()).decode()}) if text else (404, None)
+            return found({"sha": number(text), "encoding": "base64", "content": base64.encodebytes(text.encode()).decode()}) if text else (404, None)
+        files = {**self.others, **({name: self.text("main")} if self.text("main") else {})}
+        if path == "contents/.github/workflows":
+            return found([{"name": n, "path": f".github/workflows/{n}", "sha": number(text), "type": "file", "size": len(text)} for n, text in files.items()]) if files else (404, None)
+        if m := re.fullmatch("git/blobs/([0-9a-f]{40})", path):
+            text = next((text for text in files.values() if number(text) == m[1]), None)
+            return found({"sha": m[1], "encoding": "base64", "content": base64.encodebytes(text.encode()).decode()}) if text else (404, None)
         if path == f"actions/workflows/{name}":
             return found({"id": 1, "name": "Agent: helper", "state": self.state}) if self.text("main") else (404, None)
         if path == f"actions/workflows/{name}/runs":

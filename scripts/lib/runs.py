@@ -6,8 +6,8 @@ What must hold, however the command is stopped:
   start the file says that we are about to ask. If the number never came, ours is the one run that this
   person started by hand right then. Two such runs, or one at another time, are nobody's.
 - No run is started while another of the same workflow is going.
-- A run shows how the agent does now only if it began with the workflow file that main has now, and used the
-  newest version of each of its keys. Which ones it used, the run says itself: the store can give out the
+- A run shows how the agent does now only if it began with the workflow file that main has now, with the
+  .agents/config.yml that this command read, which names the store, and used the newest version of each key. Which ones it used, the run says itself: the store can give out the
   one before for some time. It passed only if it is green and its answer is there."""
 import base64
 import calendar
@@ -25,12 +25,15 @@ from typing import NamedTuple
 import changes
 import person
 import programs
+import settings
 from common import Refused, moment
 from github import ORGANIZATION
 from look import Check, plain, quoted
 from schedule import NAME as SWITCH, HOW
 
 FILE = "test.json"
+FOLDER = ".github/workflows"
+MOST_FILES = 1000  # that GitHub lists of a folder
 EVERY = 10  # seconds between two looks at a run
 SAYS_AGAIN = 5 * 60  # seconds after which it says that the run still goes on
 NO_RUNNER = 10 * 60  # seconds after which nobody waits for a runner any more
@@ -102,6 +105,10 @@ def condition(agent):
     return f"if: github.event_name != 'schedule' || contains(fromJSON(vars.{SWITCH} || '[]'), '{agent}')"
 
 
+# The same with any agent's name, and nothing else in the line but a comment.
+ANY_CONDITION = re.compile(re.escape(condition("NAME")).replace("NAME", "([a-z0-9-]+)") + r"(?:\s+#.*)?")
+
+
 def conditions(text):
     """Of each job in a workflow: what stands in it as `if:`, or None if it has none. Nothing at all if the
     file is not written in the plain way, a line for each. What is nested deeper is never taken for a job's."""
@@ -134,15 +141,17 @@ def conditions(text):
 
 
 class Runs:
-    """`stored` says when the agent's keys were made, `folder` is where the number of the test run is kept."""
+    """`stored` says when the agent's keys were made, `folder` is where the number of the test run is kept.
+    `commit` is the one of main at which the command read the product's file."""
 
-    def __init__(self, product, agent, me, stored, folder):
-        self.product, self.agent, self.me, self.stored, self.folder = product, agent, me, stored, folder
+    def __init__(self, product, agent, me, stored, folder, commit):
+        self.product, self.agent, self.me, self.stored, self.folder, self.commit = product, agent, me, stored, folder, commit
         self.name = f"agent-{agent}.yml"
-        self.path = f".github/workflows/{self.name}"
+        self.path = f"{FOLDER}/{self.name}"
         self.page = f"https://github.com/{product.name}/actions/workflows/{self.name}"
         self.file, self.minutes, self.when, self.lock = None, FIRST_JOB, "", None
         self.last, self.outcome = None, None  # the run that shows how the agent does, and how it ended
+        self.texts = {}  # of other workflows, by the number that changes with each change
         self.used, self.keys = {}, {}  # key -> the version of it that this run was given, and the newest one
 
     def words(self, text):
@@ -153,10 +162,12 @@ class Runs:
 
     # --- The workflow
 
-    def blob(self, commit):
-        """The file's number at a commit, which changes with every change of it, and the answer that has it."""
-        what = f"{self.path} on {'main' if commit == 'main' else 'the commit of the run'}"
-        found = person.gh_json(what, f"repos/{self.product.name}/contents/{self.path}?ref={commit}")
+    def blob(self, commit, path=None):
+        """The number of a file, the workflow's own if none is named, at a commit, which changes with every
+        change of it, and the answer that has it."""
+        path = path or self.path
+        what = f"{path} on {'main' if commit in ('main', self.commit) else 'the commit of the run'}"
+        found = person.gh_json(what, f"repos/{self.product.name}/contents/{path}?ref={commit}")
         if not re.fullmatch("[0-9a-f]{40,64}", str(found.get("sha"))):
             raise Refused(f"{what}: no usable answer")
         return found["sha"], found
@@ -194,6 +205,56 @@ class Runs:
         except Refused as e:
             return self.not_read(says, e)
         return Check(says)
+
+    def others(self):
+        """Whether this agent's name in the list starts no other workflow. The file of a second agent is mostly a
+        copy of the first one's, and a name forgotten there would start both. Only the README's line with
+        another name is known not to."""
+        says, what = f"no other workflow on main starts when {SWITCH} names {self.agent}", "the other workflows on main"
+        differs = []
+        try:
+            try:
+                rows = person.gh_json(what, f"repos/{self.product.name}/contents/{FOLDER}?ref=main", list)
+            except Refused as e:
+                if e.status != 404:
+                    raise
+                rows = []
+            if len(rows) >= MOST_FILES:
+                raise Refused(f"{what}: more than can be read")
+            if not all(isinstance(row, dict) and isinstance(row.get("name"), str) and re.fullmatch("[0-9a-f]{40,64}", str(row.get("sha"))) for row in rows):
+                raise Refused(f"{what}: no usable answer")
+            for row in rows:
+                name = row["name"]
+                if name == self.name or not name.lower().endswith((".yml", ".yaml")):
+                    continue
+                asks = [line.strip() for line in self.text(what, row["sha"]).splitlines() if SWITCH in line.upper() and not line.lstrip().startswith("#")]
+                named = [m[1] if (m := ANY_CONDITION.fullmatch(line)) else None for line in asks]
+                if all(n and n != self.agent for n in named):
+                    continue
+                own = re.fullmatch(r"agent-([a-z0-9-]+)\.ya?ml", name)
+                path = f"{FOLDER}/{plain(name)}"
+                why = f"{path} names {self.agent}, so it would start too" if self.agent in named else f"{path} asks {SWITCH} in another way than the agents' workflows, so it may start too"
+                if own and own[1] != self.agent:
+                    differs += [f"{why}. The line there has to be:", f"  {condition(own[1])}"]
+                else:
+                    differs.append(f"{why}. {SWITCH} is only for the one workflow of each agent, agent-<agent>.yml")
+        except Refused as e:
+            return self.not_read(says, e)
+        if differs:
+            return Check(says, tuple(differs), None, f"Correct {'that file' if len(differs) < 3 else 'those files'} on main of {self.product.name}, as {HOW} shows. Then run the same command again.")
+        return Check(says)
+
+    def text(self, what, number):
+        """Of a file by its number. Each is read once."""
+        if number not in self.texts:
+            found = person.gh_json(what, f"repos/{self.product.name}/git/blobs/{number}")
+            try:
+                if found["encoding"] != "base64":
+                    raise ValueError
+                self.texts[number] = base64.b64decode(found["content"]).decode("utf-8", "replace")
+            except (KeyError, TypeError, ValueError):
+                raise Refused(f"{what}: no usable answer") from None
+        return self.texts[number]
 
     def read_times(self, text):
         crons = [cron.strip() for cron in re.findall(r"\bcron:\s*[\"']?([^\"'}\n]+)", text)]
@@ -288,13 +349,17 @@ class Runs:
         for key, version in self.keys.items():
             if version.made >= run.began:
                 return f"the key {self.stored.name(key)} was stored after it began"
-        try:
-            if self.blob(run.commit)[0] == self.blob("main")[0]:
-                return ""
-        except Refused as e:
-            if e.status != 404:
-                raise
-        return f"{self.path} was changed after it began"
+        # The product's file names the store: with another one the same numbers are other keys.
+        for path, now, why in ((self.path, "main", f"{self.path} was changed after it began"),
+                               (settings.CONFIG, self.commit, f"it did not have the {settings.CONFIG} that this command read")):
+            try:
+                if self.blob(run.commit, path)[0] == self.blob(now, path)[0]:
+                    continue
+            except Refused as e:
+                if e.status != 404:
+                    raise
+            return why
+        return ""
 
     def notes(self, run, level):
         """[(job, what a step of it said)] at that level."""

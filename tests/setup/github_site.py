@@ -9,6 +9,7 @@ when an app was made, renamed, installed and changed there.
 import contextlib
 import copy
 import fcntl
+import hashlib
 import html.parser
 import json
 import os
@@ -139,6 +140,7 @@ class Site(World):
         for name in ("claude", "chat"):
             self.google.put(f"agent-helper-{name}", self.keys[f"agent-helper-{name}"], ago=DAY)
         self.actions = Actions("example/product")
+        self.old_configs = {}  # commit -> the product's file there, where it is not the one of now
         self.actions.newest = lambda: {name.removeprefix("agent-helper-"): len(rows) for name, rows in self.google.state()["secrets"].items() if rows}
         self.google.marked = [v.decode().split("\n")[0] for name, v in self.keys.items() if not name.endswith("github-app")]
         self.home = self.folder / "home"
@@ -213,7 +215,7 @@ said = json.loads(came.read() or b'{{"raw": ""}}')
 if came.status == 499:
     sys.exit("To get started with GitHub CLI, please run:  gh auth login")
 head = f"HTTP/2.0 {{came.status}} X\\n" + "".join(f"{{k}}: {{v}}\\r\\n" for k, v in came.headers.items()) + "\\r\\n"
-said = json.dumps(said) if came.status > 299 else base64.b64decode(said["bytes"]) if "bytes" in said else said["raw"] if "raw" in said else json.dumps(said["json"])
+said = json.dumps(said) if came.status > 299 else base64.b64decode(said["bytes"]) if "bytes" in said else said["raw"] if "raw" in said and ("json" not in said or "vnd.github.raw" in " ".join(sys.argv)) else json.dumps(said["json"])
 sys.stdout.buffer.write(head.encode() + (said if isinstance(said, bytes) else said.encode()))
 sys.stdout.flush()
 if came.status > 299:
@@ -262,7 +264,7 @@ if came.status > 299:
             if re.fullmatch(form, f"{method} {path}"):
                 return (fails, None) if isinstance(fails, int) else (fails[0], None, fails[1])
         if path.startswith("/gh/"):
-            return self.actions.answer(method, path[4:], urllib.parse.parse_qs(url.query), body, self.me) or self.gh_answer(path[4:])
+            return self.actions.answer(method, path[4:], urllib.parse.parse_qs(url.query), body, self.me) or self.gh_answer(path[4:], url.query)
         if m := re.fullmatch(r"/apps/([^/]+)", path):
             if login:
                 return 400, None
@@ -316,7 +318,7 @@ if came.status > 299:
             return 201, self.change(made)
         return 404, None
 
-    def gh_answer(self, path):
+    def gh_answer(self, path, query=""):
         def found(value):
             return 200, {"json": value}
         if m := re.fullmatch(r"apps/([^/]+)", path):
@@ -342,7 +344,8 @@ if came.status > 299:
         if path == f"repos/{name}/commits/main":
             return found({"sha": "c0ffee" * 6 + "c0ff"})
         if path == f"repos/{name}/contents/.agents/config.yml":
-            return 200, {"raw": self.product_config}
+            text = self.old_configs.get(query.removeprefix("ref="), self.product_config)
+            return 200, {"raw": text, "json": {"sha": hashlib.sha1(text.encode()).hexdigest(), "encoding": "base64", "content": ""}}
         return 403, None
 
     # --- What the person does on a page

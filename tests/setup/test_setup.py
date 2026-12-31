@@ -21,7 +21,7 @@ from github_site import FULL, ORG, ORG_ID, OWNER_ID, RIGHTS, Site, account, answ
 APPS = f"https://github.com/organizations/{ORG}/settings/apps/example-helper"
 INSTALL = "https://github.com/apps/example-helper/installations/new/permissions?suggested_target_id=4242&repository_ids[]=5150"
 PLACE = "https://github.com/settings/installations/77"
-LINES = 15  # one for each thing that is read back: seven of GitHub, the accounts, three keys, the replaced ones, the workflow, the last run, the schedule
+LINES = 16  # one for each thing that is read back: seven of GitHub, the accounts, three keys, the replaced ones, the workflow, the other workflows, the last run, the schedule
 CHANGES = ("POST", "/gh/repos/example/product/actions/workflows/agent-helper.yml/dispatches"), ("POST", "/gh/repos/example/product/actions/variables"), \
     ("PATCH", "/gh/repos/example/product/actions/variables/AGENTS_ON")
 
