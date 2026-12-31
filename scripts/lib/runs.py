@@ -37,6 +37,8 @@ MOST_FILES = 1000  # that GitHub lists of a folder
 EVERY = 10  # seconds between two looks at a run
 SAYS_AGAIN = 5 * 60  # seconds after which it says that the run still goes on
 NO_RUNNER = 10 * 60  # seconds after which nobody waits for a runner any more
+LATE = 12 * 3600  # seconds after its time until which no run is called missing: GitHub can start a schedule many hours late
+DAY = 86400
 UNANSWERED = 5 * 60  # seconds without any answer of GitHub's, after which the waiting ends
 FOUND_WITHIN = 60  # seconds after a start in which GitHub shows its run
 ANSWER_MOST = 1_000_000  # bytes
@@ -104,6 +106,11 @@ def clock(seconds):
     return time.strftime("%H:%M" if at[:3] == now[:3] else "%Y-%m-%d %H:%M", at)
 
 
+def utc(seconds):
+    """As the times of a schedule are written."""
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(seconds))
+
+
 def condition(agent):
     """What keeps the schedule off until the list names this agent. README.md has it, and no other is accepted."""
     return f"if: github.event_name != 'schedule' || contains(fromJSON(vars.{SWITCH} || '[]'), '{agent}')"
@@ -154,6 +161,7 @@ class Runs:
         self.path = f"{FOLDER}/{self.name}"
         self.page = f"https://github.com/{product.name}/actions/workflows/{self.name}"
         self.file, self.minutes, self.when, self.lock = None, FIRST_JOB, "", None
+        self.times = []  # of a UTC day, in seconds, if it runs every day and they are known
         self.last, self.outcome = None, None  # the run that shows how the agent does, and how it ended
         self.texts = {}  # of other workflows, by the number that changes with each change
         self.used, self.keys = {}, {}  # key -> the version of it that this run was given, and the newest one
@@ -266,6 +274,7 @@ class Runs:
         known = all(re.fullmatch(r"[0-9A-Z*,/ -]{1,40}", cron) for cron in crons)
         self.when = ("on its schedule" + (f" ({', '.join(crons)})" if known else "")) if not all(daily) else "every day" if "timezone:" in text else (
             "every day, at " + " and ".join(f"{int(m[2]):02}:{int(m[1]):02}" for m in daily) + " UTC")
+        self.times = [int(m[2]) * 3600 + int(m[1]) * 60 for m in daily] if all(daily) and "timezone:" not in text else []
         minutes = [int(n) for n in re.findall(r"(?m)^\s*timeout-minutes:\s*([0-9]{1,5})\s*$", text)]
         self.minutes = max(minutes, default=FIRST_JOB)
 
@@ -291,10 +300,10 @@ class Runs:
     def one(self, number):
         return self.run(person.gh_json("the run", f"repos/{self.product.name}/actions/runs/{number}"))
 
-    def newest(self):
-        """The newest hundred, and what time it is for GitHub."""
+    def newest(self, only=""):
+        """The newest hundred, `only` narrows which, and what time it is for GitHub."""
         what = "the runs of the workflow"
-        headers, body = person.read(what, f"repos/{self.product.name}/actions/workflows/{self.name}/runs?per_page=100")
+        headers, body = person.read(what, f"repos/{self.product.name}/actions/workflows/{self.name}/runs?per_page=100{only}")
         rows = person.parsed(what, body).get("workflow_runs")
         try:
             now = calendar.timegm(email.utils.parsedate(headers["date"]))
@@ -433,6 +442,10 @@ class Runs:
             raise Refused(f"{what}: no usable answer")
         return rows
 
+    def begun(self, run):
+        """Whether a runner has begun a job of it. Until then a job has no steps."""
+        return any(job.get("steps") for job in self.jobs(run))
+
     def why(self, run):
         """What the action, or else GitHub, says about a run that is not green."""
         if run.conclusion == "startup_failure":
@@ -447,7 +460,7 @@ class Runs:
                 if m[1] == "no key" and "Claude" in m[2] and "claude" in self.stored.keys:
                     then = self.stored.new_one("claude")
                 return Outcome(differs=m[1], said=m[2], then=then)
-        if run.conclusion == "cancelled" and not any(job.get("steps") for job in self.jobs(run)):
+        if run.conclusion == "cancelled" and not self.begun(run):
             return Outcome(differs="it was cancelled before a runner took it", then=self.words(f"If nobody cancelled it, no runner took it for a day. {RUNNER}{SAME}"))
         if run.conclusion == "cancelled":
             return Outcome(differs="cancelled", then=self.words(NEXT["cancelled"]))
@@ -491,6 +504,48 @@ class Runs:
             return self.not_read(schedule.says, e)
         return Check(schedule.says, (f"{SWITCH} names {self.agent}, but GitHub skipped its scheduled run of {clock(row.began)}: {self.link(row)}",), None,
                      self.words(f"Look at that page, and at `if:` in {{file}} on main: {HOW}. After the next scheduled run, run the same command again."))
+
+    def by_schedule(self, since):
+        """What to say when all is right, and the lines on what GitHub shows of the schedule, which is on since
+        `since` at the latest. That it is on does not show that it starts anything."""
+        right, page = "All of this is right, as far as it can be known now.", f"{self.agent} is to run {self.when}: {self.page}"
+        try:
+            rows, now = self.newest("&event=schedule")
+        except Refused as e:
+            return right, (f"Whether GitHub started a run by the schedule could not be read: {e}. {self.not_read('', e).then}", page)
+        # `made`, not `began`: one that was skipped can be done again by hand.
+        row = max((r for r in rows if r.ours), key=lambda r: r.made, default=None)
+        last = row and f"{utc(row.made)}. {self.ended(row)}: {self.link(row)}"
+        after = max(since, row.made if row else 0)
+        lines = (f"The last run by the schedule: {last}", page) if row and row.made > since else (
+            f"GitHub shows no run by the schedule since {SWITCH} was last changed, {utc(since)}. So it is not known that {self.agent} runs by itself.",
+            *([f"The last one before that: {last}"] if row else []), page)
+        hours, wrong = round(LATE / 3600), (
+            "Open that page and look for the reason. If it shows none, switch the workflow off and on again there (\"Disable workflow\", \"Enable workflow\"): GitHub may then take up its schedule. Until a run comes, \"Run workflow\" "
+            "there starts one by hand.")
+        if not self.times:
+            return right, (*lines, f"This command does not work out the times of this schedule. GitHub can start a run many hours late. If none of the times after {utc(after)} is more than "
+                           f"{hours} hours past, look again once one is, with --check. Otherwise a run is missing. {wrong}")
+
+        def first(after):
+            return min(at + DAY * ((after - at) // DAY + 1) for at in self.times)
+        due = first(after)
+        # A run that was judged had the file that main has now. Only from then on is it known that the times were these.
+        sure = first(max(after, self.last.began)) if self.outcome else now
+        if now > due + LATE:
+            late = f"one was due then, and GitHub shows none since. It can start one many hours late, but more than {hours} have passed. {wrong}"
+            again = f"look again {hours} hours after its next time, with --check."
+            if now > sure + LATE:
+                return "All that this command sets is right, but a run by the schedule is missing.", (
+                    *lines, f"A run is missing since {utc(sure)}: {late} If the workflow was switched on only after that time, {again}")
+            return right, (*lines, self.words(f"If {{file}} was changed after {utc(due)}, {again} If it was not, a run is missing: {late}"))
+        if row and row.made > since and row.done and row.conclusion != "skipped":
+            return "All of this is right. Nothing is left to do with this command.", lines
+        return right, (*lines, f"Look again after {utc(due + LATE)}, with --check: GitHub can start a schedule many hours late.")
+
+    @staticmethod
+    def ended(run):
+        return "It has not ended yet" if not run.done else "It ended green" if run.conclusion == "success" else "GitHub skipped it" if run.conclusion == "skipped" else f"It ended as \"{plain(run.conclusion)}\""
 
     # --- The test run
 
@@ -537,11 +592,13 @@ class Runs:
     def follow(self, number, say):
         """Waits for this one run. The run once it has ended, or an Outcome if there is no more to wait for."""
         began = told = answered = time.monotonic()
-        queued, before, run = None, None, None
+        queued, before, run, begun = None, None, None, False
         while True:
             try:
-                run = self.one(number)
-                answered = time.monotonic()
+                found = self.one(number)
+                # GitHub calls a run "in_progress" also while no runner has taken a job of it.
+                begun = begun or found.status == "in_progress" and self.begun(found)
+                run, answered = found, time.monotonic()
             except Refused as e:
                 if e.until or time.monotonic() - answered > (FOUND_WITHIN if e.status == 404 else UNANSWERED):
                     return Outcome(differs=f"GitHub does not say how the run is doing: {e}", then=self.not_read("", e).then + f" It finds the run again: {self.link(number)}")
@@ -549,15 +606,17 @@ class Runs:
                 if run.done:
                     return run
                 now = time.monotonic()
-                state = {"in_progress": "It is at work.", "waiting": "It waits until somebody approves it: open the link.",
-                         "pending": "It waits until an earlier run has ended."}.get(run.status, "It waits for a runner.")
+                works = begun and run.status == "in_progress"
+                state = "It is at work." if works else {
+                    "waiting": "It waits until somebody approves it: open the link.",
+                    "pending": "It waits until an earlier run has ended."}.get(run.status, "It waits for a runner.")
                 if state != before:
                     say(f"  {clock(time.time())}  {state}")
                     before, told = state, now
                 elif now - told > SAYS_AGAIN:
                     say(f"  {clock(time.time())}  {state} {round((now - began) / 60)} minutes so far.")
                     told = now
-                queued = None if run.status == "in_progress" else queued or now
+                queued = None if works else queued or now
                 if queued and now - queued > NO_RUNNER:
                     nobody = run.status not in ("waiting", "pending")
                     return Outcome(differs=f"{'no runner took it' if nobody else 'it did not begin'} in {round(NO_RUNNER / 60)} minutes", then=self.words(
