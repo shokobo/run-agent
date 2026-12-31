@@ -94,7 +94,7 @@ All that the agent wrote is gone with its container. So `start-agent` waits for 
 - **How long:** 60 seconds at most, and within `--time-limit`.
 - **If the agent stops all programs of its user,** `start-agent` is one of them. Once there is a result, `run-container` tells it to go on, every 2 seconds.
 - **What comes out:** the two numbers. If a clone of the product, or one of which it cannot be told whose it is, cannot be read, or the look takes too long, that is "unsaved work" as well, and the detail says that it could not be looked at. A closed folder in such a clone is enough, unless git ignores it. One elsewhere is no reason.
-- **What is not found:** work in a clone that was deleted, or broken so that it is none any more, such as one without its `HEAD`. Work in a bare repository that no worktree belongs to. A clone whose folder, or one around it, the agent closed. Work that an agent hides.
+- **What is not found:** work in a clone that was deleted, or broken so that it is none any more, such as one without its `HEAD`. Work in a bare repository that no worktree belongs to. A clone whose folder, or one around it, the agent closed. Files in a worktree that stands inside a `.git` folder; its commits count. A clone whose settings say that it is bare (`core.bare`), although it has files. Work that an agent hides.
 
 A run that failed for another reason keeps that one, and nothing is looked for.
 
