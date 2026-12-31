@@ -3,7 +3,7 @@ description: Runs one agent in a container of its own, says how the run ended an
 
 inputs:
   agent:
-    description: The agent's name in the marketplace.
+    description: The agent's name, which is that of its plugin in the marketplace or in the repository's .agents folder.
     required: true
   task:
     description: What it is asked, in plain words. GitHub prints it in the log, so it holds nothing secret.
@@ -89,6 +89,7 @@ runs:
         MEMORY: ${{ steps.begin.outputs.memory }}
         ACTION: ${{ steps.begin.outputs.action }}
         MARKETPLACE: ${{ steps.run.outputs.marketplace }}
+        PRODUCT: ${{ steps.run.outputs.product }}
         VERSIONS: ${{ steps.run.outputs.versions }}
         REASON: ${{ steps.begin.outputs.reason || steps.run.outputs.reason }}
         DETAIL: ${{ steps.begin.outputs.detail || steps.run.outputs.detail }}

@@ -17,9 +17,9 @@ def is_agent(name):
     return bool(NAME.fullmatch(name)) and len(name) <= 20 and not name.endswith("-run") and name != COMMON
 
 
-def read_plugin(marketplace, agent, folder, marketplace_key):
+def read_plugin(place, agent, folder, marketplace_key):
     """Writes the agent's plugin into `folder`, which is new, and gives its definition."""
-    marketplace.write_plugin(agent, folder)
+    place.write_plugin(agent, folder)
     try:
         data = (folder / FILE).read_bytes()
     except OSError:

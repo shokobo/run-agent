@@ -76,6 +76,22 @@ class Whole(ActionCase):
         self.assertNotIn("unique answer", self.said + self.shown)
         self.assertIn(w.git("rev-parse", "main"), self.shown)
 
+    def test_answered_by_an_agent_of_the_product(self):
+        """Its plugin is in the repository that is checked out, and not in the marketplace."""
+        w, own = self.world, self.workspace / ".agents/helper"
+        shutil.copytree(w.market / "plugins/helper", own, symlinks=True)
+        shutil.copytree(w.market / "skills", self.workspace / "skills")
+        (own / "agents/helper.md").write_text("You are the product's own.\n")
+        w.git("rm", "-r", "--quiet", "plugins/helper")
+        w.commit()
+        job = self.go("""
+            cat /run/agent/plugins/1/agents/common.md /run/agent/plugins/2/agents/helper.md /run/agent/plugins/2/skills/backlog/SKILL.md
+            ls /run/agent/keys | tr '\\n' ' '; echo "$CLAUDE_ARGS" | grep -o 'helper:helper'""")
+        self.assertEqual(job.outputs, {"state": "answered", "reason": ""}, self.said)
+        self.assertEqual(job.artifacts["answer-helper"]["answer.md"].decode(),
+                         "You are common.\nYou are the product's own.\nHow a backlog works.\nchat claude gcp_service_account github_app zulip_bot helper:helper\n")
+        self.assertIn(f"| Commit of the plugin in this repository | `{job.started_on}` |", self.shown)
+
     def test_failed(self):
         # The stand-in's own process, $PPID, says what Claude Code says of a refusal, and ends.
         refused = """echo '{"type":"result","is_error":true,"api_error_status":%s,"result":"unique words"}' >/proc/$PPID/fd/1; kill -9 $PPID"""

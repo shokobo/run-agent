@@ -577,6 +577,245 @@ class TheMarketplace(Case):
         self.assertEqual(list(w.folder.rglob("escaped")), [])
 
 
+class TheProductsOwn(Case):
+    """An agent whose plugin is `.agents/<agent>/` of the product's repository."""
+
+    PLACE = ".agents/helper"
+
+    def files_of(self, agent="helper", agent_json=None):
+        return {f".agents/{agent}/.claude-plugin/plugin.json": json.dumps({"name": agent}), f".agents/{agent}/agents/{agent}.md": f"You are {agent}.\n",
+                f".agents/{agent}/agent.json": agent_json if isinstance(agent_json, str) else json.dumps(self.world.agent_json | {"id": agent} | (agent_json or {}))}
+
+    def move(self, agent_json=None):
+        """helper is no longer in the marketplace, but the same plugin is in the product."""
+        w = self.world
+        if (w.market / "plugins/helper").exists():
+            w.git("rm", "-r", "--quiet", "plugins/helper")
+            w.commit()
+        w.put("skills/backlog/SKILL.md", "How a backlog works.\n", at=w.product)
+        w.put("skills/backlog/tools/count", "#!/bin/sh\n", 0o755, at=w.product)
+        return w.write_product(self.files_of(agent_json=agent_json), {f"{self.PLACE}/skills/backlog": "../../../skills/backlog"})
+
+    def again(self, *args, **more):
+        """`prepare` with folders of its own."""
+        n = len(list(self.world.folder.iterdir()))
+        return self.world.prepare(*args, container=self.world.folder / f"c{n}", outside=self.world.folder / f"o{n}", **more)
+
+    def test_it_gets_exactly_what_it_would_get_from_the_marketplace(self):
+        w = self.world
+
+        def given(out):
+            files = self.files(w.container)
+            logins = {name: files.pop(f"keys/{name}").decode() for name in ("github_app", "gcp_service_account")}
+            modes = {str(p.relative_to(w.container)): p.stat().st_mode for p in w.container.rglob("*")}
+            return files, modes, w.github_logins[logins["github_app"]], w.logins[logins["gcp_service_account"]], sorted(self.files(w.outside)), out
+        *before, out = given(self.ok(self.again(task="t")))
+        self.assertNotIn("product", out)
+        commit = self.move()
+        *after, own = given(self.ok(self.again(task="t")))
+        self.assertEqual(after, before)
+        self.assertEqual(own, out | {"marketplace": w.git("rev-parse", "main"), "product": commit})
+        self.assertFalse([p for p in w.container.rglob("*") if p.is_symlink()])
+
+    def test_in_both_places_or_in_neither(self):
+        w = self.world
+        both, neither = "is in both the marketplace and .agents/helper/", "is in neither the marketplace nor .agents/helper/"
+        w.write_product(self.files_of())
+        self.stopped(w.prepare(), "no plugin", both)
+        # Also where one of them is not whole: somebody meant it.
+        manifest, asks, text = self.files_of()
+        for left in (manifest, asks, text):
+            with self.subTest(left_in_the_product=left):
+                w.git("rm", "-r", "--quiet", self.PLACE, at=w.product)
+                w.write_product({left: self.files_of()[left]})
+                self.stopped(w.prepare(), "no plugin", both)
+        self.move()
+        w.put("plugins/helper/agent.json", "{}")
+        w.commit()
+        self.stopped(w.prepare(), "no plugin", both)
+        w.git("rm", "-r", "--quiet", "plugins/helper")
+        w.commit()
+        self.ok(self.again())
+        w.git("rm", "-r", "--quiet", self.PLACE, at=w.product)
+        w.write_product()
+        self.stopped(w.prepare(), "no plugin", neither)
+
+    def test_what_is_no_plugin_there_changes_nothing_for_one_of_the_marketplace(self):
+        w = self.world
+        self.ok(self.again())
+        before = {p: c for p, c in self.files(w.container).items() if p.startswith("plugins/")}
+        w.write_product({".agents/helper.md": "x", ".agents/helper-two/agent.json": "x", ".agents/helper/skills/more/SKILL.md": "x", "helper/agent.json": "x",
+                         "plugins/helper/agent.json": "x", ".agents/common/.claude-plugin/plugin.json": "{}", ".agents/common/agents/common.md": "marked-own-common"})
+        out = self.ok(self.again())
+        self.assertNotIn("product", out)
+        self.assertEqual({p: c for p, c in self.files(w.container).items() if p.startswith("plugins/")}, before)
+
+    def test_common_comes_from_the_marketplace(self):
+        w = self.world
+        self.move()
+        w.write_product(self.files_of("common"))
+        self.ok(self.again())
+        self.assertEqual((w.container / "plugins/common/agents/common.md").read_text(), "You are common.\n")
+        self.assertNotIn("plugins/common/agent.json", self.files(w.container))
+        w.git("rm", "-r", "--quiet", "plugins/common")
+        w.commit()
+        self.stopped(w.prepare(), "no plugin", "the marketplace has no plugin common")
+
+    def test_a_place_that_is_no_folder(self):
+        w = self.world
+        (w.folder / "target").write_text("other")
+        text = w.git("hash-object", "-w", str(w.folder / "target"), at=w.product)
+        commit = w.write_product(self.files_of("other"))
+        for path, mode, oid in ((self.PLACE, "120000", text), (self.PLACE, "160000", commit), (self.PLACE, "100644", text), (".agents", "120000", text), (".agents", "160000", commit)):
+            with self.subTest(path=path, mode=mode):
+                w.git("read-tree", "HEAD", at=w.product)
+                w.git("rm", "-r", "--quiet", "--cached", "--ignore-unmatch", path, at=w.product)
+                w.git("update-index", "--add", "--cacheinfo", f"{mode},{oid},{path}", at=w.product)
+                w.started_on = w.git("commit-tree", w.git("write-tree", at=w.product), "-m", "x", at=w.product)
+                self.stopped(w.prepare(), "no plugin", f"{path} of this repository is not a folder")
+        self.move()
+        w.link("plugins/helper", "other")
+        w.commit()
+        self.stopped(w.prepare(), "no plugin", "plugins/helper of the marketplace is not a folder")
+
+    def test_it_is_read_from_the_commit_the_run_started_on(self):
+        w = self.world
+        commit = self.move()
+        text = w.product / self.PLACE / "agents/helper.md"
+        text.write_text("Changed, and not committed.\n")
+        w.git("add", "--all", at=w.product)
+        text.write_text("Changed again.\n")
+        (text.parent / "new.md").write_text("new")
+        self.assertEqual(self.ok(self.again())["product"], commit)
+        self.assertEqual((w.container / "plugins/helper/agents/helper.md").read_text(), "You are helper.\n")
+        self.assertFalse((w.container / "plugins/helper/agents/new.md").exists())
+        w.write_product()  # a later commit, and the run still names the first
+        w.started_on = commit
+        self.assertEqual(self.ok(self.again())["product"], commit)
+        self.assertEqual((w.container / "plugins/helper/agents/helper.md").read_text(), "You are helper.\n")
+
+    def test_nothing_in_the_clone_changes_what_is_read(self):
+        w = self.world
+        commit = self.move()
+        w.write_product({".gitattributes": "* filter=x text eol=crlf\n"})
+        mine, others = w.started_on, w.write_product({f"{self.PLACE}/agents/helper.md": "marked-other"})
+        blob = w.git("rev-parse", f"{mine}:{self.PLACE}/agents/helper.md", at=w.product)
+        w.git("replace", mine, others, at=w.product)
+        w.git("replace", blob, w.git("rev-parse", f"{others}:{self.PLACE}/agents/helper.md", at=w.product), at=w.product)
+        for name in ("filter.x.smudge", "core.fsmonitor", "core.sshCommand", "alias.ls-tree", "alias.cat-file", "core.pager"):
+            w.git("config", name, f"touch {w.canary}", at=w.product)
+        for hook in ("post-checkout", "reference-transaction"):
+            (w.product / ".git/hooks" / hook).parent.mkdir(exist_ok=True)
+            (w.product / ".git/hooks" / hook).write_text(f"#!/bin/sh\ntouch {w.canary}\n")
+            (w.product / ".git/hooks" / hook).chmod(0o755)
+        w.started_on = mine
+        self.assertEqual(self.ok(self.again())["product"], mine)
+        self.assertNotEqual(mine, commit)
+        self.assertEqual((w.container / "plugins/helper/agents/helper.md").read_bytes(), b"You are helper.\n")
+        self.assertFalse(w.canary.exists())
+
+    def test_a_clone_as_githubs_checkout_makes_it(self):
+        w = self.world
+        commit = self.move()
+        w.write_product({"later": "x"})
+        clone = w.folder / "clone"
+        subprocess.run(["git", "init", "--quiet", str(clone)], env=GIT_ENV, check=True)
+        w.git("fetch", "--quiet", "--no-tags", "--depth=1", f"file://{w.product}", commit, at=clone)
+        w.git("checkout", "--quiet", "--detach", "FETCH_HEAD", at=clone)
+        w.started_on = commit
+        self.assertEqual(self.ok(self.again(environment={"GITHUB_WORKSPACE": str(clone)}))["product"], commit)
+
+    def test_a_commit_that_cannot_be_read(self):
+        """Then nobody knows whether the product has the agent too, so one of the marketplace does not run either."""
+        w = self.world
+        (w.folder / "empty").mkdir()
+        tree = w.git("rev-parse", "HEAD^{tree}", at=w.product)
+        inside = w.product / ".agents"
+        for change in ({"GITHUB_SHA": None}, {"GITHUB_SHA": ""}, {"GITHUB_SHA": "HEAD"}, {"GITHUB_SHA": "main"}, {"GITHUB_SHA": "a" * 40}, {"GITHUB_SHA": tree},
+                       {"GITHUB_SHA": "--output=canary"}, {"GITHUB_WORKSPACE": None}, {"GITHUB_WORKSPACE": ""}, {"GITHUB_WORKSPACE": str(w.folder / "empty")},
+                       {"GITHUB_WORKSPACE": str(inside)}, {"GITHUB_WORKSPACE": str(w.folder / "none")}):
+            with self.subTest(change):
+                self.stopped(w.prepare(environment=change), "no plugin", "the commit that the run started on")
+
+    def test_a_plugin_that_is_not_whole(self):
+        w = self.world
+        for gone, says in ((".claude-plugin", ".agents/helper/ has no .claude-plugin/plugin.json"), ("agent.json", "has no agent.json")):
+            with self.subTest(gone=gone):
+                self.move()
+                w.git("rm", "-r", "--quiet", f"{self.PLACE}/{gone}", at=w.product)
+                w.write_product()
+                self.stopped(w.prepare(), "no plugin", says)
+
+    def test_a_link_leads_to_a_skill_and_nowhere_else(self):
+        w = self.world
+        self.move()
+        w.write_product({"skills/one.md": "One.\n", "elsewhere/x.md": "x", ".agents/helper/own/x.md": "x", ".claude/skills/x/SKILL.md": "x"}, {"skills/again": "backlog"})
+        for target in ("/etc/passwd", "../../../../../etc/passwd", "../../../elsewhere", "../own", "../../../.claude/skills/x", "../../config.yml", "../../../skills",
+                       "../../../skills/none", "../../../skills/again", str(w.product / "skills/one.md"), "$(touch canary)"):
+            with self.subTest(target=target):
+                w.write_product(links={f"{self.PLACE}/skills/bad": target})
+                self.stopped(w.prepare(), "no plugin", "a link in a plugin")
+        w.write_product(links={f"{self.PLACE}/skills/bad": "../../../skills/one.md"})
+        self.ok(self.again())
+        self.assertEqual((w.container / "plugins/helper/skills/bad").read_text(), "One.\n")
+
+    def test_names_of_files(self):
+        w = self.world
+        self.move()
+        for name in ("$(touch canary)", "a b", "a\nb", "-;touch canary", "\u00e9"):
+            with self.subTest(name=name):
+                w.write_product({f"{self.PLACE}/{name}": "x"})
+                self.stopped(w.prepare(), "no plugin", "plain names")
+                (w.product / self.PLACE / name).unlink()
+
+    def test_a_tree_that_git_itself_does_not_make(self):
+        """The marketplace's git refuses these when it fetches. This commit was fetched by another program."""
+        w = self.world
+
+        def store(kind, data):
+            return subprocess.run(["git", "-C", str(w.product), "hash-object", "-t", kind, "-w", "--stdin", "--literally"], input=data,
+                                  env=GIT_ENV, check=True, capture_output=True).stdout.decode().strip()
+
+        def tree(*entries):
+            return store("tree", b"".join(f"{m} {n}\0".encode() + bytes.fromhex(oid) for m, n, oid in entries))
+        self.move()
+        blob, asks = store("blob", b"{}"), store("blob", json.dumps(w.agent_json).encode())
+        inside, asks = tree(("100644", "escaped", blob)), ("100644", "agent.json", asks)
+        manifest = ("40000", ".claude-plugin", tree(("100644", "plugin.json", blob)))
+        for more, says in (([], None), ([("40000", "..", tree(("40000", "..", inside)))], "plain names"), ([("40000", ".", inside)], "plain names"), ([("40000", ".git", inside)], "plain names"),
+                           ([("40000", ".GIT", inside)], "plain names"), ([("160000", "part", w.started_on)], "plain files"), ([asks], "twice")):
+            with self.subTest(more=str(more)):
+                top = tree(("40000", ".agents", tree(("40000", "helper", tree(*more, manifest, asks)))))
+                w.started_on = w.git("commit-tree", top, "-m", "x", at=w.product)
+                if says:
+                    self.stopped(w.prepare(), "no plugin", says)
+                else:
+                    self.ok(self.again())
+        self.assertEqual(list(w.folder.rglob("escaped")), [])
+
+    def test_its_definition_can_ask_for_no_more(self):
+        w = self.world
+        w.keys["agent-helper-marketplace"] = b"marked-marketplace-key"
+        with_key = "agents_key: marketplace\n" + w.CONFIG
+        for change in ("{", {"id": "other"}, {"id": "common"}, {"image": "../x"}, {"result": "artifact"}, {"keys": []}, {"identities": {"slack_bot": {}}},
+                       {"identities": {"github_app": {}}}, {"identities": {"gcp_service_account": {"as": "agent-other-run"}}}, {"secrets": ["marketplace"]},
+                       {"secrets": ["github-app"]}, {"secrets": ["zulip"]}, {"secrets": ["../agent-other-claude"]}):
+            with self.subTest(change=str(change)):
+                self.move(change)
+                self.stopped(w.prepare(with_key), "no plugin", "agent.json")
+        for secret in ("app-copy", "missing"):  # the store has the one, under another name, and not the other
+            w.keys["agent-helper-app-copy"] = w.app_file.read_bytes()
+            self.move({"secrets": [secret]})
+            self.stopped(w.prepare(), *(("no plugin", "app-copy") if secret == "app-copy" else ("no key", "agent-helper-missing")))
+
+    def test_another_agents_name_opens_nothing(self):
+        # The workflow is helper's, and names an agent that only the product has.
+        w = self.world
+        w.write_product(self.files_of("writer"))
+        w.keys["agent-writer-claude"] = b"marked-writers"
+        self.stopped(w.prepare(agent="writer"), "no key", "a login as agent-writer: refused with status 403")
+
+
 class FilesAreData(Case):
     def test_an_agents_name(self):
         for name in [*HOSTILE, "Helper", "a--b", "a-", "common", "helper-run", "a" * 21, "helper\n"]:

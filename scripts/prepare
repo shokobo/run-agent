@@ -3,11 +3,13 @@
 
   prepare --agent NAME --config FILE --container FOLDER --outside FOLDER
           --caller PROCESS [--github-app CLIENT_ID] [--repository OWNER/NAME] [--owner-id NUMBER]
+          [--checkout FOLDER] [--commit SHA]
 
 PROCESS is $$ in a shell: when that process ends, so does the run. The task, if any, is in the
 environment as AGENT_TASK. Without --github-app, the app of an agent that has one is looked up by its
 name, with the job's own login in GITHUB_TOKEN. Both folders are new or empty, and should be in memory.
-Exit 0: filled; prints image=, result=, marketplace= and versions=, one a line. Otherwise both are empty again, it
+Exit 0: filled; prints image=, result=, marketplace= and versions=, one a line, and product= if the agent's
+plugin is the product's own. Otherwise both are empty again, it
 prints reason=no key or reason=no plugin, and says more on the error output; a cancelled run gives no
 reason. README.md has the rest.
 """
@@ -31,7 +33,7 @@ import settings  # noqa: E402
 from common import NO_KEY, NO_PLUGIN, REPOSITORY, Stop  # noqa: E402
 from identities import KINDS, Run, bring  # noqa: E402
 from keys import Store, refuse_unfit  # noqa: E402
-from plugins import COMMON, Marketplace  # noqa: E402
+from plugins import COMMON, Marketplace, Product, only_one  # noqa: E402
 from renewal import write_plan  # noqa: E402
 
 
@@ -45,9 +47,13 @@ def prepare(args, task, container, outside):
     plugins, keys = container / "plugins", container / "keys"
     plugins.mkdir()
     with tempfile.TemporaryDirectory(dir=outside) as scratch:
-        marketplace = Marketplace(config.version, marketplace_key, scratch)
+        for name in ("marketplace", "product"):
+            Path(scratch, name).mkdir()
+        marketplace = Marketplace(config.version, marketplace_key, Path(scratch, "marketplace"))
+        product = Product(args.checkout, args.commit, Path(scratch, "product"))
         marketplace.write_plugin(COMMON, plugins / COMMON)
-        wants = definition.read_plugin(marketplace, agent, plugins / agent, config.marketplace_key)
+        place = only_one(agent, marketplace, product)
+        wants = definition.read_plugin(place, agent, plugins / agent, config.marketplace_key)
     app = args.github_app
     if app is None and "github_app" in wants.identities:
         app = github.client_of(f"{config.product}-{agent}", os.environ.get("GITHUB_TOKEN"))
@@ -76,6 +82,7 @@ def prepare(args, task, container, outside):
         refuse_unfit(file.name, file.read_bytes(), outside, store.kept_back)
     write_plan(outside, began, config, run, agent, wants.identities)
     return {"image": wants.image, "result": wants.result, "marketplace": marketplace.commit,
+            **({"product": product.commit} if place is product else {}),
             "versions": ", ".join(f"{key} {number}" for key, number in sorted(store.versions.items()))}
 
 
@@ -112,6 +119,8 @@ def read_arguments():
     ap.add_argument("--caller", required=True, help="the process whose end ends the run: $$ in a shell")
     ap.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""), help="OWNER/NAME, for the GitHub login")
     ap.add_argument("--owner-id", default=os.environ.get("GITHUB_REPOSITORY_OWNER_ID") or None, help="the number of its owner")
+    ap.add_argument("--checkout", default=os.environ.get("GITHUB_WORKSPACE", ""), help="a clone of the product's repository")
+    ap.add_argument("--commit", default=os.environ.get("GITHUB_SHA", ""), help="the commit that the run started on")
     ap.add_argument("--github-app", help="the client id of the agent's GitHub app; asked of GitHub if left out")
     args = ap.parse_args()
     if not definition.is_agent(args.agent):
