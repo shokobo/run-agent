@@ -4,7 +4,9 @@ a login: the words for no login are gcloud's own, the rest is from its help and 
 import base64
 import json
 import sys
+import time
 
+DAY = 24 * 60 * 60
 GCLOUD = r'''#!%(python)s
 import base64, json, os, resource, signal, subprocess, sys, time
 from pathlib import Path
@@ -83,7 +85,10 @@ if args[:3] == ["secrets", "versions", "access"]:
     assert args[4:] == ["--secret", name, "--project", project, "--format=get(payload.data)"], args
 elif args[:3] == ["secrets", "versions", "list"]:
     name = args[3]
-    assert args[4:] == ["--project", project, "--sort-by=~createTime", "--limit=1", "--format=value(name.basename(),state)"], args
+    assert [a for a in args[4:] if a != "--limit=1"] == ["--project", project, "--sort-by=~createTime", "--format=value(name.basename(),state,createTime)"], args
+elif args[:3] == ["secrets", "versions", "destroy"]:
+    name = args[4].removeprefix("--secret=")
+    assert args[4:] == ["--secret=" + name, "--project", project, "--quiet"] or args[4:] == ["--secret=" + name, "--project", project], args
 elif args[:3] == ["secrets", "versions", "add"]:
     name = args[3]
     assert args[4:] == ["--project", project, "--data-file=-", "--quiet"], args
@@ -97,14 +102,24 @@ if args[2] == "list":
     if g["late"]:
         g["late"] -= 1
         at.write_text(json.dumps(g))
-    tell(str(shown) + "\t" + versions[shown - 1][0] if shown else "")
+    def made(n):
+        at = versions[n - 1][2] if len(versions[n - 1]) > 2 else 1_700_000_000 + n
+        return time.strftime("%%Y-%%m-%%dT%%H:%%M:%%S", time.gmtime(at)) + ".%%06dZ" %% (at %% 1 * 1e6)
+    tell("\n".join("\t".join((str(n), versions[n - 1][0].upper(), made(n))) for n in range(shown, 0, -1)[:1 if "--limit=1" in args else None]))
+if args[2] == "destroy":
+    if versions[int(args[3]) - 1][0] == "destroyed":
+        end("FAILED_PRECONDITION: the version is destroyed")
+    versions[int(args[3]) - 1][:2] = "destroyed", ""
+    at.write_text(json.dumps(g))
+    print("Destroyed version [" + args[3] + "] of the secret [" + name + "].", file=sys.stderr)
+    sys.exit(0)
 if args[2] == "access":
-    state, data = versions[int(n) - 1]
+    state, data = versions[int(n) - 1][:2]
     if state != "enabled":
         end("FAILED_PRECONDITION: the version is " + state)
     tell(data)
 g["late"] = g["late_after_add"]
-versions.append(["enabled", base64.urlsafe_b64encode(sent.encode("latin-1")).decode()])
+versions.append(["enabled", base64.urlsafe_b64encode(sent.encode("latin-1")).decode(), time.time()])
 at.write_text(json.dumps(g))
 print("Created version [" + str(len(versions)) + "] of the secret [" + name + "].", file=sys.stderr)
 '''
@@ -132,12 +147,12 @@ class Google:
     def set(self, **values):
         self.write(self.state() | values)
 
-    def put(self, name, value, state="enabled"):
-        """One more version. `value` None makes the place only."""
+    def put(self, name, value, state="enabled", ago=0):
+        """One more version, made so many seconds `ago`. `value` None makes the place only."""
         g = self.state()
         versions = g["secrets"].setdefault(name, [])
         if value is not None:
-            versions.append([state, base64.urlsafe_b64encode(value).decode()])
+            versions.append([state, base64.urlsafe_b64encode(value).decode(), time.time() - ago])
         self.write(g)
 
     def empty(self, name):
@@ -145,7 +160,7 @@ class Google:
         self.set(secrets=self.state()["secrets"] | {name: []})
 
     def versions(self, name):
-        return [(state, base64.urlsafe_b64decode(data)) for state, data in self.state()["secrets"][name]]
+        return [(state, base64.urlsafe_b64decode(data)) for state, data, *_ in self.state()["secrets"][name]]
 
     def calls(self):
         """The commands so far, and none of them after this."""

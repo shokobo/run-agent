@@ -1,4 +1,5 @@
-"""What the person at the terminal can read on GitHub, with the login that `gh` keeps. It only reads."""
+"""What the person at the terminal can read on GitHub, with the login that `gh` keeps. It only reads; the
+two things that change something are in changes.py."""
 import json
 import re
 import subprocess
@@ -9,30 +10,44 @@ from common import NO_KEY, Refused, Stop, limited_until, refusal
 LIMIT = 60  # seconds for one answer
 
 
-def gh(what, path, accept="application/vnd.github+json"):
+def answered(what, *args, stdin=subprocess.DEVNULL):
+    """(status, headers, body) of one call with `gh api`."""
     try:
-        ran = programs.run(["gh", "api", "--include", "--hostname", "github.com", "--method", "GET", "-H", f"Accept: {accept}", path], LIMIT)
+        ran = programs.run(["gh", "api", "--include", "--hostname", "github.com", *args], LIMIT, stdin=stdin)
     except (OSError, subprocess.TimeoutExpired):
         raise Refused(f"{what}: gh gave no answer") from None
     head, _, body = ran.stdout.partition(b"\r\n\r\n")
     first, *rows = head.decode("latin-1").splitlines() or [""]
     status = re.match(r"HTTP/[0-9.]+ ([0-9]{3})\b", first)
-    if not status:
+    if not status or status[1].startswith("2") and ran.returncode:
         raise Refused(f"{what}: gh gave no answer. Look at: gh auth status")
-    if status[1] != "200" or ran.returncode:
-        headers = {name.lower(): value.strip() for name, _, value in (row.partition(":") for row in rows)}
-        raise refusal(what, int(status[1]), limited_until(int(status[1]), headers))
-    return body
+    return int(status[1]), {name.lower(): value.strip() for name, _, value in (row.partition(":") for row in rows)}, body
 
 
-def gh_json(what, path, form=dict):
+def read(what, path, accept="application/vnd.github+json"):
+    """(headers, body)"""
+    status, headers, body = answered(what, "--method", "GET", "-H", f"Accept: {accept}", path)
+    if status != 200:
+        raise refusal(what, status, limited_until(status, headers))
+    return headers, body
+
+
+def gh(what, path, accept="application/vnd.github+json"):
+    return read(what, path, accept)[1]
+
+
+def parsed(what, body, form=dict):
     try:
-        answer = json.loads(gh(what, path))
+        answer = json.loads(body)
     except ValueError:
         answer = None
     if not isinstance(answer, form):
         raise Refused(f"{what}: no usable answer")
     return answer
+
+
+def gh_json(what, path, form=dict):
+    return parsed(what, gh(what, path), form)
 
 
 def who(what="who you are on GitHub"):

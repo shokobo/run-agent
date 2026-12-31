@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -22,6 +23,7 @@ class Store:
                     "STORE_AGENT": agent, "STORE_SETTINGS": json.dumps(settings)}
         self.agent = agent
         self.uses, self.kept_back = {}, []  # each key read, and whether it is given; the values that are not
+        self.versions = {}  # which version of each key it was, if the store said it
 
     def run(self, *args):
         try:
@@ -31,6 +33,8 @@ class Store:
         if ran.returncode:
             said = "".join(c if c.isprintable() else " " for c in ran.stderr.decode("utf-8", "replace").strip())
             raise Stop(NO_KEY, said[:300] or "the store's script failed")
+        if args[0] == "read" and (m := re.fullmatch(rb"version=([1-9][0-9]{0,17})\n", ran.stderr)):
+            self.versions[args[1].removeprefix(f"agent-{self.agent}-")] = int(m[1])
         return ran.stdout
 
     def login(self, *identity):

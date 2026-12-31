@@ -3,11 +3,13 @@ agent up. Only the store's own script knows which store it is. No key is printed
 a file: they are passed on in memory only."""
 import json
 import os
+import re
 import shlex
 import subprocess
+from typing import NamedTuple
 
 import programs
-from common import NO_PLACE, NO_PLUGIN, NO_RIGHT, SIGN_IN, UNUSABLE, Refused, Stop, whole
+from common import NO_PLACE, NO_PLUGIN, NO_RIGHT, SIGN_IN, UNUSABLE, Refused, Stop, moment, whole
 from identities import KINDS
 from keys import STORES
 from look import Check
@@ -42,6 +44,12 @@ def printable(said):
     return "".join(c if c.isprintable() else " " for c in said.decode("utf-8", "replace").strip())[:400]
 
 
+class Version(NamedTuple):
+    number: int
+    state: str  # enabled, disabled or destroyed
+    made: float
+
+
 class Stored:
     def __init__(self, config, agent, wants, plugin):
         self.script, self.agent, self.plugin = STORES / config.store, agent, plugin
@@ -52,6 +60,7 @@ class Stored:
         brought = [kind.secret for name, kind in KINDS.items() if name in wants.identities and kind.secret]
         self.keys = sorted(brought, key=lambda key: key != APP) + list(wants.secrets)  # the one that this command stores comes first
         self.found, self.zuliprc, self.where = [], None, ""
+        self.replaced, self.not_destroyed = [], None  # the versions of the app's key to destroy, and why that did not come about
         self.holds = False  # whether a key of the app is there that is not the one on this machine; None: not known
 
     # --- The store's script
@@ -202,3 +211,87 @@ class Stored:
 
     def shows(self, key_file):
         return self.app_key(key_file).ok
+
+    # --- The versions that it replaced
+
+    def versions(self, name):
+        """All of them, the newest first, which is the one that a run gets."""
+        what, found = f"the versions of {name}", []
+        try:
+            for row in self.run("versions", name).decode().splitlines():
+                number, state, made = row.split(" ")
+                if not re.fullmatch("[1-9][0-9]{0,17}", number) or state not in ("enabled", "disabled", "destroyed"):
+                    raise ValueError
+                found.append(Version(int(number), state, moment(made, what)))
+        except (ValueError, Told) as e:
+            if isinstance(e, Told):
+                raise
+            raise Refused(f"{what}: no usable answer") from None
+        if [v.number for v in found] != sorted({v.number for v in found}, reverse=True) or [v.made for v in found] != sorted((v.made for v in found), reverse=True):
+            raise Refused(f"{what}: their order is not clear")
+        return found
+
+    def newest(self):
+        """{key: its newest version} of each of the agent's keys."""
+        found = {}
+        for key in self.keys:
+            versions = self.versions(self.name(key))
+            if not versions:
+                raise Refused(f"the versions of {self.name(key)}: there is none")
+            found[key] = versions[0]
+        return found
+
+    def to_destroy(self, key_file, used=None):
+        """The older versions of the app's key that hold another key. Raises, and so gives none, if one of them
+        could not be read, or if the newest is not the key on this machine, or not the one that was `used`."""
+        name = self.name(APP)
+        versions, key = self.versions(name), key_file.read_bytes()
+        if not versions or versions[0].state != "enabled" or self.run("read", name, str(versions[0].number)) != key:
+            raise Refused(f"the newest version of {name} is not the key on this machine")
+        if used is not None and versions[0].number != used:
+            raise Refused(f"the test used version {used} of {name}, and the newest is {versions[0].number}")
+        found = []
+        for version in versions[1:]:
+            if version.state == "disabled":  # the store gives out no such version, so nobody can say what it holds
+                raise Told(f"version {version.number} of {name} is disabled, so it cannot be compared with the one in use", UNUSABLE, self.line(version.number))
+            if version.state == "enabled" and self.run("read", name, str(version.number)) != key:
+                found.append(version.number)
+        return found
+
+    def line(self, number):
+        """How a person destroys that version."""
+        try:
+            return f"If you do not need it, run this line, which cannot be undone:\n      {printable(self.run('line', self.name(APP), str(number)))}\n     "
+        except Refused as e:
+            return f"The store does not say how to destroy it: {e}."
+
+    def older(self, key_file):
+        """A Check for them. Until a test has passed they stay: the agent may be at work with one."""
+        name, self.replaced = self.name(APP), []
+        says = f"no version of {name} is left that was replaced"
+        if self.not_destroyed:
+            return self.not_destroyed.not_read(says)._replace(asked=True)
+        try:
+            self.replaced = self.to_destroy(key_file)
+        except Told as e:
+            return e.not_read(says)._replace(asked=e.code == UNUSABLE)
+        except (Refused, OSError) as e:
+            return Check(says, (str(e) if isinstance(e, Refused) else f"{key_file} cannot be read: {e.strerror}",), None, AGAIN, asked=False)
+        return Check(says, (f"replaced, and still there: version {listed(self.replaced)}",), None, ours=True, does=f"it destroys them, once {self.agent} has passed a test with the newest one") if self.replaced else Check(says)
+
+    def destroy(self, key_file, used, say):
+        """Destroys them after a test that passed and `used` that version. All is read again first."""
+        self.not_destroyed, number = None, None
+        try:
+            for number in self.to_destroy(key_file, used):
+                self.run("destroy", self.name(APP), str(number))
+                say(f"Version {number} of {self.name(APP)} is destroyed.")
+        except (Refused, OSError) as e:
+            text = str(e) if isinstance(e, Refused) else f"{key_file} cannot be read: {e.strerror}"
+            then = [part for part in (getattr(e, "then", ""), self.line(number) if number else "") if part]
+            self.not_destroyed = Told(f"{f'version {number} was not destroyed: ' if number else 'nothing was destroyed: '}{text}", UNUSABLE, " ".join(then))
+            say(f"{str(self.not_destroyed)[:1].upper()}{str(self.not_destroyed)[1:]}.")
+
+
+def listed(numbers):
+    return ", ".join(map(str, sorted(numbers)))

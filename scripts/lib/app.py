@@ -26,7 +26,7 @@ LOOK = (f"Look at {APPS} ({MENU}). If the app is there, delete it: its name, Adv
 # owns the app can change it. The name of a repository can change, and could be private; its number is neither.
 MADE_FOR = "Made for the repository with the number {}."
 STORE_FIRST = "First the store of keys has to say whether it has the app's key."
-SAVE = "\"Save changes\" (if GitHub then speaks of a secret for the webhook: the webhook is off, so there is nothing to do)"
+SAVE = "\"Save changes\" (if GitHub then speaks of a secret for the webhook: the app needs no webhook, so there is nothing to set)"
 HIDDEN = {}  # an app that is there, and that GitHub does not let this person see
 IN_WORDS = {"read": "Read-only", "write": "Read and write", "admin": "Admin", None: "No access"}  # as on GitHub's page
 
@@ -59,7 +59,7 @@ def rights_of(answer, what):
 
 def differences(given, wanted):
     def words(value):
-        return plain(IN_WORDS.get(value, value))
+        return IN_WORDS[value] if value in IN_WORDS else plain(value)
     return tuple(f"{plain(name)}: now \"{words(given.get(name))}\", must be \"{words(wanted.get(name))}\""
                  for name in sorted({*given, *wanted}) if given.get(name) != wanted.get(name))
 

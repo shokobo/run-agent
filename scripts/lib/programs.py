@@ -27,6 +27,15 @@ def go_on():
         raise KeyboardInterrupt
 
 
+def pause(seconds):
+    """Waits. A signal that comes just before a wait is heard only after it, so no wait in here is long."""
+    until = time.monotonic() + seconds
+    while (left := until - time.monotonic()) > 0:
+        go_on()
+        time.sleep(min(left, 0.2))
+    go_on()
+
+
 def watch():
     """Starts a process that ends the program at work if this one is gone, also when it was killed. It is
     a copy of this one, so it has to be called before any key is read."""

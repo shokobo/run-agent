@@ -9,6 +9,7 @@ when an app was made, renamed, installed and changed there.
 import contextlib
 import copy
 import fcntl
+import hashlib
 import html.parser
 import json
 import os
@@ -28,7 +29,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "prepare"))
-from google_store import Google  # noqa: E402
+from actions_site import Actions  # noqa: E402
+from google_store import DAY, Google  # noqa: E402
 from standins import PROJECT, World, mark  # noqa: E402
 from zulip_site import Zulip  # noqa: E402
 
@@ -136,7 +138,10 @@ class Site(World):
         super().__init__()
         self.google = Google(self.folder / "google", self.shims, PROJECT)
         for name in ("claude", "chat"):
-            self.google.put(f"agent-helper-{name}", self.keys[f"agent-helper-{name}"])
+            self.google.put(f"agent-helper-{name}", self.keys[f"agent-helper-{name}"], ago=DAY)
+        self.actions = Actions("example/product")
+        self.old_configs = {}  # commit -> the product's file there, where it is not the one of now
+        self.actions.newest = lambda: {name.removeprefix("agent-helper-"): len(rows) for name, rows in self.google.state()["secrets"].items() if rows}
         self.google.marked = [v.decode().split("\n")[0] for name, v in self.keys.items() if not name.endswith("github-app")]
         self.home = self.folder / "home"
         self.home.mkdir()
@@ -153,7 +158,7 @@ class Site(World):
         self.zulip = Zulip(self.folder, mark("zulip-bot"))
         self.google.marked += [self.zulip.key, self.zulip.login()]
         self.google.set(accounts={"agent-helper": False, "agent-helper-run": False})
-        self.google.put("agent-helper-zulip", self.zulip.zuliprc())
+        self.google.put("agent-helper-zulip", self.zulip.zuliprc(), ago=DAY)
         self.agent_json |= {"identities": {"github_app": dict(RIGHTS), "gcp_service_account": {}, "zulip_bot": {}}, "secrets": ["claude"]}
         self.write_market()
         self.product_config = self.product_config.replace('PRODUCT_CHANNEL: "a, b"   # two of them',
@@ -175,6 +180,13 @@ class Site(World):
             text, n = re.subn(rf"^{name} = .*$", f"{name} = {value}", text, flags=re.M)
             assert n == 1, name
         at.write_text(text)
+        for file, values in (("runs", {"EVERY": 0.05, "FOUND_WITHIN": 3}), ("schedule", {"SHOWS": (0.05,) * 4})):
+            at = self.scripts / f"lib/{file}.py"
+            text = at.read_text()
+            for name, value in values.items():
+                text, n = re.subn(rf"^{name} = [^#\n]*", f"{name} = {value}  ", text, flags=re.M)
+                assert n == 1, name
+            at.write_text(text)
         at = self.scripts / "lib/too_late.py"
         text, n = re.subn(r"^GUARD = .*$", "GUARD = 4", at.read_text(), flags=re.M)
         assert n == 1
@@ -188,18 +200,24 @@ class Site(World):
         self.browser.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$1\" >>{self.opened}\n")
         gh = self.shims / "gh"
         gh.write_text(f"""#!{sys.executable}
-import json, resource, sys, urllib.error, urllib.request
+import base64, json, resource, sys, urllib.error, urllib.request
 print(*resource.getrlimit(resource.RLIMIT_CORE), file=open("{self.folder}/gh.limits", "a"))
-assert sys.argv[1:7] == ["api", "--include", "--hostname", "github.com", "--method", "GET"], sys.argv
+assert sys.argv[1:6] == ["api", "--include", "--hostname", "github.com", "--method"], sys.argv
+method, body = sys.argv[6], None
+if method != "GET":
+    assert sys.argv[-5:-1] == ["-H", "X-GitHub-Api-Version: 2026-03-10", "--input", "-"], sys.argv
+    body = sys.stdin.buffer.read()
 try:
-    came = urllib.request.urlopen("{self.address}/gh/" + sys.argv[-1])
+    came = urllib.request.urlopen(urllib.request.Request("{self.address}/gh/" + sys.argv[-1], method=method, data=body))
 except urllib.error.HTTPError as e:
     came = e
-said = json.load(came)
+said = json.loads(came.read() or b'{{"raw": ""}}')
 if came.status == 499:
     sys.exit("To get started with GitHub CLI, please run:  gh auth login")
 head = f"HTTP/2.0 {{came.status}} X\\n" + "".join(f"{{k}}: {{v}}\\r\\n" for k, v in came.headers.items()) + "\\r\\n"
-sys.stdout.write(head + (json.dumps(said) if came.status > 299 else said["raw"] if "raw" in said else json.dumps(said["json"])))
+said = json.dumps(said) if came.status > 299 else base64.b64decode(said["bytes"]) if "bytes" in said else said["raw"] if "raw" in said and ("json" not in said or "vnd.github.raw" in " ".join(sys.argv)) else json.dumps(said["json"])
+sys.stdout.buffer.write(head.encode() + (said if isinstance(said, bytes) else said.encode()))
+sys.stdout.flush()
 if came.status > 299:
     sys.exit(f"gh: no (HTTP {{came.status}})")
 """)
@@ -231,11 +249,12 @@ if came.status > 299:
         (self.key.parent / "app.json").write_text(json.dumps({"client_id": CLIENT}))
 
     def finished(self):
-        """All as it should be."""
+        """All as it should be, and the agent runs every day."""
         self.make_app()
         self.install()
         self.keep_key()
-        self.google.put("agent-helper-github-app", self.app_file.read_bytes())
+        self.google.put("agent-helper-github-app", self.app_file.read_bytes(), ago=DAY)
+        self.actions.runs_every_day()
 
     # --- What the API answers
 
@@ -245,7 +264,7 @@ if came.status > 299:
             if re.fullmatch(form, f"{method} {path}"):
                 return (fails, None) if isinstance(fails, int) else (fails[0], None, fails[1])
         if path.startswith("/gh/"):
-            return self.gh_answer(path[4:])
+            return self.actions.answer(method, path[4:], urllib.parse.parse_qs(url.query), body, self.me) or self.gh_answer(path[4:], url.query)
         if m := re.fullmatch(r"/apps/([^/]+)", path):
             if login:
                 return 400, None
@@ -299,7 +318,7 @@ if came.status > 299:
             return 201, self.change(made)
         return 404, None
 
-    def gh_answer(self, path):
+    def gh_answer(self, path, query=""):
         def found(value):
             return 200, {"json": value}
         if m := re.fullmatch(r"apps/([^/]+)", path):
@@ -325,7 +344,8 @@ if came.status > 299:
         if path == f"repos/{name}/commits/main":
             return found({"sha": "c0ffee" * 6 + "c0ff"})
         if path == f"repos/{name}/contents/.agents/config.yml":
-            return 200, {"raw": self.product_config}
+            text = self.old_configs.get(query.removeprefix("ref="), self.product_config)
+            return 200, {"raw": text, "json": {"sha": hashlib.sha1(text.encode()).hexdigest(), "encoding": "base64", "content": ""}}
         return 403, None
 
     # --- What the person does on a page
@@ -410,18 +430,19 @@ if came.status > 299:
         return {"PATH": f"{self.shims}:{os.environ['PATH']}", "HOME": str(self.home), "BROWSER": str(self.browser),
                 "TMPDIR": str(self.temporary), **({"SSL_CERT_FILE": str(self.zulip.certificate)} if self.zulip else {}), **more}
 
-    def setup(self, *args, person=None, stop_at=None, stop_when=None, sent=signal.SIGINT, typed=None, enter=1, environment=None, agent="helper", seconds=60):
+    def setup(self, *args, person=None, stop_at=None, stop_when=None, sent=signal.SIGINT, typed=None, enter=1, says="yes", environment=None, agent="helper", seconds=60, columns=500):
         """Runs it to its end in a terminal of its own. `person` gets each address that the browser is
         given; `stop_at` is the text after which the run gets a signal, or `stop_when` says when; `enter` is how often they press it.
+        To the question about the schedule they answer what `says` says, or nothing.
         With `typed` the person types that in place of the signal, and all programs in front get it."""
         person = person or self.click
         master, slave = os.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 500, 0, 0))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, columns, 0, 0))
         before = len(self.opened.read_text().splitlines())
         run = self.run = Command([str(self.scripts / "agent"), "setup", agent, "--repository", self.repository, *args], slave, self.folder,
                                  self.environment(**(environment or {})))
         os.close(slave)
-        text, done, end, self.pressed = "", 0, time.monotonic() + seconds, 0
+        text, done, end, self.pressed, asked = "", 0, time.monotonic() + seconds, 0, False
         try:
             while True:
                 assert time.monotonic() < end, f"it did not end:\n{text}"
@@ -434,6 +455,9 @@ if came.status > 299:
                 if self.pressed < min(enter, text.count("Press Enter")):
                     self.pressed += 1
                     os.write(master, b"\n")
+                if says is not None and not asked and "Type yes" in text:
+                    asked = True
+                    os.write(master, says.encode() + b"\n")
                 if stop_at and re.search(stop_at, text) or stop_when and stop_when():
                     os.write(master, typed) if typed else run.send_signal(sent)
                     stop_at = stop_when = None

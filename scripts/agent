@@ -4,9 +4,10 @@
   agent setup NAME --repository OWNER/NAME [--check]
 
 Makes the agent's own GitHub app by that person's clicks, stores its key, and proves with the answers of
-GitHub, the store of keys and Zulip that all is what the definition says. Run again, it does only what is
-missing. --check opens and changes nothing. All it starts ends with it, but for one that holds the address
-for GitHub's answer (lib/too_late.py) and the browser.
+GitHub, the store of keys and Zulip that all is what the definition says. Then it tests the agent once, turns
+its schedule on if it answered and the person says yes, and destroys the keys that were replaced. Run again,
+it does only what is missing. --check opens and changes nothing. All it starts ends with it, but for the
+browser, one that holds the address for GitHub's answer (lib/too_late.py), and the test, which runs at GitHub.
 Exit 0: all is right. 1: something differs or is missing. 2: it stopped. It says what to do next.
 """
 import argparse
@@ -17,6 +18,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import termios
 import time
 import urllib.parse
 from pathlib import Path
@@ -29,15 +31,17 @@ import definition  # noqa: E402
 import dumps  # noqa: E402
 import person  # noqa: E402
 import programs  # noqa: E402
+import runs  # noqa: E402
+import schedule  # noqa: E402
 import settings  # noqa: E402
 import zulip  # noqa: E402
 from app import APPS, HIDDEN, MENU, ORGANIZATION, SITE, STORE_FIRST, App, Unanswered, field, ours  # noqa: E402
 from browser import Manifest, show  # noqa: E402
 from common import NO_KEY, REPOSITORY, Refused, Stop  # noqa: E402
-from look import Check  # noqa: E402
+from look import Check, quoted, under  # noqa: E402
 from plugins import Marketplace  # noqa: E402
 from programs import SIGNALS  # noqa: E402
-from stored import ZULIP, Stored, Told  # noqa: E402
+from stored import APP, ZULIP, Stored, Told, listed  # noqa: E402
 
 WAIT = 15 * 60  # seconds for a person's click
 EVERY = 5  # seconds between two looks at GitHub
@@ -52,6 +56,7 @@ class Product(NamedTuple):
     number: int
     owner: str
     owner_number: int
+    in_organization: bool
     others: dict  # the accounts that the person can change, by number
     member_of: dict  # the organizations that they only belong to
     others_known: bool
@@ -59,6 +64,10 @@ class Product(NamedTuple):
 
 def say(*lines):
     print(*lines, sep="\n", flush=True)
+
+
+def in_their_words(said):
+    return ["It says:", *quoted(said)] if said else []
 
 
 # --- The product, read with the person's own login ----------------------------------------------------
@@ -85,7 +94,8 @@ def read_product(repository, agent, me):
     if not REPOSITORY.fullmatch(name):
         raise Refused(f"{what}: no usable answer")
     change, belong, known = other_accounts(me)
-    product = Product(name, field(found, "id", int, what), field(owner, "login", str, what), field(owner, "id", int, what), change, belong, known)
+    product = Product(name, field(found, "id", int, what), field(owner, "login", str, what), field(owner, "id", int, what),
+                      field(owner, "type", str, what) == "Organization", change, belong, known)
     commit = field(person.gh_json(f"{name}, main", f"repos/{name}/commits/main"), "sha", str, what)
     data = person.gh(f"{settings.CONFIG} on main of {name}", f"repos/{name}/contents/{settings.CONFIG}?ref={urllib.parse.quote(commit)}",
                      "application/vnd.github.raw+json")
@@ -103,16 +113,18 @@ def read_definition(agent, config):
 
 def show_line(check):
     say(("ok        " if check.ok else "MISSING   " if check.missing else "DIFFERS   " if check.asked else "NOT READ  ") + check.says,
-        *(f"            {line}" for line in check.differs))
+        *under(check.differs, 12))
     return check
 
 
 class Setup:
     """Works through what differs. `next` is always what to do if it stops now. `github`, `keys` and `zulip`
-    are what the last look found. `app` is for an agent that has one; `channels`, if it has a bot, too."""
+    are what the last look found, and so are `workflow`, `others`, `test`, `schedule` and `older`. `app` is for an agent that
+    has one; `channels`, if it has a bot, too."""
 
-    def __init__(self, app, has_app, stored, channels):
-        self.app, self.has_app, self.stored, self.channels = app, has_app, stored, channels
+    def __init__(self, app, has_app, stored, channels, its_runs, switch):
+        self.app, self.has_app, self.stored, self.channels, self.runs, self.switch = app, has_app, stored, channels, its_runs, switch
+        self.workflow = self.others = self.test = self.schedule = self.older = None
         self.next, self.new, self.kept = AGAIN, False, ""
         self.github, self.keys, self.zulip, self.bot = [], [], [], None
         self.failed = None  # why the app's key was not stored
@@ -135,6 +147,7 @@ class Setup:
     def look(self, store_is_read=False):
         """Asks for everything and prints a line for each. The store comes first: what it holds changes what
         is to be done when the app's key is not on this machine."""
+        self.workflow = self.others = self.test = self.schedule = self.older = None
         if not store_is_read:
             self.look_at_store()
         say("On GitHub:")
@@ -147,17 +160,40 @@ class Setup:
         say("In the store of keys:")
         for check in self.keys:
             show_line(check)
-        if self.channels is None:
+        if self.has_app and self.stored.holds is False and self.key_is_stored:
+            self.older = show_line(self.stored.older(self.app.key_file))
+        if self.channels is not None:
+            say("On Zulip:")
+            if self.bot:
+                self.zulip = [show_line(check) for check in self.bot.all()]
+            else:
+                self.zulip = [show_line(Check("the bot is what the agent needs", ("it cannot be asked before its key is in the store and can be read",), asked=False))]
+        if self.github[0].theirs:
             return
-        say("On Zulip:")
-        if self.bot:
-            self.zulip = [show_line(check) for check in self.bot.all()]
-        else:
-            self.zulip = [show_line(Check("the bot is what the agent needs", ("it cannot be asked before its key is in the store and can be read",), asked=False))]
+        say("Its runs:")
+        self.workflow = show_line(self.runs.workflow())
+        self.others = show_line(self.runs.others())
+        self.schedule = self.switch.check()
+        if self.workflow.ok:  # without it there is no run
+            self.test = show_line(self.runs.check(self.schedule.ok, wait=not self.checked))
+            if self.schedule.ok:
+                self.schedule = self.runs.not_skipped(self.schedule, self.switch.since)
+        show_line(self.schedule)
+
+    checked = False  # with --check
+
+    @property
+    def key_is_stored(self):
+        return any(c.ok for c in self.keys if c.says.startswith(f"the key {self.stored.name('github-app')} "))
+
+    @property
+    def before(self):
+        """All that has to be right before the agent is tested."""
+        return [c for c in (*self.github, *self.keys, *self.zulip, self.workflow, self.others, None if self.schedule and self.schedule.missing else self.schedule) if c]
 
     @property
     def found(self):
-        return [*self.github, *self.keys, *self.zulip]
+        return [*self.before, *(c for c in (self.test, self.schedule if self.schedule and self.schedule.missing else None, self.older) if c)]
 
     # --- What this command can do about it
 
@@ -175,6 +211,17 @@ class Setup:
     def zulip_work(self):
         return any(c.page for c in self.zulip)
 
+    @property
+    def later_work(self):
+        """The test, the schedule and the replaced keys: only once all before them is right."""
+        return all(c.ok for c in self.before) and bool(self.test and self.test.asked) and (
+            not self.test.ok or self.schedule.missing or bool(self.stored.replaced))
+
+    @property
+    def tests(self):
+        """Whether a run has to show how the agent does. A new key makes the last one worth nothing."""
+        return self.key_work or not (self.test and self.test.ok)
+
     def plan(self):
         """What will happen once the person presses Enter, and what of it is theirs to do."""
         first, steps = self.github[0], []
@@ -184,20 +231,46 @@ class Setup:
         elif self.github_work:
             steps.append(f"Your browser opens the page of GitHub for what is not right there: {pages} of the lines above.")
         if self.key_work:
-            steps.append(f"The app's key is stored in {self.stored.where}, as the newest version of {self.stored.name('github-app')}. Its older versions stay.")
+            steps.append(f"The app's key is stored in {self.stored.where}, as the newest version of {self.stored.name('github-app')}. Its older versions stay for now.")
             if self.stored.holds:
                 steps[-1] += f"\n     It takes the place of the key that is there now. If that place is not {self.app.product.name}'s, press Ctrl-C."
         if self.zulip_work:
             steps.append(f"Your browser opens the page of Zulip for what is not right there: {sum(bool(c.page) for c in self.zulip)} of the lines above.")
-        steps.append("All of it is asked again, and listed.")
+        # A line that nothing in this run corrects: then there is no test.
+        waits = [c for c in self.before if c.asked and not c.ok and not c.page and not c.ours and not (c is first and c.missing)]
+        if steps:
+            steps.append("All of it is asked again, and listed." + ("" if waits else " If a line that must come before the test is not \"ok\" then, it ends here, and says what to do."))
+        if not waits:
+            steps += self.plan_of_the_test()
         say("", "What happens now:", *(f"  {n}. {step}" for n, step in enumerate(steps, 1)))
         if self.has_app and not self.stored.ready and not self.keys[1].ok:  # the app's key is the first after the accounts
             say("  The app's key is not stored in this run: the store is not ready for it, as the list says.")
+        if waits:
+            say(f"  {self.runs.agent} is not tested in this run: the list has a line that is not right and that this command does not correct.")
         makes, others = self.github_work and first.missing, self.zulip_work or self.github_work and not first.missing
-        if makes:
-            say(f"Yours: 3 clicks on GitHub, which may ask for your passkey or password first{', and what the terminal names for Zulip' if others else ''}.")
-        else:
-            say("Yours: what the terminal names for each page." if others else "Yours: nothing more than Enter.")
+        yes = ["one answer, which you type"] if self.schedule.missing and not waits else []
+        clicks = ["3 clicks on GitHub, which may ask for your passkey or password first"] if makes else []
+        say(f"Yours: {', and '.join([*clicks, *(['what the terminal names for Zulip' if makes else 'what the terminal names for each page'] if others else []), *yes]) or 'nothing more than Enter'}.")
+
+    def plan_of_the_test(self):
+        agent, its, steps = self.runs.agent, self.runs, []
+        going = its.last if its.last and not its.last.done else None
+        if going:
+            steps.append(f"It waits for the test run that is going, {its.link(going)}, and shows what {agent} answers. It starts no other one.")
+        elif self.tests:
+            again = "again" if self.test and not self.test.missing else "once"
+            steps.append(f"It tests {agent} {again}: it starts {its.name} on main of {self.app.product.name}, as its schedule will. This is a real run: {agent} does its daily work, and may "
+                         f"write and file things. It can take {its.minutes} minutes, and longer if it has to wait for a runner. The terminal waits, and shows what {agent} answers.")
+        elif self.schedule.missing:
+            steps.append(f"It shows what {agent} answered in its test run, {its.link(its.last)}. It makes no new one.")
+        if self.schedule.missing:
+            steps.append(f"If {agent} answered, it asks you whether to turn the schedule on. Only if you type yes, {agent} runs {its.when or 'on its schedule'} from then on.")
+        name = self.stored.name("github-app")
+        if self.key_work or self.older and not self.older.ok:
+            which = f"version {listed(self.stored.replaced)}" if self.stored.replaced and not self.key_work else "each one that is there now, if there is any, and holds another key"
+            steps.append(f"If {agent} answered, and {'whatever you say to that' if self.schedule.missing else 'only then'}: the replaced versions of {name} in {self.stored.where} are "
+                         f"destroyed, which nobody can undo: {which}. The one that the test used stays.")
+        return steps
 
     # --- The work
 
@@ -343,7 +416,7 @@ class Setup:
                 if not found.page:
                     return False
                 self.next = f"{self.kept} {found.differs[0][:1].upper()}{found.differs[0][1:]}. {AGAIN}".lstrip()
-                say("", *([found.page.head] if found.page.head else ["This is not right yet:", *(f"  {line}" for line in found.differs)]),
+                say("", *([found.page.head] if found.page.head else ["This is not right yet:", *under(found.differs, 2)]),
                     f"  Open: {found.page.address}", f"        ({found.page.menu})", f"  Do:   {found.page.do}",
                     *([f"        {found.page.refused}"] if found.page.refused else []), f"Waiting, at most {WAIT // 60} minutes.")
                 if shown is None or shown[1].address != found.page.address:
@@ -354,6 +427,88 @@ class Setup:
             time.sleep(every)
 
 
+    # --- The test, the schedule and the replaced keys
+
+    def finish(self):
+        """All before it is right. Nothing here is done unless what comes before it came about."""
+        agent, its, passed = self.runs.agent, self.runs, self.test.ok
+        try:
+            its.alone()
+            if not passed:
+                self.try_it()
+        except runs.NotStarted as e:
+            self.no_result("The test was not started", str(e), e.then, e.said)
+        if not self.test.ok:
+            return
+        self.next = f"{agent} answered. {AGAIN} It makes no new test run."
+        if self.schedule.missing or not passed:
+            say("", f"What {agent} answered:", "", *quoted(its.outcome.answer), "", f"The end of what {agent} answered.")
+        if self.schedule.missing:
+            self.ask()
+        if self.older and not self.older.ok:
+            say("")
+            self.stored.destroy(self.app.key_file, its.used.get(APP, 0), say)
+        say("", "The state now:")
+        if self.older:
+            self.older = show_line(self.older_now())
+        show_line(self.test)
+        self.schedule = show_line(self.switch.check())
+
+    def older_now(self):
+        for pause in SOON:  # the store may need a moment before it shows that they are gone
+            found = self.stored.older(self.app.key_file)
+            if found.ok or self.stored.not_destroyed:
+                break
+            programs.pause(pause)
+        return found
+
+    def no_result(self, what, differs, then, said=""):
+        self.test = Check(self.test.says, (differs,), None, then)
+        say("", f"{what}: {differs}.", *in_their_words(said))
+
+    def try_it(self):
+        agent, its = self.runs.agent, self.runs
+        going = its.last if its.last and not its.last.done else None
+        self.next = f"If the test run has started, it goes on without this command. {AGAIN} It finds that run, and starts no second one."
+        say("", "The test run that is going:" if going else f"Testing {agent}: starting {its.name} on main of {self.app.product.name}.")
+        number = going.id if going else its.start()
+        self.next = f"The test run goes on without this command: {its.link(number)}\n      {AGAIN} It finds that run, and starts no second one."
+        say(f"  The run: {its.link(number)}", f"  It can take {its.minutes} minutes. Ctrl-C ends only the waiting, not the run.")
+        ended = its.follow(number, say)
+        if isinstance(ended, runs.Outcome):
+            return self.no_result("The test has no result yet", ended.differs, ended.then)
+        self.next = f"The test run has ended: {its.link(number)}\n      Run the same command again: it says how, and shows the answer if there is one."
+        self.test = its.check(on=False, wait=True)
+        if not self.test.ok:
+            what, *said = self.test.differs
+            say("", f"{what[:1].upper()}{what[1:]}{'' if said else '.'}" if self.test.asked else f"The test has ended. Whether it passed could not be read: {what}.", *said)
+        return None
+
+    def ask(self):
+        agent = self.runs.agent
+        say("")
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)  # what was typed while the test ran is no answer to this
+        if read_line(f"Turn the schedule on? {agent} then runs {self.runs.when}. Type yes, or anything else to leave it off: ").strip() != "yes":
+            say("Nothing was changed: the schedule is off.")
+            return
+        self.others = self.runs.others()  # the test took its time, and a file may have come since
+        if not self.others.ok:
+            say("The schedule was not turned on:")
+            show_line(self.others)
+            return
+        self.next = f"Run the same command again: it says whether the schedule of {agent} is on."
+        try:
+            self.switch.turn_on()
+        except schedule.NotSeen as e:
+            say(f"{e}.", *in_their_words(e.said))
+            return
+        except (Refused, schedule.Broken) as e:
+            say(f"The schedule could not be turned on: {e}.", *in_their_words(getattr(e, "said", "")))
+            return
+        self.next = f"The schedule of {agent} is on. {AGAIN}"
+        say(f"The schedule is on: {agent} runs {self.runs.when}.")
+
+
 def what_to_do(check, checked):
     """One step, which changes something."""
     again = "Run the command without --check" if checked else "Run the same command again"
@@ -362,7 +517,7 @@ def what_to_do(check, checked):
     if check.then:
         return check.then
     if check.ours:
-        return f"{again}: it stores the app's key."
+        return f"{again}: {check.does}."
     if check.page:
         refused = f"\n      {check.page.refused}" if check.page.refused else ""
         return f"{check.page.do} {check.page.address}{refused}\n      Or {again[0].lower()}{again[1:]}: it opens the page and waits for you."
@@ -373,7 +528,10 @@ def what_to_do(check, checked):
 
 def next_steps(setup):
     """The lines that are not right and that a person can do something about, the first one first."""
-    wrong = [c for c in setup.found if not c.ok]
+    if all(c.ok for c in setup.before):
+        later = [c for c in (setup.test, setup.schedule, setup.older) if c and not c.ok]
+        return later if setup.test.ok else [setup.test, *(c for c in later if c.then and c is not setup.test)]
+    wrong = [c for c in setup.before if not c.ok]
     if setup.failed:  # to store it was tried, so what stopped that is what to correct
         why = setup.failed
         wrong = [why.not_read(c.says) if c.ours and isinstance(why, Told) and (why.then or why.not_read("").sign_in) else c for c in wrong]
@@ -400,13 +558,21 @@ def ending(setup, product, agent, checked):
     if app.notes:
         say("", "Look at this too:", *(f"  {line}" for line in app.notes))
     wrong = [c for c in setup.found if not c.ok]
+    runs_by_itself = f"{agent} runs {setup.runs.when or 'by its schedule'}: {setup.runs.page}"
     if not wrong:
-        say("", "All of this is right. Nothing is left to do with this command.",
-            f"{agent} does not run yet: its test run and its schedule are not part of this command yet.")
+        say("", "All of this is right. Nothing is left to do with this command.", runs_by_itself)
         return 0
+    if wrong == [setup.schedule] and setup.schedule.missing:
+        head = f"{agent} answered. Its schedule is off, so it does not run by itself."
+    elif wrong == [setup.older]:
+        head = f"{runs_by_itself}\nOne thing is left: a replaced key."
+    else:
+        head = f"NOT READY: {len(wrong)} of these {'is' if len(wrong) == 1 else 'are'} not right, or could not be read."
+        if setup.schedule and setup.schedule.ok:
+            head += f"\nThe schedule is on, and stays on: {runs_by_itself}"
     steps = next_steps(setup)
     first = what_to_do(steps[0], checked)
-    say("", f"NOT READY: {len(wrong)} of these {'is' if len(wrong) == 1 else 'are'} not right, or could not be read.", f"Next: {first}")
+    say("", head, f"Next: {first}")
     # GitHub's follow from each other, and the next run comes to them. The others stand each for itself.
     others = [what_to_do(c, checked) for c in steps if c.asked and c not in setup.github]
     for words in dict.fromkeys(others):
@@ -448,7 +614,9 @@ def setup(args, state):
         say(f"Its GitHub app: {app.name}, owned by {ORGANIZATION}, installed on {product.name} only, with these rights:",
             *(f"  {k}: {v}" for k, v in sorted(rights.items())), "")
     stored = Stored(config, args.agent, wants, f"{SITE}/{ORGANIZATION}/agents/tree/{commit}/plugins/{args.agent}")
-    work = state.setup = Setup(app, rights is not None, stored, zulip.channels(config.values) if "zulip_bot" in wants.identities else None)
+    work = state.setup = Setup(app, rights is not None, stored, zulip.channels(config.values) if "zulip_bot" in wants.identities else None,
+                               runs.Runs(product, args.agent, me[0], stored, app.folder, product_commit), schedule.Schedule(product, args.agent, app.folder.parent))
+    work.checked = args.check
     say("Asking GitHub and the store of keys. This can take a minute.", "")
     work.look_at_store()
     first = app.key() if rights is not None else no_app(app)
@@ -456,7 +624,7 @@ def setup(args, state):
         why = stored.wants_sign_in
         say(f"You are not signed in to the store of keys: {why}." if stored.signed_out else f"The store of keys shows nothing to the account that is signed in: {why}.",
             "Its sign-in opens in your browser. Choose the account that owns the store.")
-        enter("Press Enter to sign in. ")
+        read_line("Press Enter to sign in. ")
         if not stored.sign_in():
             say("The sign-in did not finish. The list says what is still missing.")
         say("")
@@ -464,25 +632,32 @@ def setup(args, state):
     work.look(store_is_read=True)
     if not args.check and rights is not None and work.github[0].ok:
         work.keep_client()  # a copy by hand may lack it
-    if args.check or work.github[0].theirs or not (work.github_work or work.key_work or work.zulip_work):
+    first_work = work.github_work or work.key_work or work.zulip_work
+    if args.check or work.github[0].theirs or not (first_work or work.later_work):
         return ending(work, product, args.agent, args.check)
     if work.github[0].missing:
         say("", f"Missing: the app {app.name} and its installation on {product.name}.")
     work.plan()
     say("Ctrl-C stops at any time.")
-    enter("Press Enter to begin. ")
-    work.work()
-    say("", "Reading all of it back:")
-    work.look()
+    read_line("Press Enter to begin. ")
+    if first_work:
+        work.work()
+        say("", "Reading all of it back:")
+        work.look()
+    if work.later_work:
+        work.finish()
     return ending(work, product, args.agent, args.check)
 
 
-def enter(asks):
+def read_line(asks):
     print(asks, end="", flush=True)
     while not select.select([sys.stdin], [], [], 0.2)[0]:
         programs.go_on()  # a signal that comes just before a wait is heard only after it, so no wait is long
-    if not sys.stdin.readline():
+    line = sys.stdin.readline()
+    if not line:
         raise KeyboardInterrupt
+    return line
+
 
 
 def read_arguments():

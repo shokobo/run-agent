@@ -69,6 +69,9 @@ def main():
     if failed:
         print(f"::error::Agent {agent} failed: {failed[0]}: {plain(failed[1])}" + (" (the run's summary has the last error)" if said else ""))
         return 1
+    if re.fullmatch(r"[a-z0-9-]+ [0-9]+(, [a-z0-9-]+ [0-9]+)*", given("VERSIONS", "")):
+        # `agent setup` reads this line, scripts/lib/runs.py: only a run with the newest ones shows how the agent does.
+        print(f"::notice::Agent {agent} used these versions of its keys: {given('VERSIONS')}")
     print(f"Agent {agent} answered. The answer is the artifact answer-{agent} of this run.")
     return 0
 

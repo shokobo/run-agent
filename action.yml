@@ -89,6 +89,7 @@ runs:
         MEMORY: ${{ steps.begin.outputs.memory }}
         ACTION: ${{ steps.begin.outputs.action }}
         MARKETPLACE: ${{ steps.run.outputs.marketplace }}
+        VERSIONS: ${{ steps.run.outputs.versions }}
         REASON: ${{ steps.begin.outputs.reason || steps.run.outputs.reason }}
         DETAIL: ${{ steps.begin.outputs.detail || steps.run.outputs.detail }}
         RESULT: ${{ steps.run.outputs.result }}
