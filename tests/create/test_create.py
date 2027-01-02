@@ -337,9 +337,36 @@ class TheAnswers(Case):
     def test_a_right_that_reaches_far_is_explained_in_one_line(self):
         said = self.written(self.desk.run(given(github={"actions": "write", "contents": "read", "issues": "write"})))
         self.assertIn("\n  actions: write lets it start every workflow of the repository, a deploy too,", said)
-        self.assertNotIn("contents: write lets", said)
-        self.assertNotIn("issues: write lets", said)
-        self.assertLessEqual(set(known.FAR), set(known.RIGHTS))
+        self.assertNotIn("contents: ", said)
+        self.assertNotIn("issues: ", said)
+
+    def test_each_right_has_its_line_or_a_name_that_says_it_all(self):
+        """A right that is in neither list, or is new, would be given without a word."""
+        every = {(name, level) for name in known.RIGHTS for level in known.levels(name)}
+        far = [(name, level) for name, lines in known.FAR.items() for level in lines]
+        plain = [(name, level) for level, names in known.PLAIN.items() for name in names]
+        self.assertEqual(sorted(far + plain), sorted(every))
+        for name, level in every:
+            with self.subTest(name=name, level=level):
+                said = pieces.reach(known.check_all(given(github={name: level}), known.About("helper", None)))
+                lines = [known.FAR[name][one] for one in ("read", level) if one in known.FAR.get(name, {})]  # who may write may read
+                self.assertEqual(len(said), bool(lines))
+                for line in lines:
+                    self.assertIn(line, said[0])
+
+    def test_no_other_key_is_not_the_name_of_one(self):
+        for said in ("no", "none", "nothing", "null"):
+            self.refused(given(keys=[said]), f"{said} would be the name of a key. For no other key")
+
+    def test_a_key_of_another_agent_is_not_shared(self):
+        self.desk.put(self.desk.product, {".github/workflows/agent-helper-x.yml": "a: b\n", ".agents/helper-x/agent.json": '{"secrets": ["claude", "search"]}',
+                                          ".github/workflows/agent-other.yaml": "a: b\n"})
+        self.desk.put(self.desk.market, {"plugins/other/agent.json": '{"secrets": ["claude", "x-search", "y-claude"]}'})
+        for key in ("x-claude", "x-zulip", "x-github-app", "x-search"):
+            self.refused(given(keys=[key]), f"{key} would be agent-helper-{key} in the store of keys, and that is the key of another agent")
+        self.refused(given(keys=["search"]), "the name other-y is taken: agent-other-y-claude in the store of keys", name="other-y")
+        self.refused(given(keys=["search"]), "search would be agent-other-x-search in the store", name="other-x")
+        self.written(self.desk.run(given(keys=["x-other"])))
 
 
 class TheName(Case):
@@ -352,7 +379,8 @@ class TheName(Case):
     def test_one_that_is_taken_in_either_place_is_refused_and_says_where(self):
         places = {
             "market": ["plugins/helper/x", "plugins/helper/.claude-plugin/plugin.json"],
-            "product": [".agents/helper/skills/x", ".agents/helper.md", AGENT_FILE, START_FILE],
+            "product": [".agents/helper/skills/x", ".agents/helper.md", AGENT_FILE, START_FILE, AGENT_FILE.replace("yml", "yaml"), START_FILE.replace("yml", "yaml"),
+                        ".github/workflows/Agent-Helper.YML"],
         }
         for top, paths in places.items():
             for path in paths:
@@ -388,10 +416,10 @@ class Again(Case):
         self.written(self.desk.run(given(**self.FULL)))
         before = self.desk.files()
         (self.desk.folder / "newest").write_text("f" * 40)  # the action moved on meanwhile
-        for answers in (given(**self.FULL), {**ANSWERS, **self.FULL}):  # the texts are there, so they need not be given again
-            said = self.written(self.desk.run(answers, action=None))
-            self.assertIn("All of it was there already", said)
-            self.assertEqual(self.desk.files(), before)
+        said = self.written(self.desk.run(given(**self.FULL), action=None))
+        self.assertIn("All of it was there already", said)
+        self.assertIn(f"The action stays at the commit that {AGENT_FILE} names already: {ACTION}", said)
+        self.assertEqual(self.desk.files(), before)
         self.refused(given(**{**self.FULL, "github": {"issues": "read"}}), "the name helper is taken, and what is there is not what these answers give")
         self.refused(given(**{**self.FULL, "page": "# Other\n"}), "is taken")
         self.refused(given(**{**self.FULL, "definition": "product"}), "is taken")
@@ -406,6 +434,142 @@ class Again(Case):
         self.desk.put(self.desk.product, {".agents/config.yml": CONFIG})
         self.written(self.desk.run(given(**self.FULL)))
         self.assertEqual(self.desk.files(), whole)
+
+
+class WhatWasApproved(Case):
+    """After exit 0 every file holds what was approved or given, and a file that neither names is a taken name."""
+    FULL = Again.FULL
+
+    def places(self, place):
+        """Every file that the command writes for an agent, with its text: path -> text. And a fresh desk."""
+        before = self.desk.files()
+        self.written(self.desk.run(given(**{**self.FULL, "definition": place})))
+        new = self.new(before)
+        self.setUp()
+        return new
+
+    def test_a_file_that_is_there_is_never_taken_over(self):
+        for place in ("public", "product"):
+            answers = given(**{**self.FULL, "definition": place})
+            for path, text in self.places(place).items():
+                with self.subTest(place=place, path=path):
+                    if path not in self.desk.files():  # there before the command
+                        self.desk.put(self.desk.folder, {path: text + " "})
+                        self.refused(answers, "the name helper is taken", str(self.desk.folder / path))
+                    self.setUp()  # and written while it was at work
+                    (self.desk.folder / "meanwhile").write_text(json.dumps({path: text + " "}))
+                    before = self.desk.files()
+                    said = self.written(self.desk.run(answers), 1)
+                    self.assertIn("something else wrote here meanwhile:", said)
+                    self.assertIn(str(self.desk.folder / path), said)
+                    self.assertEqual(self.new(before), {path: text + " "})
+                self.setUp()
+
+    def test_a_text_that_is_there_and_not_given_is_a_taken_name(self):
+        for place in ("public", "product"):
+            new = self.places(place)
+            for name in TEXTS:
+                path = next(p for p in new if p.endswith("/agents/helper.md" if name == "instructions" else ".agents/helper.md"))
+                for text in (new[path], new[path] + "More.\n", "", "\x1b[2J"):
+                    with self.subTest(place=place, name=name, text=text):
+                        self.desk.put(self.desk.folder, {path: text})
+                        answers = {k: v for k, v in given(**{**self.FULL, "definition": place}).items() if k != name}
+                        for args in ((), ("--draft",)):
+                            self.refused(answers, "the name helper is taken", str(self.desk.folder / path), f"give its texts too: {name}.", args=args)
+                        (self.desk.folder / "answers.json").write_text(json.dumps(answers))
+                        code, seen = self.desk.talk(args=("--action", ACTION, "--answers", "answers.json"))
+                        self.assertEqual((code, self.desk.claude), (1, []), seen)  # before a draft is made
+                    self.setUp()
+
+    def test_what_the_person_said_yes_to_is_on_disk(self):
+        (self.desk.folder / "answers.json").write_text(json.dumps({**ANSWERS, "page": "# Given\n"}))
+        self.desk.draft({"instructions": "New rules.\n", "page": "# Given\n\nAnd more.\n"})
+        code, seen = self.desk.talk(("shall change:", "yes"), args=("--action", ACTION, "--answers", "answers.json"))
+        self.assertEqual(code, 0, seen)
+        self.assertEqual((self.desk.product / ".agents/helper.md").read_text(), "# Given\n\nAnd more.\n")
+        self.assertTrue((self.desk.product / ".agents/helper/agents/helper.md").read_text().endswith("---\n\nNew rules.\n"))
+
+
+# Runs the command and has the signal, or an output that fails, come at one line of what it does from the write on.
+STOPPED_AT = """
+import argparse, os, signal, sys
+sys.path.insert(0, {lib!r})
+import create
+what, at, seen = sys.argv.pop(1), int(sys.argv.pop(1)), 0
+def line(frame, event, _):
+    global seen
+    if event == "line":
+        seen += 1
+        if seen == at:
+            if what == "signal":
+                os.kill(os.getpid(), signal.SIGINT)
+            else:
+                os.dup2(os.open("/dev/full", os.O_WRONLY), 1)
+    return line
+def calls(frame, event, _):
+    return line if frame.f_code.co_filename == create.__file__ and (seen or frame.f_code.co_name == "write") else None
+commands = argparse.ArgumentParser()
+create.add_to(commands.add_subparsers())
+args = commands.parse_args(sys.argv[1:])
+sys.settrace(calls)
+was = create.finish
+def finish(*a):
+    sys._getframe().f_trace = line if seen else None
+    return was(*a)
+create.finish = finish
+code = create.main(args)
+sys.settrace(None)
+print(f"lines: {{seen}}", file=sys.stderr)
+sys.exit(code)
+"""
+
+
+class HoweverItEnds(Case):
+    def one(self, what, at):
+        """(the lines there are, the exit code, what it said, whether all was written, or None for a part of it)"""
+        desk = Desk()
+        try:
+            before = desk.files()
+            script = STOPPED_AT.format(lib=str(ROOT / "scripts/lib"))
+            (desk.folder / "answers.json").write_text(json.dumps(given(definition="public", zulip=ZULIP)))
+            args = desk.command("--action", ACTION, "--answers", "answers.json", *(["--json"] if what == "json" else []))[3:]
+            ran = subprocess.run([sys.executable, "-I", "-c", script, what, str(at), *args], env=desk.env, cwd=desk.folder, capture_output=True, timeout=100)
+            now, said = desk.files(), ran.stderr.decode()
+            count = len([p for p in now if now[p] != before.get(p)])
+            lines = re.search(r"lines: (\d+)", said)
+            return int(lines[1]) if lines else 0, ran.returncode, said + ran.stdout.decode(), {0: False, 9: True}.get(count)
+        finally:
+            desk.close()
+
+    def test_it_says_that_nothing_was_written_only_if_that_is_true(self):
+        for what in ("signal", "output", "json"):
+            lines, code, said, wrote = self.one(what, 0)
+            self.assertEqual((code, wrote), (0, True), said)
+            self.assertGreater(lines, 50)
+            codes = set()
+            with ThreadPoolExecutor(8) as pool:
+                # An output that fails is seen only where something is said, so not every line is tried.
+                tried = range(1, lines + 1, 1 if what == "signal" else 4)
+                for at, (_, code, said, wrote) in zip(tried, pool.map(lambda at: self.one(what, at), tried)):
+                    with self.subTest(what=what, at=at):
+                        self.assertIs(wrote, code in (0, 3), said)
+                        self.assertIn(code, (0, 2, 3) if what == "signal" else (0, 3), said)
+                        self.assertEqual("Stopped by you. Nothing was written." in said, code == 2, said)
+                        self.assertEqual("All files were written, but this ended before" in said, code == 3, said)
+                        self.assertNotIn("Traceback", said)
+                        if code == 3:  # with what it takes to hear the rest
+                            self.assertEqual(json.loads(re.search(r"give it with --answers\.\n(\{.*?\n\})\n", said, re.S)[1]), {**given(definition="public", zulip=ZULIP), "runs_on": "ubuntu-latest"})
+                        codes.add(code)
+            self.assertLessEqual({2, 3} if what == "signal" else {3}, codes)
+
+    def test_an_output_that_fails_before_the_write(self):
+        before = self.desk.files()
+        (self.desk.folder / "answers.json").write_text(json.dumps(given()))
+        with open("/dev/full", "w") as full:
+            ran = subprocess.run(self.desk.command("--action", ACTION, "--answers", "answers.json"), env=self.desk.env, cwd=self.desk.folder, stdout=full, stderr=subprocess.PIPE, timeout=60)
+        self.assertEqual((ran.returncode, self.desk.files()), (1, before), ran.stderr)
+        self.assertIn(b"Nothing was written: No space left on device.", ran.stderr)
+        self.assertNotIn(b"Traceback", ran.stderr)
 
 
 class NothingElse(Case):
@@ -579,6 +743,15 @@ class APerson(Case):
         (self.desk.folder / "invalid").unlink()
         self.written(self.desk.run(answers))
 
+    def test_an_approved_draft_is_not_lost_if_something_else_wrote_there(self):
+        (self.desk.folder / "answers.json").write_text(json.dumps(ANSWERS))
+        (self.desk.folder / "meanwhile").write_text(json.dumps({"product/.agents/helper.md": "x"}))
+        self.desk.draft(TEXTS)
+        code, seen = self.desk.talk(("shall change:", "yes"), args=("--action", ACTION, "--answers", "answers.json"))
+        self.assertEqual(code, 1, seen)
+        self.assertIn("something else wrote here meanwhile:", seen)
+        self.assertEqual(json.loads(re.search(r"give it with --answers\.\n(\{.*?\n\})\n", seen, re.S)[1]), {**given(), "runs_on": "ubuntu-latest"})
+
     def test_it_needs_a_terminal_or_a_file(self):
         ran = subprocess.run(self.desk.command(), env=self.desk.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
         self.assertEqual(ran.returncode, 1)
@@ -613,9 +786,18 @@ class WhatIsLeft(Case):
         self.assertEqual(len(words), len(order))
         for word, says in zip(words, order):
             self.assertIn(says, word)
+        self.assertIn("It needs claude and zulipmcp, ", words[1])
+        self.setUp()
+        self.assertIn("It needs claude installed, and no login", self.steps(definition="public")["left"][1]["step"])
         for step in (*least, *most):
             self.assertRegex(step["how"], r"^(https://|/|python3 |scripts/agent setup helper --repository example/product$|claude setup-token$|gh workflow run agent-helper\.yml --repo example/product )")
         self.assertNotIn("hidden", json.dumps(most))  # a login in the clone's address
+
+    def test_a_circle_of_runs_is_warned_of(self):
+        said = self.steps(starts={"events": {"workflow_run": ["Agent: other", "CI"]}})["reach"]
+        self.assertIn('Each run of "Agent: other", "CI" that ends starts it, whatever its instructions say.', "\n".join(said))
+        self.setUp()
+        self.assertNotIn("instructions", "\n".join(self.steps(starts={"events": {"issues": ["opened"]}})["reach"]))
 
     def test_it_says_what_setup_cannot_do_yet(self):
         self.assertIn("It does not yet take an agent that the product keeps, or one without a schedule", json.dumps(self.steps()["left"]))

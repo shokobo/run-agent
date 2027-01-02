@@ -24,23 +24,47 @@ RIGHTS = ("actions", "administration", "artifact_metadata", "attestations", "che
           "pages", "pull_requests", "repository_custom_properties", "repository_hooks", "repository_projects",
           "secret_scanning_alerts", "secrets", "security_events", "single_file", "statuses", "vulnerability_alerts", "workflows")
 
-# What an agent could do with a right to write, if it was fooled or wrong, where that is more than the
-# right's name says.
+# What an agent could do with a right, if it was fooled or wrong, where that is more than the right's name
+# says. Who may write may read too. From https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps
 FAR = {
-    "actions": "start every workflow of the repository, a deploy too, with all that the workflow may do, and cancel runs",
-    "administration": "change the repository's rules and who has access, and delete the repository",
-    "checks": "report a check as passed that a rule for merging waits for, if the rule does not say which app has to report it",
-    "contents": "push to every branch that no rule protects, main too, merge pull requests, and delete branches and releases",
-    "deployments": "start workflows that wait for a deployment",
-    "environments": "remove what protects an environment, and change its variables and secrets",
-    "packages": "replace packages that others install",
-    "pages": "change what the repository's site shows",
-    "pull_requests": "approve pull requests of others, which may be all that a merge waits for",
-    "repository_hooks": "have everything that happens in the repository sent to an address of its choice",
-    "secrets": "replace the secrets that the repository's workflows use",
-    "statuses": "report a status as good that a rule for merging waits for",
-    "workflows": "with contents: write, change what the workflows do, and so reach every secret that they are given",
+    "actions": {"read": "read the logs and files of every workflow run, which can hold more than the repository shows",
+                "write": "start every workflow of the repository, a deploy too, with all that the workflow may do, and cancel runs"},
+    "administration": {"write": "change the repository's rules and who has access, and delete the repository"},
+    "attestations": {"write": "vouch for where a build came from, which those who check it rely on"},
+    "checks": {"write": "report a check as passed that a rule for merging waits for, if the rule does not say which app has to report it"},
+    "codespaces": {"write": "create machines in the cloud that hold the repository and cost money"},
+    "contents": {"write": "push to every branch that no rule protects, main too, merge pull requests, and delete branches and releases"},
+    "dependabot_secrets": {"write": "replace the secrets that Dependabot's updates use"},
+    "deployments": {"write": "start workflows that wait for a deployment"},
+    "environments": {"write": "remove what protects an environment, and change its variables and secrets"},
+    "merge_queues": {"write": "change what waits to be merged into a protected branch"},
+    "packages": {"write": "replace packages that others install"},
+    "pages": {"write": "change what the repository's site shows"},
+    "pull_requests": {"write": "approve pull requests of others, which may be all that a merge waits for"},
+    "repository_custom_properties": {"write": "change the properties by which an organization can choose the repositories that its rules hold for"},
+    "repository_hooks": {"read": "read where the repository's events are sent, and what was sent there",
+                         "write": "have everything that happens in the repository sent to an address of its choice"},
+    "secret_scanning_alerts": {"read": "read every key and password that GitHub has found in the repository, in full", "write": "close the alerts about them"},
+    "secrets": {"write": "replace the secrets that the repository's workflows use"},
+    "security_events": {"read": "read which weaknesses were found in the code, before they are corrected",
+                        "write": "close those alerts, and report results that a rule for merging may wait for"},
+    "statuses": {"write": "report a status as good that a rule for merging waits for"},
+    "vulnerability_alerts": {"read": "read which known weaknesses the repository's dependencies have", "write": "close those alerts"},
+    "workflows": {"write": "with contents: write, change what the workflows do, and so reach every secret that they are given"},
 }
+# The others, whose names say it all. A right is in the one list or in the other: a test holds that.
+PLAIN = {
+    "read": ("administration", "artifact_metadata", "attestations", "checks", "code_quality", "codespaces", "contents", "dependabot_secrets", "deployments", "discussions",
+             "environments", "issues", "merge_queues", "metadata", "packages", "pages", "pull_requests", "repository_custom_properties", "repository_projects", "secrets",
+             "single_file", "statuses"),
+    "write": ("artifact_metadata", "code_quality", "discussions", "issues", "metadata", "repository_projects", "single_file"),
+}
+NO_KEY = ("no", "none", "nothing", "null")  # said for "no other key", and not meant as the name of one
+
+
+def levels(name):
+    """What can be given of a right."""
+    return ("write",) if name == "workflows" else ("read", "write")
 
 
 class Event(NamedTuple):
@@ -77,6 +101,7 @@ class About(NamedTuple):
     """What an answer has to fit to."""
     agent: str
     marketplace_key: str | None  # a key that no agent gets
+    stored: frozenset = frozenset()  # the names in the store of the keys that the product's other agents have
 
 
 def shown(value):
@@ -211,7 +236,7 @@ def github(value, _):
     for name, right in value.items():
         if name not in RIGHTS:
             raise Wrong(f"GitHub has no right {shown(name)} on a repository. Possible: {', '.join(RIGHTS)}")
-        if right not in (("write",) if name == "workflows" else ("read", "write")):
+        if right not in levels(name):
             raise Wrong(f"{name} must be write" if name == "workflows" else f"{name} must be read or write")
     if value and not rights(value):
         raise Wrong("not rights that an agent can have")
@@ -241,16 +266,25 @@ def zulip(value, _):
     return {"channels": dict(channels), "reads": value["reads"]}
 
 
+def stored_as(agent, key):
+    """A key's name in the product's store."""
+    return f"agent-{agent}-{key}"
+
+
 def keys(value, about):
     for name in names(value, "names"):
         if name == CLAUDE:
             raise Wrong(f"{CLAUDE} is not to be named: every agent has it")
+        if name in NO_KEY:
+            raise Wrong(f"{name} would be the name of a key. For no other key leave the line empty, or give [] in a file")
         if not NAME.fullmatch(name):
             raise Wrong(f"{shown(name)} is not a name that a key can have: lower-case words of letters and digits, joined by single hyphens")
         if name == about.marketplace_key:
             raise Wrong(f"{name} reads the marketplace, and no agent gets it")
         if name in [kind.secret for kind in KINDS.values()]:
             raise Wrong(f"{name} comes with the agent's {'bot on Zulip' if name == 'zulip' else 'rights on GitHub'}, and is not named here")
+        if (stored := stored_as(about.agent, name)) in about.stored:
+            raise Wrong(f"{name} would be {stored} in the store of keys, and that is the key of another agent")
     return list(value)
 
 

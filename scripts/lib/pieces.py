@@ -242,7 +242,10 @@ def page(agent, answers):
 
 def reach(answers):
     """One line for each thing that the agent could do with what it gets, and that its name does not say."""
-    found = [f"{name}: write lets it {FAR[name]}." for name, right in answers["github"].items() if right == "write" and name in FAR]
+    found = []
+    for name, right in answers["github"].items():
+        can = [FAR[name][level] for level in ("write", "read") if level in FAR.get(name, {}) and level in (right, "read")]
+        found += [f"{name}: {right} lets it {', and '.join(can)}."] if can else []
     if answers["google"]:
         found.append("The account at Google can do nothing until the product gives it rights there.")
     if answers["zulip"]:
@@ -251,4 +254,7 @@ def reach(answers):
         found.append("The agent can read its keys, and so can whoever fools it: give each only the rights that it needs.")
     if "events" in answers["starts"]:
         found.append("Whoever can cause the event can start it. In a public repository that is nearly everybody, and each run costs.")
+    if names := answers["starts"].get("events", {}).get("workflow_run"):
+        found.append(f"Each run of {', '.join(map(quoted, names))} that ends starts it, whatever its instructions say. If the end of its own run starts one of these, also through "
+                     "another workflow, they start each other for ever: look at what starts them.")
     return found

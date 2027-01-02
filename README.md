@@ -282,9 +282,9 @@ scripts/agent create helper --marketplace ../agents --product ../product
 3. **It reads everything as a run would:** the definition, the product's file, the condition of each workflow, and the plugin with `claude plugin validate`. If anything is refused, nothing is written.
 4. **It writes the files,** and lists what is left in order, each with its command or address.
 
-It writes into the two checkouts only. It commits, pushes and opens nothing, and overwrites no file. It needs no login of GitHub, Google or Zulip. Claude drafts without tools, and with no login but its own. Run again with the same answers, it adds only what is missing. An agent that exists is changed in its files, by hand.
+It writes into the two checkouts only. It commits, pushes and opens nothing, and overwrites no file. Nor does it take one over: a file of this name that is not exactly what these answers give, or a text there that they do not give, means that the name is taken. It needs no login of GitHub, Google or Zulip. Claude drafts without tools, and with no login but its own. Run again with the same answers, it adds only what is missing. An agent that exists is changed in its files, by hand.
 
-Exit code 0: written, or there already. 1: nothing was written, and it says why. 2: stopped by you, and nothing was written.
+Exit code 0: written, or there already. 1: nothing was written, and it says why. 2: stopped by you, and nothing was written. 3: everything was written, but it ended before it had said what is left: it prints all answers, both texts among them, to run it again with.
 
 ### The files
 
@@ -294,7 +294,7 @@ Exit code 0: written, or there already. 1: nothing was written, and it says why.
 | `agent.json` | [Its definition](#an-agents-definition-agentjson): its identities with their rights, and its keys | Always |
 | `.claude-plugin/plugin.json` | Makes the folder a plugin of Claude Code | Always |
 | `.mcp.json` | The Zulip server, kept to the channels that the product names | With a bot |
-| `tests/test_NAME.py` | Shows that Claude Code loads the plugin with these tools, and that the bot is kept to its channels | In the marketplace |
+| `tests/test_NAME.py` | Shows that Claude Code loads the plugin with these tools, and that the bot is kept to its channels. It needs `claude`, and with a bot `zulipmcp`, which [the image](images/shokobo-agent/Dockerfile) shows how to install | In the marketplace |
 | `.claude-plugin/marketplace.json` | One entry more: the list of plugins | In the marketplace |
 | `.agents/NAME.md` | What the agent has to know about this product. It reads that first, and stops without it | Always |
 | `agent-NAME.yml` | [Runs the agent](#running-an-agent). The only workflow that gets its keys | Always |
@@ -305,7 +305,7 @@ The first five are the plugin: `plugins/NAME/` of the marketplace, or `.agents/N
 
 - **A tool that no answer asked for is not there.** `Bash` comes with a right on GitHub, an account at Google or another key; `Write` and `Edit` with `contents: write`; the tools that read Zulip only if it reads there. Another one, such as `WebSearch`, you add to `tools:` in `agents/NAME.md` before you propose it.
 - **The workflows run** where the product's other agents do, or on `ubuntu-latest` if there is none, and for 25 minutes at most. [Change both times together](#running-an-agent).
-- **An event never reaches the agent's keys.** `start-NAME.yml` holds no key, and can do one thing: start workflows of this repository. It runs only once `AGENTS_ON` names the agent. The task that it gives holds what GitHub itself says, such as `On GitHub, issue 12`, and nothing that others wrote. What the agent itself does never starts it. But two agents that answer each other could go on for ever: prevent that in their instructions.
+- **An event never reaches the agent's keys.** `start-NAME.yml` holds no key, and can do one thing: start workflows of this repository. It runs only once `AGENTS_ON` names the agent. The task that it gives holds what GitHub itself says, such as `On GitHub, issue 12`, and nothing that others wrote. What the agent itself does never starts it. But two agents that answer each other could go on for ever: prevent that in their instructions. Instructions do not help with `workflow_run`, as a run ends whatever they say: so see to it that no workflow whose end starts this agent is started, directly or through others, by the end of this agent's run. The command warns of that, and does not look.
 - **Everything that asks it is served,** one run after the other. At most 100 wait ([`queue: max`](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)); GitHub drops what comes after that.
 - **Without a schedule, a run without a task is only a test.** So its default task asks the agent to change nothing.
 
@@ -334,7 +334,7 @@ With `--answers FILE`, or `-` for the standard input, no question is asked. Each
 | `github` | Its rights on this one repository, each `read` or `write`. `{}`: no app, no login. For a right that reaches far the command says what the agent could do with it |
 | `google` | `true`: a service account of its own. The product gives that its rights |
 | `zulip` | `channels`: for each a word that says what it is for, and its name. The word becomes the name of the product's value, such as `PRODUCT_ZULIP_OWNER_CHANNEL`. `reads`: whether it also reads there. `{}`: no bot |
-| `keys` | The names of other keys. `claude` is always there. `[]`: none |
+| `keys` | The names of other keys. `claude` is always there. `[]`: none. In the store a key is `agent-NAME-KEY`, and one that another agent of the product has under that name is refused |
 | `model` | `opus`, `sonnet`, `haiku`, `fable`, or a full name |
 | `instructions`, `page` | The two texts, if Claude is not to draft them. Without a terminal they have to be given: `--draft` writes no file and prints all answers with both texts, to be read, corrected and given back |
 | `runs_on` | The runner, as in the workflow's `runs-on`. Needed only if the product's agents use different ones |

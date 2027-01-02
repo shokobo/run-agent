@@ -6,7 +6,9 @@ What must hold, however it ends:
   agents. It commits, pushes and opens nothing, and needs no login but Claude's, and that only for a draft.
 - Either everything was written or nothing. Nothing is written before all of it was read back by the code of
   a run, from a commit in a folder of its own, and accepted by Claude Code's own check.
-- A file that is there and differs by one letter from what would be written means that the name is taken."""
+- A file that is there and differs by one letter from what would be written means that the name is taken. So does
+  a text that is there and that the answers do not give. After it has written, every file holds what was approved
+  or given, and no ending says that nothing was written."""
 import contextlib
 import difflib
 import json
@@ -35,6 +37,7 @@ MARKET, PRODUCT = "marketplace", "product"  # the two checkouts
 LIST = ".claude-plugin/marketplace.json"
 REPOSITORY = "https://github.com/shokobo/run-agent"
 COMMIT = re.compile("[0-9a-f]{40}")
+GO_ON = "Your answers, to go on with after that: save them in a file and give it with --answers."
 
 
 class Refused(Exception):
@@ -104,6 +107,7 @@ class Files:
         self.own = {MARKET: f"plugins/{agent}", PRODUCT: f".agents/{agent}"}  # where its plugin can be
         self.page = f".agents/{agent}.md"
         self.workflow, self.start = (f"{runs.FOLDER}/{kind}-{agent}.yml" for kind in ("agent", "start"))
+        self.written = None  # once this command has written here: the answers, as it used them
         try:
             self.list = market.read(LIST)
             listed = json.loads(self.list or b"")["plugins"]
@@ -124,7 +128,32 @@ class Files:
     def there(self):
         """Everything of this name that is in either place."""
         found = [(MARKET, p) for p in self.market.below(self.own[MARKET])] + [(PRODUCT, p) for p in self.product.below(self.own[PRODUCT])]
-        return found + [(PRODUCT, p) for p in (self.page, self.workflow, self.start) if os.path.lexists(self.product.at(p))]
+        found += [(PRODUCT, self.page)] if os.path.lexists(self.product.at(self.page)) else []
+        # GitHub runs a workflow with either ending.
+        return found + [(PRODUCT, f"{runs.FOLDER}/{name}") for kind, agent, name in self.workflows() if agent == self.agent]
+
+    def workflows(self):
+        """(agent or start, the agent, the file's name) for each workflow that is named like an agent's."""
+        folder = self.product.at(runs.FOLDER)
+        names = sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
+        return [(m[1].lower(), m[2].lower(), name) for name in names if (m := re.fullmatch(r"(agent|start)-(.+)\.ya?ml", name, re.I))]
+
+    def texts(self, answers):
+        """Where the two texts are: answer -> (checkout, path)."""
+        kind = MARKET if answers["definition"] == "public" else PRODUCT
+        return {"instructions": (kind, f"{self.own[kind]}/agents/{self.agent}.md"), "page": (PRODUCT, self.page)}
+
+    def stored(self):
+        """The names in the store of the keys of the product's other agents: those that any agent can have, and
+        those that its definition names, where that is in one of the two checkouts."""
+        found = set()
+        for other in {agent for kind, agent, _ in self.workflows() if kind == "agent" and agent != self.agent}:
+            keys = {known.CLAUDE, *filter(None, (kind.secret for kind in definition.KINDS.values()))}
+            for checkout, path in ((self.market, f"plugins/{other}/{definition.FILE}"), (self.product, f".agents/{other}/{definition.FILE}")):
+                with contextlib.suppress(Refused, ValueError, KeyError, TypeError, RecursionError):
+                    keys.update(key for key in json.loads(checkout.read(path) or b"")["secrets"] if isinstance(key, str))
+            found.update(known.stored_as(other, key) for key in keys)
+        return frozenset(found)
 
     def taken(self, others):
         """The places that hold this name."""
@@ -132,9 +161,12 @@ class Files:
         where += [f"a line in {self.market.root / LIST}"] if self.listed else []
         return where + ([f"an entry in {self.product.root / settings.CONFIG}"] if self.set is not None else [])
 
+    def read(self, kind, path):
+        return (self.market if kind == MARKET else self.product).read(path)
+
     def text(self, kind, path):
-        """What a file says that an earlier run wrote, or None."""
-        found = (self.market if kind == MARKET else self.product).read(path)
+        """What a file says, or None."""
+        found = self.read(kind, path)
         try:
             return None if found is None else found.decode()
         except ValueError:
@@ -206,32 +238,27 @@ def make(files, answers, commit, runs_on):
     return new, changed
 
 
-def earlier(files, answers):
-    """The texts that an earlier run of this command wrote, for those that are not given."""
-    kind = MARKET if answers["definition"] == "public" else PRODUCT
-    found, head = {}, pieces.head(files.agent, answers)
-    text = files.text(kind, f"{files.own[kind]}/agents/{files.agent}.md")
-    if text is not None and text.startswith(head) and len(text) > len(head):
-        found["instructions"] = text[len(head):]
-    text = files.text(PRODUCT, files.page)
-    if text:
-        found["page"] = text
-    return {**found, **answers}
+def differs(files, new):
+    """The files of this name that are there and are not, letter by letter, what would be written."""
+    return [where for where in files.there() if where not in new or files.read(*where) != new[where].encode()]
 
 
 def refuse_taken(files, answers, commit, runs_on):
-    """What is there has to be what would be written. Then an earlier run was cut short, or has done it all."""
+    """What is there has to be what would be written. Then an earlier run was cut short, or has done it all.
+    A text that is there and not in the answers is nobody's that we know: it is never taken over."""
     there = files.there()
     if not there and not files.listed and files.set is None:
         return
+    missing = [name for name in draft.TEXTS if name not in answers]
     new, _ = make(files, {**dict.fromkeys(draft.TEXTS, ""), **answers}, commit, runs_on)
     values = pieces.channel_values(answers)
-    same = (all(where in new and files.text(*where) == new[where] for where in there)
-            and files.listed in ([], [pieces.entry(files.agent, answers)] if answers["definition"] == "public" else [])
-            and files.set in (None, {"values": values} if values else None))
-    if not same:
-        raise Refused(f"the name {files.agent} is taken, and what is there is not what these answers give:", *(f"  {w}" for w in files.taken(there)),
-                      "Choose another name. An agent that exists is changed in its files, by hand.")
+    unknown = [where for name, where in files.texts(answers).items() if name in missing and where in there]
+    if (not unknown and not differs(files, new) and files.listed in ([], [pieces.entry(files.agent, answers)] if answers["definition"] == "public" else [])
+            and files.set in (None, {"values": values} if values else None)):
+        return
+    raise Refused(f"the name {files.agent} is taken, and what is there is not what these answers give:", *(f"  {w}" for w in files.taken(there)),
+                  *([f"If an earlier run of yours wrote it, give its texts too: {' and '.join(missing)}."] if unknown else []),
+                  "Choose another name. An agent that exists is changed in its files, by hand.")
 
 
 class Tried(Commit):
@@ -297,10 +324,17 @@ def read_back(files, answers, new, changed):
             raise Refused("Claude Code's check of the plugin failed (claude plugin validate):", *look.quoted("\n".join(errors)))
 
 
-def write(files, new, changed):
-    """All or nothing. What is there already is as it must be: refuse_taken has compared it."""
+def write(files, answers, new, changed):
+    """All or nothing. After it every file holds what was approved or given: what came meanwhile, while a person
+    read, is neither replaced nor taken over. A stop waits until it is done: it must not find half of it."""
     roots, made, folders, before = {MARKET: files.market, PRODUCT: files.product}, [], [], {}
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, programs.SIGNALS)
     try:
+        others = [roots[kind].root / path for kind, path in differs(files, new)]
+        others += [files.market.root / LIST] if files.market.read(LIST) != files.list else []
+        others += [files.product.root / settings.CONFIG] if files.product.read(settings.CONFIG) != files.settings else []
+        if others:
+            raise Refused("something else wrote here meanwhile:", *(f"  {at}" for at in others), "Look at it, and run the command again")
         for (kind, path), text in new.items():
             at = roots[kind].at(path)
             if at.exists():
@@ -313,13 +347,10 @@ def write(files, new, changed):
                 file.write(text)
         for (kind, path), text in changed.items():
             at = roots[kind].at(path)
-            if at.read_bytes() != (files.list if path == LIST else files.settings):
-                raise Refused(f"{at} was changed by something else just now, so nothing was written. Run the command again")
             before[at] = at.read_bytes()
             at.write_text(text, encoding="utf-8")
-    except BaseException as e:
-        for s in programs.SIGNALS:  # a second one must not leave half of it
-            signal.signal(s, signal.SIG_IGN)
+        files.written = answers if made or before else None
+    except Exception as e:
         for at, data in before.items():
             at.write_bytes(data)
         for at in made:
@@ -329,6 +360,8 @@ def write(files, new, changed):
         if isinstance(e, OSError):
             raise Refused(f"it could not be written, and what had been was removed again: {e.strerror}") from None
         raise
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
 # --- What is worked out -------------------------------------------------------------------------------------------
@@ -352,10 +385,10 @@ def find_runner(files, given, person):
     """Where this product's other agents run. GitHub's own runner if there is none yet. If they differ, it is asked."""
     if given:
         return given
-    folder, found = files.product.at(runs.FOLDER), {}
-    for path in sorted(folder.glob("agent-*.yml")) if folder.is_dir() else []:
-        for line in re.findall(r"(?m)^ +runs-on:(.*)$", files.text(PRODUCT, f"{runs.FOLDER}/{path.name}") or ""):
-            found.setdefault(re.sub(r"\s#.*", "", line).strip(), path.name)
+    found = {}
+    for name in [name for kind, agent, name in files.workflows() if kind == "agent" and agent != files.agent]:
+        for line in re.findall(r"(?m)^ +runs-on:(.*)$", files.text(PRODUCT, f"{runs.FOLDER}/{name}") or ""):
+            found.setdefault(re.sub(r"\s#.*", "", line).strip(), name)
     if not found:
         return pieces.GITHUBS_RUNNER
     if len(found) == 1 and known.RUNNER.fullmatch(one := next(iter(found))):
@@ -553,7 +586,7 @@ def left(files, answers):
     open_ = sum(answers[t].count(pieces.TO_DO) for t in draft.TEXTS)
     steps.append(Told("Read what was written" + (f", and write what is missing: {open_} places say \"{pieces.TO_DO}\"" if open_ else ""), " ".join(texts)))
     if public:
-        steps.append(Told("Test the plugin, in the marketplace's checkout. It needs no login", f"python3 -m unittest discover -s {files.own[MARKET]}/tests"))
+        steps.append(Told("Test the plugin, in the marketplace's checkout. It needs claude" + (" and zulipmcp, as images/shokobo-agent/Dockerfile of run-agent installs it," if answers["zulip"] else "") + " installed, and no login", f"python3 -m unittest discover -s {files.own[MARKET]}/tests"))
         steps.append(Told(f"Say in the marketplace's README.md what {agent} takes from a product, and propose that with the files above that are in {files.market.root}",
                           "https://github.com/shokobo/agents/pulls"))
     steps.append(Told(f"Propose to the product the files above that are in {files.product.root}", f"https://github.com/{repository}/pulls"))
@@ -588,7 +621,7 @@ def result_keys(agent, answers):
     """(accounts, keys) that the product's store needs for it."""
     brought = [definition.KINDS[kind].secret for kind in pieces.identities(answers)]
     return ([f"agent-{agent}", *([f"agent-{agent}-run"] if answers["google"] else [])],
-            [f"agent-{agent}-{key}" for key in (*pieces.secrets(answers), *filter(None, brought))])
+            [known.stored_as(agent, key) for key in (*pieces.secrets(answers), *filter(None, brought))])
 
 
 # --- The command --------------------------------------------------------------------------------------------------------------
@@ -613,14 +646,20 @@ def read_answers(args, about):
                       f"What each can be: {REPOSITORY}#the-answers") from None
 
 
-def create(args):
+def begin(args):
+    """The two checkouts, for a name that an agent can have."""
     refuse_name(args.agent)
     if args.action and not COMMIT.fullmatch(args.action):
         raise Refused("--action must be the full name of a commit, 40 characters")
     if args.draft and not args.answers:
         raise Refused("--draft needs --answers")
-    files = Files(args.agent, Checkout(MARKET, args.marketplace), Checkout(PRODUCT, args.product))
-    there, about = files.there(), known.About(args.agent, files.config.marketplace_key)
+    return Files(args.agent, Checkout(MARKET, args.marketplace), Checkout(PRODUCT, args.product))
+
+
+def create(args, files):
+    there, about = files.there(), known.About(args.agent, files.config.marketplace_key, files.stored())
+    if theirs := sorted(name for name in about.stored if name in [known.stored_as(args.agent, key) for key in (known.CLAUDE, *(kind.secret for kind in definition.KINDS.values()))]):
+        raise Refused(f"the name {args.agent} is taken: {theirs[0]} in the store of keys is the key of another agent")
     for tool in ("git", "claude"):
         if not shutil.which(tool):
             raise Refused(f"{tool} is not installed")
@@ -636,8 +675,9 @@ def create(args):
     runs_on, commit = find_runner(files, None if person else answers.get("runs_on"), person), find_commit(files, args.action)
     answers = answers or ask_all(about)
     answers["runs_on"] = runs_on
-    answers = earlier(files, answers)
     refuse_taken(files, answers, commit, runs_on)
+    if not args.action and (PRODUCT, files.workflow) in there:
+        say(f"The action stays at the commit that {files.workflow} names already: {commit}")
     first = {"instructions": pieces.instructions(args.agent, answers), "page": pieces.page(args.agent, answers)}
     if missing := [name for name in draft.TEXTS if name not in answers]:
         given = {name: answers.get(name, first[name]) for name in draft.TEXTS}
@@ -657,33 +697,34 @@ def create(args):
     try:
         finish(args, files, answers, commit, runs_on)
     except Refused:
-        if person:
-            say("", "Your answers, to go on with after that: save them in a file and give it with --answers.", pieces.as_json(answers))
+        if person or missing:
+            say("", GO_ON, pieces.as_json(answers))
         raise
 
 
 def finish(args, files, answers, commit, runs_on):
+    """All that is said afterwards is worked out before the write, so that little can go wrong after it."""
     agent = args.agent
     new, changed = make(files, answers, commit, runs_on)
     read_back(files, answers, new, changed)
-    fresh = [where for where in new if files.text(*where) is None]
-    write(files, new, changed)
-    roots = {MARKET: files.market.root, PRODUCT: files.product.root}
-    say("", "Written, and nothing was committed or sent:" if fresh or changed else "All of it was there already, as these answers give it. Nothing was written.",
-        *(f"  {roots[kind] / path}" for kind, path in fresh), *(f"  {roots[kind] / path} (one entry more)" for kind, path in changed))
-    if reach := pieces.reach(answers):
-        say("", "Know this before you propose it:", *(f"  {line}" for line in reach))
+    fresh = [where for where in new if files.read(*where) is None]
+    roots, reach, steps = {MARKET: files.market.root, PRODUCT: files.product.root}, pieces.reach(answers), left(files, answers)
     paths = {kind: [p for k, p in new if k == kind] for kind in roots}
     if answers["definition"] == "public":
         paths[MARKET].append(LIST)
     if answers["zulip"]:
         paths[PRODUCT].append(settings.CONFIG)
-    steps = left(files, answers)
+    accounts, kept = result_keys(agent, answers)
+    for_a_program = pieces.as_json({"agent": agent, "answers": answers, "files": paths, "workflow": pieces.workflow_name(agent), "accounts": accounts, "keys": kept,
+                                    "tools": pieces.tools(agent, answers), "reach": reach, "left": [step._asdict() for step in steps]})
+    write(files, answers, new, changed)
+    say("", "Written, and nothing was committed or sent:" if files.written else "All of it was there already, as these answers give it. Nothing was written.",
+        *(f"  {roots[kind] / path}" for kind, path in fresh), *(f"  {roots[kind] / path} (one entry more)" for kind, path in changed))
+    if reach:
+        say("", "Know this before you propose it:", *(f"  {line}" for line in reach))
     say("", "What is left, in this order:", *(f"  {n}. {step.step}:\n     {step.how}" for n, step in enumerate(steps, 1)))
     if args.json:
-        accounts, kept = result_keys(agent, answers)
-        print(pieces.as_json({"agent": agent, "answers": answers, "files": paths, "workflow": pieces.workflow_name(agent), "accounts": accounts, "keys": kept,
-                              "tools": pieces.tools(agent, answers), "reach": reach, "left": [step._asdict() for step in steps]}), end="", flush=True)
+        print(for_a_program, end="", flush=True)
 
 
 def main(args):
@@ -693,15 +734,33 @@ def main(args):
     os.umask(0o022)  # they are files for others to read
     for s in programs.SIGNALS:
         signal.signal(s, programs.stop)
+    files = None
     try:
-        create(args)
+        files = begin(args)
+        create(args, files)
         return 0
-    except Refused as e:
-        lines, code = [f"Nothing was written: {e.lines[0]}{'' if e.lines[0].endswith(':') else '.'}", *e.lines[1:]], 1
-    except (KeyboardInterrupt, Stopped):
-        lines, code = ["Stopped by you. Nothing was written."], 2
-    except Stop as e:
-        lines, code = [f"Nothing was written: {e}."], 1
-    with contextlib.suppress(OSError):
+    except BaseException as e:  # noqa: BLE001 - however it ends, it says which of the two is true
+        for s in programs.SIGNALS:
+            signal.signal(s, signal.SIG_IGN)
+        stopped = isinstance(e, (KeyboardInterrupt, Stopped))
+        if files and files.written:
+            lines, code = ["All files were written, but this ended before it had said what is left" + ("." if stopped else f": {type(e).__name__}."),
+                           "Run it again, and it writes nothing twice and says it.", GO_ON, pieces.as_json(files.written)], 3
+        elif stopped:
+            lines, code = ["Stopped by you. Nothing was written."], 2
+        elif isinstance(e, Refused):
+            lines, code = [f"Nothing was written: {e.lines[0]}{'' if e.lines[0].endswith(':') else '.'}", *e.lines[1:]], 1
+        elif isinstance(e, Stop):
+            lines, code = [f"Nothing was written: {e}."], 1
+        elif isinstance(e, OSError):
+            lines, code = [f"Nothing was written: {e.strerror or type(e).__name__}."], 1
+        else:
+            raise
+    with contextlib.suppress(OSError, ValueError):
         print("", *lines, sep="\n", file=sys.stderr, flush=True)
+    for stream in (sys.stdout, sys.stderr):  # what could not be printed must not change the exit code when Python ends
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
     return code

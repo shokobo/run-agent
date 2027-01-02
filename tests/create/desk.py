@@ -44,6 +44,10 @@ with open(desk / "claude.log", "a") as log:
     log.write(json.dumps({{"args": args, "env": dict(os.environ), "cwd": os.listdir(), "asked": "" if "plugin" in args else sys.stdin.read()}}) + "\\n")
 if args[:2] == ["plugin", "validate"]:
     at = pathlib.Path(args[-1])
+    for path, text in json.loads((desk / "meanwhile").read_text() if (desk / "meanwhile").exists() else "{{}}").items():
+        path = desk / path  # somebody else writes too
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
     if (desk / "invalid").exists():
         print(json.dumps({{"success": False, "manifest": {{"errors": [{{"message": "no good\\nOpen: http://elsewhere"}}]}}, "contents": []}}))
         sys.exit(1)
