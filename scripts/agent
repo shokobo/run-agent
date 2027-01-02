@@ -39,7 +39,8 @@ from app import APPS, HIDDEN, MENU, ORGANIZATION, SITE, STORE_FIRST, App, Unansw
 from browser import Manifest, show  # noqa: E402
 from common import NO_KEY, REPOSITORY, Refused, Stop  # noqa: E402
 from look import Check, quoted, under  # noqa: E402
-from plugins import Marketplace  # noqa: E402
+from plugins import Marketplace, only_one  # noqa: E402
+from product_on_github import ProductOnGitHub  # noqa: E402
 from programs import SIGNALS  # noqa: E402
 from stored import APP, ZULIP, Stored, Told, listed  # noqa: E402
 
@@ -102,11 +103,15 @@ def read_product(repository, agent, me):
     return product, settings.read_config(data, agent), commit
 
 
-def read_definition(agent, config):
-    with tempfile.TemporaryDirectory(prefix="agent-", ignore_cleanup_errors=True) as folder:
-        (Path(folder) / "git").mkdir()
-        marketplace = Marketplace(config.version, None, Path(folder) / "git")
-        return definition.read_plugin(marketplace, agent, Path(folder) / "plugin", config.marketplace_key), marketplace.commit
+def read_definition(agent, config, repository, commit):
+    """The definition, where it was read, and the address of the plugin there. `commit` is the product's."""
+    with tempfile.TemporaryDirectory(prefix="agent-", ignore_cleanup_errors=True) as folder:  # only for the marketplace, which is public
+        marketplace, product = Marketplace(config.version, None, Path(folder)), ProductOnGitHub(repository, commit)
+        place = only_one(agent, marketplace, product)
+        wants = definition.read_plugin(place, agent, config.marketplace_key)
+    if place is product:
+        return wants, f"{place.holder}{agent}/ of {repository} at {commit[:12]}", f"{SITE}/{repository}/tree/{commit}/{place.holder}{agent}"
+    return wants, f"{ORGANIZATION}/agents at {place.commit[:12]} ({config.version})", f"{SITE}/{ORGANIZATION}/agents/tree/{place.commit}/{place.holder}{agent}"
 
 
 # --- The person's steps ---------------------------------------------------------------------------------
@@ -606,15 +611,15 @@ def setup(args, state):
             raise Stop(NO_KEY, f"{tool} is not installed")
     me = person.who()
     product, config, product_commit = read_product(args.repository, args.agent, me)
-    wants, commit = read_definition(args.agent, config)
+    wants, where, plugin = read_definition(args.agent, config, product.name, product_commit)
     rights = wants.identities.get("github_app")
     app = App(config.product, args.agent, rights or {}, product)
-    say(f"{args.agent}, defined in {ORGANIZATION}/agents at {commit[:12]} ({config.version})",
+    say(f"{args.agent}, defined in {where}",
         f"for {product.name}, {settings.CONFIG} at {product_commit[:12]}", "")
     if rights is not None:
         say(f"Its GitHub app: {app.name}, owned by {ORGANIZATION}, installed on {product.name} only, with these rights:",
             *(f"  {k}: {v}" for k, v in sorted(rights.items())), "")
-    stored = Stored(config, args.agent, wants, f"{SITE}/{ORGANIZATION}/agents/tree/{commit}/plugins/{args.agent}")
+    stored = Stored(config, args.agent, wants, plugin)
     work = state.setup = Setup(app, rights is not None, stored, zulip.channels(config.values) if "zulip_bot" in wants.identities else None,
                                runs.Runs(product, args.agent, me[0], stored, app.folder, product_commit), schedule.Schedule(product, args.agent, app.folder.parent))
     work.checked = args.check
@@ -664,7 +669,7 @@ def read_line(asks):
 def read_arguments():
     ap = argparse.ArgumentParser(prog="agent", description="Make what an agent's definition names real.")
     s = ap.add_subparsers(dest="command", required=True).add_parser("setup", help="make the agent's own GitHub app, store its key, and check all it needs")
-    s.add_argument("agent", metavar="NAME", help="the agent: its plugin's folder in the marketplace")
+    s.add_argument("agent", metavar="NAME", help="the agent: its plugin's folder in the marketplace, or in .agents/ of the product's repository")
     s.add_argument("--repository", required=True, metavar="OWNER/NAME", help="the product's repository")
     s.add_argument("--check", action="store_true", help="open and change nothing, list what differs")
     args = ap.parse_args()

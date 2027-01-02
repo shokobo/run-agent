@@ -53,7 +53,8 @@ def prepare(args, task, container, outside):
         product = Product(args.checkout, args.commit, Path(scratch, "product"))
         marketplace.write_plugin(COMMON, plugins / COMMON)
         place = only_one(agent, marketplace, product)
-        wants = definition.read_plugin(place, agent, plugins / agent, config.marketplace_key)
+        wants = definition.read_plugin(place, agent, config.marketplace_key)
+        place.write_plugin(agent, plugins / agent)
     app = args.github_app
     if app is None and "github_app" in wants.identities:
         app = github.client_of(f"{config.product}-{agent}", os.environ.get("GITHUB_TOKEN"))

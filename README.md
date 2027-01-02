@@ -228,7 +228,7 @@ The marketplace is public. A product keeps an agent to itself when its texts wou
 - **Let nobody change `.agents/`, the workflow, or `skills/` if a plugin links there, without a review by a person,** such as by code owners and a rule for the main branch. An agent that could change them itself could give itself new instructions, and every right that its GitHub app has.
 - **Put no key in it.** Whoever can read the repository can read the plugin, and so can each of its agents: all get the checkout.
 
-[`scripts/agent setup`](#setting-an-agent-up) does not know such an agent yet: it looks for the definition in the marketplace only.
+[`scripts/agent setup`](#setting-an-agent-up) sets such an agent up like any other. **The app that it makes is public all the same:** everybody can see its name, `<product>-<agent>`, and its rights.
 
 ## Keys in the store
 
@@ -281,7 +281,7 @@ d=$(mktemp -d) && gh api repos/shokobo/run-agent/tarball/main | tar -xz -C "$d" 
 "$d"/scripts/agent setup helper --repository example/product
 ```
 
-It reads `.agents/config.yml` from the product's `main`, and the definition from the marketplace at the version named there. Then it prints one list of all that the agent needs, "ok" or what is wrong, and says what it will do, where it will store the app's key, how long the test can take, and what of it is yours. After you press Enter it opens a page for each step:
+It reads `.agents/config.yml` from the product's `main`, and the definition from the marketplace at the version named there, or, for [an agent that the product keeps](#an-agent-that-the-product-keeps), from `.agents/<agent>/` at the same commit as that file. What is not on `main` does not count. An agent that is found in both places, or in neither, stops the command before it opens, stores or starts anything. So does a plugin that a run would refuse. The first lines say where the definition was read, and at which commit. Then it prints one list of all that the agent needs, "ok" or what is wrong, and says what it will do, where it will store the app's key, how long the test can take, and what of it is yours. After you press Enter it opens a page for each step:
 
 | Page | You do |
 |---|---|
@@ -328,6 +328,7 @@ After 1 and 2 it says what to do next.
 - **Nobody else on the machine can take the key on its way.** GitHub sends a one-time code for it to an address on your machine. If the command ends without the key, close GitHub's page. A small program that never had a key stays for a day and answers a late click on that page, so that no other program can. The command prints its number, and you can end it once the page is closed.
 - **The app is public,** because the product's repository can belong to another account than `shokobo`. So anyone can see its name and rights, and install it on their own repositories. That gives them nothing of yours. The command passes over such installations.
 - **Your `gh` login changes two things only:** it starts that one workflow, and sets that one variable. For the rest it only reads. Every other change on GitHub is a click of yours. It needs the scope `repo`, which `gh auth login` asks for.
+- **The product may be private.** The command reads it with your `gh` login, which stays with `gh`: the command never sees it. Of an agent that the product keeps, it reads the names of the files, the definition and where links lead. None of that is written to a file, so nothing of it is left when the command ends, whatever ended it.
 - **Your login at the store of keys** reads the agent's keys, adds one, the app's, and destroys the versions that it replaced. A login that is not a person's is refused.
 - **No key is shown or written to a file,** but for the app's own on this machine, and `gcloud` is told to keep none in its log files. A crash writes none to a disk either: the command and all that it starts are kept out of core dumps. Where the limit on them is 0 and cannot be raised to 1, and crashes go to a program, it refuses to start.
 - **When it ends, all that it started ends too,** whatever ended it, but for the browser, that small program, and the test, which runs at GitHub. It says "Stopped" only after that. What a service had already received by then, it may still finish. Each call to a service ends after a set time and size, and then says "not read".

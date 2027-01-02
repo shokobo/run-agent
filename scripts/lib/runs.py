@@ -50,7 +50,7 @@ NEXT = {
     "no key": "What the run says names the login or the key. If a line of the list above is about it and is not \"ok\", correct that first. If all of them are \"ok\", "
               "the store does not let the workflow in: the product's own set-up of the store has to let {file} on main sign in as {agent}, and read its keys. "
               "If a key was stored only some hours ago, the store may not give it out yet: then a second try is enough. " + SAME,
-    "no plugin": "Correct what the run names: it is in .agents/config.yml or {file} on main of {product}, or in the agent's plugin, which is in the marketplace or in .agents/{agent}/ of {product}, and never in both. " + SAME,
+    "no plugin": "Correct what the run names: it is in .agents/config.yml or {file} on main of {product}, or in the agent's plugin, which is in the marketplace or in .agents/{name}/ of {product}, and never in both. " + SAME,
     "usage limit": "Anthropic refused to go on. Wait until the limit of the Claude plan is over, which https://claude.ai/settings/usage shows, or pay the balance. " + SAME,
     "time limit": "The agent was still at work when its time was over. Give it more in {file} on main: `time-limit` under `with:`, and the job's `timeout-minutes` at least 5 more. " + SAME,
     "crash": "Open the run: the end of its log says what failed. If that is the runner, or Docker on it, correct it there. If it names nothing that you can correct, a second try may be enough. " + SAME,
@@ -168,7 +168,7 @@ class Runs:
         self.used, self.keys = {}, {}  # key -> the version of it that this run was given, and the newest one
 
     def words(self, text):
-        return text.replace("{file}", self.path).replace("{product}", self.product.name).replace("{agent}", f"agent-{self.agent}")
+        return text.replace("{file}", self.path).replace("{product}", self.product.name).replace("{agent}", f"agent-{self.agent}").replace("{name}", self.agent)
 
     def link(self, run):
         return f"https://github.com/{self.product.name}/actions/runs/{run if type(run) is int else run.id}"

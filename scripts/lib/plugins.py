@@ -50,12 +50,18 @@ class Commit:
         git(folder, "init", "--quiet", "--bare", "--template=", failed="git could not make a repository")
 
     def read_tree(self, commit, *only):
-        self.commit = commit
-        self.tree, seen = {}, set()  # path -> (mode, object), without folders
+        rows = []
         for row in git(self.folder, "ls-tree", "-r", "-t", "-z", commit, *only, failed=f"{self.name} cannot be listed").split(b"\0")[:-1]:
             head, path = row.split(b"\t", 1)
             mode, _, oid = head.decode().split()
-            path = path.decode("utf-8", "surrogateescape")
+            rows.append((path.decode("utf-8", "surrogateescape"), mode, oid))
+        self.keep_tree(commit, rows)
+
+    def keep_tree(self, commit, rows):
+        """`rows` are (path, mode, object), of folders too."""
+        self.commit = commit
+        self.tree, seen = {}, set()  # path -> (mode, object), without folders
+        for path, mode, oid in rows:
             if path in seen:
                 raise Stop(NO_PLUGIN, f"{self.name} has a file or folder twice, under one name")
             seen.add(path)
@@ -87,24 +93,29 @@ class Commit:
             raise Stop(NO_PLUGIN, "a link in a plugin leads to something other than plain files in skills/")
         return found
 
-    def write_plugin(self, name, folder):
-        """Writes the plugin into `folder`, which is new. A link becomes a copy of what it leads to."""
+    def plugin(self, name):
+        """{path in the plugin: file it stands for}, or Stop if it holds anything that a run must not get."""
         start = f"{self.holder}{name}/"
         if start + ".claude-plugin/plugin.json" not in self.tree:
             raise Stop(NO_PLUGIN, f"{self.name} has no plugin {name} at this version: {start} has no .claude-plugin/plugin.json")
         files = {}
         for path in self.below(start):
             files.update(self.read_link(path) if self.tree[path][0] == LINK else {path: path})
+        files = {path[len(start):]: source for path, source in files.items()}
+        for path, source in files.items():
+            if self.tree[source][0] not in FILES or not all(PART.fullmatch(p) and p.lower() not in NO_PART for p in path.split("/")):
+                raise Stop(NO_PLUGIN, f"the plugin {name} holds something other than plain files with plain names")
+        return files
+
+    def write_plugin(self, name, folder):
+        """Writes the plugin into `folder`, which is new. A link becomes a copy of what it leads to."""
+        files = self.plugin(name)
         folder.mkdir()
         for path, source in files.items():
-            parts = path[len(start):].split("/")
-            mode = FILES.get(self.tree[source][0])
-            if mode is None or not all(PART.fullmatch(p) and p.lower() not in NO_PART for p in parts):
-                raise Stop(NO_PLUGIN, f"the plugin {name} holds something other than plain files with plain names")
-            at = folder.joinpath(*parts)
+            at = folder.joinpath(*path.split("/"))
             at.parent.mkdir(parents=True, exist_ok=True)
             at.write_bytes(self.content(source))
-            at.chmod(mode)
+            at.chmod(FILES[self.tree[source][0]])
 
 
 class Marketplace(Commit):
@@ -149,6 +160,6 @@ def only_one(agent, marketplace, product):
     """The one of the two that has the agent's plugin."""
     found = [place for place in (marketplace, product) if place.has(agent)]
     if len(found) != 1:
-        raise Stop(NO_PLUGIN, f"the plugin {agent} is in {'both' if found else 'neither'} {marketplace.name} {'and' if found else 'nor'} "
-                              f"{product.holder}{agent}/ of {product.name}, and must be in exactly one of them")
+        is_in = f"the plugin {agent} is in both" if found else f"there is no plugin {agent}: it is in neither"
+        raise Stop(NO_PLUGIN, f"{is_in} {marketplace.name} {'and' if found else 'nor'} {product.holder}{agent}/ of {product.name}, and must be in exactly one of them")
     return found[0]

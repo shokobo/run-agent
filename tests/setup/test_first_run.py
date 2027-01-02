@@ -192,7 +192,6 @@ class WhatDidNotPass(Ready):
     def test_every_reason_of_the_action_has_its_next_step(self):
         listed = re.findall(r"^\| `([a-z ]+)` \|", README.split("| `reason` | |")[1].split("A later step")[0], re.M)
         self.assertEqual((set(runs.NEXT), set(listed)), (set(REASONS), set(REASONS)))
-        self.assertIn("in the marketplace or in .agents/helper/ of example/product", runs.NEXT["no plugin"].format(file="x", agent="helper", product="example/product"))
         steps = set()
         for reason in REASONS:
             with self.subTest(reason=reason):
@@ -203,6 +202,9 @@ class WhatDidNotPass(Ready):
                 steps.add(self.next(ran))
                 self.assertRegex(ran.text.split("Next: ")[1], "[Rr]un the same command again")
                 self.assertNotRegex(ran.text, r"\{\w+\}")
+                if reason == "no plugin":
+                    self.assertIn("Next: Correct what the run names: it is in .agents/config.yml or .github/workflows/agent-helper.yml on main of example/product, or in the agent's plugin, "
+                                  "which is in the marketplace or in .agents/helper/ of example/product, and never in both. ", ran.text)
                 # The next run says it again before Enter, and makes a new test.
                 self.actions.next = {}
                 again = site.setup()
