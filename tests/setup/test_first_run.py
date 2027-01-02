@@ -1091,7 +1091,7 @@ class TheReplacedKeys(Ready):
 
     def test_all_that_hold_another_key_and_no_other(self):
         for before, after in (((b"old", self.KEY), ["destroyed", "enabled"]), ((self.KEY, b"old", self.KEY), ["enabled", "destroyed", "enabled"]), ((self.KEY,), ["enabled"]),
-                              ((b"a", ("destroyed", b""), b"b", b"", self.KEY), ["destroyed"] * 4 + ["enabled"]), ((self.KEY, self.KEY), ["enabled"] * 2)):
+                              ((b"a", ("destroyed", b""), b"b", b" ", self.KEY), ["destroyed"] * 4 + ["enabled"]), ((self.KEY, self.KEY), ["enabled"] * 2)):
             for says in ("yes", "no"):
                 with self.subTest(before=before, says=says):
                     self.untested()
