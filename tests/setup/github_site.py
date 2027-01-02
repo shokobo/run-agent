@@ -6,6 +6,7 @@ installations, a login, the repositories it reaches, and without a valid login; 
 replaced. What it answers to the one-time code of a new app, and what its pages do, is as it was seen
 when an app was made, renamed, installed and changed there.
 """
+import base64
 import contextlib
 import copy
 import fcntl
@@ -31,7 +32,7 @@ from typing import NamedTuple
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "prepare"))
 from actions_site import Actions  # noqa: E402
 from google_store import DAY, Google  # noqa: E402
-from standins import PROJECT, World, mark  # noqa: E402
+from standins import GIT_ENV, PROJECT, World, mark  # noqa: E402
 from zulip_site import Zulip  # noqa: E402
 
 ANSWERS = json.loads((Path(__file__).parent / "answers.json").read_text())
@@ -135,6 +136,7 @@ class Site(World):
         self.owner_kind = "User"
         self.memberships = [(ORG, ORG_ID, "admin"), ("others-org", 901, "member")]
         self.product_config = World.CONFIG
+        self.main = "c0ffee" * 6 + "c0ff"  # the commit that GitHub names as the product's main
         super().__init__()
         self.google = Google(self.folder / "google", self.shims, PROJECT)
         for name in ("claude", "chat"):
@@ -342,11 +344,26 @@ if came.status > 299:
             return found({"id": self.repositories[name], "full_name": name, "owner": {
                 "login": owner, "id": OWNER_ID if owner == "example" else 4343, "type": self.owner_kind}})
         if path == f"repos/{name}/commits/main":
-            return found({"sha": "c0ffee" * 6 + "c0ff"})
+            return found({"sha": self.main})
+        if m := re.fullmatch(rf"repos/{name}/git/(trees|blobs)/([0-9a-f]{{40}})", path):
+            return self.product_git(m[1], m[2], query)
         if path == f"repos/{name}/contents/.agents/config.yml":
             text = self.old_configs.get(query.removeprefix("ref="), self.product_config)
             return 200, {"raw": text, "json": {"sha": hashlib.sha1(text.encode()).hexdigest(), "encoding": "base64", "content": ""}}
         return 403, None
+
+    def product_git(self, kind, number, query):
+        """A folder or a file of the product, as GitHub gives them. A commit stands for its top folder."""
+        def git(*args):
+            return subprocess.run(["git", "-C", str(self.product), *args], env=GIT_ENV, capture_output=True)
+        number = self.started_on if number == "c0ffee" * 6 + "c0ff" else number
+        ran = git("ls-tree", "-z", *(["-r", "-t"] if query == "recursive=1" else []), number) if kind == "trees" else git("cat-file", "blob", number)
+        if ran.returncode:
+            return 404, None
+        if kind == "blobs":
+            return 200, {"bytes": base64.b64encode(ran.stdout).decode()}
+        rows = [(*head.split(), path) for head, path in (row.split("\t", 1) for row in ran.stdout.decode("utf-8", "replace").split("\0")[:-1])]
+        return 200, {"json": {"sha": number, "truncated": False, "tree": [{"path": path, "mode": mode, "type": of, "sha": oid} for mode, of, oid, path in rows]}}
 
     # --- What the person does on a page
 

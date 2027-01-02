@@ -820,7 +820,9 @@ class WhatIsLeft(Case):
         self.assertNotIn("instructions", "\n".join(self.steps(starts={"events": {"issues": ["opened"]}})["reach"]))
 
     def test_it_says_what_setup_cannot_do_yet(self):
-        self.assertIn("It does not yet take an agent that the product keeps, or one without a schedule", json.dumps(self.steps()["left"]))
+        self.assertIn("It does not yet take an agent without a schedule\"", json.dumps(self.steps()["left"]).replace("\\", ""))
+        self.setUp()
+        self.assertNotIn("does not yet take", json.dumps(self.steps(starts={"schedule": "40 12 * * *"})["left"]))  # the product keeps it
 
 
 class TheReadme(Case):
