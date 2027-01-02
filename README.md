@@ -269,8 +269,9 @@ Both logins last an hour, and are asked for again while the agent works. `login`
 | 4 | The store has no place for this key, or no such account: the product's set-up of the store was not applied |
 | 5 | There is a place, and nothing in it that a run can use: no version, or the newest is empty or switched off |
 | 6 | The account that is signed in lacks a right. The second line names it |
+| 7 | The store answered, and the program does not understand it. That is a fault of the program: the person is told to report it, and not to try again |
 
-An answer that it does not understand is a 1, never a 0. It puts no key in an argument, in the environment, in a message or in a file, and that holds for the programs it calls and their logs. It keeps itself out of core dumps. `scripts/agent` ends it after 400 seconds, or when it ends itself, with all that it has started, but for a program in a session of its own; so it starts none.
+An answer that it does not understand is a 7, never a 0, and nothing of it is in the message. It puts no key in an argument, in the environment, in a message or in a file, and that holds for the programs it calls and their logs. It keeps itself out of core dumps. `scripts/agent` ends it after 400 seconds, or when it ends itself, with all that it has started, but for a program in a session of its own; so it starts none.
 
 ## Making an agent
 
@@ -431,4 +432,4 @@ After 1 and 2 it says what to do next.
 python3 -m unittest discover -s tests
 ```
 
-They take up to an hour and a half, need no key, and use stand-ins for Google, GitHub and Zulip on the same machine. Those of the action need PyYAML and read `action.yml` as GitHub's runner does, as far as this action uses it. Those of the container need Docker and the internet: [what they do](scripts/run-container.md#tests). `-s tests/action`, `-s tests/create`, `-s tests/prepare` and `-s tests/setup` run without either. Those of `create` use the real `claude plugin validate` if `claude` is there, and also run the tests that it writes if `MARKETPLACE` names a checkout of `shokobo/agents`. One test compares the reader of `.agents/config.yml` with PyYAML and is skipped where that is missing.
+They take up to an hour and a half, need no key, and use stand-ins for Google, GitHub and Zulip on the same machine. Those of the action need PyYAML and read `action.yml` as GitHub's runner does, as far as this action uses it. Those of the container need Docker and the internet: [what they do](scripts/run-container.md#tests). `-s tests/action`, `-s tests/create`, `-s tests/prepare` and `-s tests/setup` run without either. Those of `create` use the real `claude plugin validate` if `claude` is there, and also run the tests that it writes if `MARKETPLACE` names a checkout of `shokobo/agents`. One test compares the reader of `.agents/config.yml` with PyYAML and is skipped where that is missing. `tests/setup/test_real_gcloud.py` runs each real `gcloud` on the PATH against a stand-in for Google, and is skipped where there is none.

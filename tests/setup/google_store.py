@@ -1,6 +1,6 @@
 """A stand-in for `gcloud` and Google's store of keys. It knows exactly the commands that the store's script
-may use, and refuses any other. What it prints is what gcloud 575 prints, as far as that can be seen without
-a login: the words for no login are gcloud's own, the rest is from its help and Google's pages."""
+may use, and refuses any other. What it prints is what gcloud 571 and 575 print: test_real_gcloud.py asks an
+installed one the same."""
 import base64
 import json
 import sys
@@ -85,7 +85,9 @@ if args[:3] == ["secrets", "versions", "access"]:
     assert args[4:] == ["--secret", name, "--project", project, "--format=get(payload.data)"], args
 elif args[:3] == ["secrets", "versions", "list"]:
     name = args[3]
-    assert [a for a in args[4:] if a != "--limit=1"] == ["--project", project, "--sort-by=~createTime", "--format=value(name.basename(),state,createTime)"], args
+    form = args[-1].removeprefix("--format=")
+    assert [a for a in args[4:-1] if a != "--limit=1"] == ["--project", project, "--sort-by=~createTime"], args
+    assert form in ("json(name,state,createTime)", "value(name.basename(),state,createTime)"), args
 elif args[:3] == ["secrets", "versions", "destroy"]:
     name = args[4].removeprefix("--secret=")
     assert args[4:] == ["--secret=" + name, "--project", project, "--quiet"] or args[4:] == ["--secret=" + name, "--project", project], args
@@ -105,7 +107,10 @@ if args[2] == "list":
     def made(n):
         at = versions[n - 1][2] if len(versions[n - 1]) > 2 else 1_700_000_000 + n
         return time.strftime("%%Y-%%m-%%dT%%H:%%M:%%S", time.gmtime(at)) + ".%%06dZ" %% (at %% 1 * 1e6)
-    tell("\n".join("\t".join((str(n), versions[n - 1][0].upper(), made(n))) for n in range(shown, 0, -1)[:1 if "--limit=1" in args else None]))
+    rows = [(n, versions[n - 1][0], made(n)) for n in range(shown, 0, -1)][:1 if "--limit=1" in args else None]
+    if form.startswith("value"):  # the command's own table has createTime.date() and an enum, and gcloud applies both here too
+        tell("\n".join("\t".join((str(n), state, at.partition(".")[0])) for n, state, at in rows))
+    tell(json.dumps([{"createTime": at, "name": "projects/123/secrets/" + name + "/versions/" + str(n), "state": state.upper()} for n, state, at in rows], indent=2))
 if args[2] == "destroy":
     if versions[int(args[3]) - 1][0] == "destroyed":
         end("FAILED_PRECONDITION: the version is destroyed")
@@ -117,6 +122,8 @@ if args[2] == "access":
     state, data = versions[int(n) - 1][:2]
     if state != "enabled":
         end("FAILED_PRECONDITION: the version is " + state)
+    if not data:
+        end("gcloud crashed (TypeError): not expecting type '<class 'NoneType'>'")
     tell(data)
 g["late"] = g["late_after_add"]
 versions.append(["enabled", base64.urlsafe_b64encode(sent.encode("latin-1")).decode(), time.time()])

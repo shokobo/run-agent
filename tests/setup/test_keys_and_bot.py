@@ -193,7 +193,7 @@ class TheOtherKeys(Whole):
         good = self.google.state()
         for versions, says in (([], f"nothing is stored yet as {CLAUDE}"), ([["disabled", ""]], f"the newest version of {CLAUDE}, 1, is disabled"),
                                ([["enabled", "eA=="], ["destroyed", ""]], f"the newest version of {CLAUDE}, 2, is destroyed"),
-                               ([["enabled", ""]], f"the newest version of {CLAUDE}, 1, is empty"), ([["enabled", "IAo="]], "is empty")):
+                               ([["enabled", "IAo="]], f"the newest version of {CLAUDE}, 1, is empty")):
             with self.subTest(says=says):
                 self.google.write(good | {"secrets": good["secrets"] | {CLAUDE: versions}})
                 ran = self.site.setup(enter=0)
@@ -370,6 +370,36 @@ class TheStoresScript(Whole):
         for args in (("place",), ("read", "agent-helper-new"), ("add", "agent-helper-new")):
             self.assertEqual(self.call(*args, key=key), (3, b""))
         self.assertEqual(self.call("line", "agent-helper-new")[0], 0)
+        self.google.set(account="person@example.com", says={"versions list": "odd"})
+        for args in (("versions", "agent-helper-new"), ("read", "agent-helper-new"), ("destroy", "agent-helper-new", "1")):
+            self.assertEqual(self.call(*args), (7, b""))
+
+    def test_each_form_that_an_answer_may_not_have(self):
+        name = "agent-helper-new"
+        self.google.put(name, b"a key")
+        row = {"name": f"projects/1/secrets/{name}/versions/1", "state": "ENABLED", "createTime": "2026-01-31T12:00:00Z"}
+        self.google.set(says={"versions list": json.dumps([row])})
+        self.assertEqual(self.call("versions", name), (0, b"1 enabled 2026-01-31T12:00:00Z\n"))
+        bad = [row | change for change in ({"createTime": "2026-01-31T12:00:00"}, {"createTime": None}, {"state": "enabled"}, {"state": None}, {"state": []},
+                                           {"name": "projects/1/secrets/agent-helper-other/versions/1"}, {"name": f"{row['name']}0/x"}, {"name": 1})]
+        for form, args, answers in (("versions list", ("versions", name), ("", "odd", "null", "{}", '""', "1", '["odd"]', "[null]", "[{}]", *(json.dumps([one]) for one in bad), json.dumps([row, bad[0]]))),
+                                    ("versions access", ("read", name), ("odd!", "a")),
+                                    ("iam service-accounts", ("place",), ("", "odd", "agent-helper@example-agents.iam.gserviceaccount.com\todd")),
+                                    ("config list", ("place",), ("", "odd", "[1]", '{"core": 1}', '{"auth": 1}'))):
+            for answer in answers:
+                with self.subTest(form=form, answer=answer):
+                    self.google.set(says={form: answer})
+                    self.assertEqual(self.call(*args), (7, b""))
+
+    def test_the_versions_are_printed_with_their_whole_time(self):
+        for n, state in enumerate(("enabled", "destroyed", "disabled", "enabled")):
+            self.google.put("agent-helper-new", b"key %d" % n, state=state, ago=1000 - n)
+        code, said = self.call("versions", "agent-helper-new")
+        rows = [row.split(" ") for row in said.decode().splitlines()]
+        self.assertEqual((code, [row[:2] for row in rows]), (0, [["4", "enabled"], ["3", "disabled"], ["2", "destroyed"], ["1", "enabled"]]))
+        for row in rows:
+            self.assertRegex(row[2], r"^[0-9-]{10}T[0-9:]{8}\.[0-9]{6}Z$")
+        self.assertEqual([self.call("read", "agent-helper-new"), self.call("read", "agent-helper-new", "1")], [(0, b"key 3"), (0, b"key 0")])
 
     def test_nothing_is_stored_without_a_whole_key(self):
         for key in (b"", b" \n", b"x" * 70_000):
@@ -404,6 +434,27 @@ class NoAnswerIsNeverRight(Whole):
                 ran = self.check(f"NOT READ  {line}", "gcloud gave no usable answer")
                 # Without the time at which each key was made nobody knows whether the last run counts.
                 self.assertEqual(ran.text.count("\nNOT READ "), 2 if "list" in form else 1)
+
+    def test_an_answer_that_is_not_understood_is_a_fault_to_report_and_never_shown(self):
+        """gcloud did not fail, so the same command would end the same way."""
+        self.finished()
+        for form, line in ((f"list {CLAUDE}", f"the key {CLAUDE}"), (f"--secret {CLAUDE}", f"the key {CLAUDE}"), (f"list {APP}", f"the key {APP}"),
+                           ("iam service-accounts", "the accounts that helper"), ("config list", "the accounts that helper")):
+            with self.subTest(form=form):
+                self.google.set(says={form: "odd-words!"})
+                ran = self.check(f"NOT READ  {line}", "gcloud gave an answer that this command does not understand",
+                                 "Next: This is a fault of this command, and nothing that you can correct. Running it again ends the same way. Report it ")
+                for words in ("odd-words", "in a few minutes", "run the same command again"):
+                    self.assertNotIn(words, ran.text)
+
+    def test_nothing_is_stored_after_an_answer_that_is_not_understood(self):
+        self.finished()
+        self.google.empty(APP)
+        for form in (f"list {APP}", "config list"):
+            self.google.set(says={form: "odd"})
+            self.google.calls()
+            self.not_ready(self.site.setup(enter=0), "This is a fault of this command")
+            self.assertEqual(adds(self.google.calls()), [])
 
     def test_a_key_that_could_not_be_read_is_not_written_over(self):
         self.finished()
