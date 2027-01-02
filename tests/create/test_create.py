@@ -151,11 +151,11 @@ class EveryKind(unittest.TestCase):
     def start(self, read, github):
         (step,) = read["jobs"]["start"].pop("steps")
         self.assertEqual(read, {
-            "name": "Start agent: helper", "on": {"issues": {"types": ["opened"]}}, "permissions": {"actions": "write"},
+            "name": "Start: helper", "on": {"issues": {"types": ["opened"]}}, "permissions": {"actions": "write"},
             "jobs": {"start": {"if": "contains(fromJSON(vars.AGENTS_ON || '[]'), 'helper')" + (" && github.actor != 'example-helper[bot]'" if github else ""),
                                "runs-on": "ubuntu-latest", "timeout-minutes": "5"}}})
-        self.assertEqual(step, {"run": "gh workflow run agent-helper.yml --repo \"$GITHUB_REPOSITORY\" --ref main --raw-field \"task=$TASK\"",
-                                "env": {"GH_TOKEN": "${{ github.token }}", "TASK": "On GitHub: ${{ github.event_name }} ${{ github.event.action }} ${{ github.event.issue.number }}"}})
+        self.assertEqual(step, {"run": "gh workflow run agent-helper.yml --ref main -f task=\"On GitHub, issue $ISSUE\"",
+                                "env": {"GH_TOKEN": "${{ github.token }}", "GH_REPO": "${{ github.repository }}", "ISSUE": "${{ github.event.issue.number }}"}})
 
     def test_every_kind(self):
         ways = [kinds for n in (1, 2, 3) for kinds in itertools.combinations(self.STARTS, n)]
@@ -209,22 +209,21 @@ class TheFiles(Case):
 
     @unittest.skipUnless(yaml, "needs PyYAML")
     def test_an_event_starts_the_other_workflow_on_main_with_githubs_own_words_alone(self):
-        every = {name: list(event.kinds[:1]) if event.kinds else ["main"] if name == "push" else ["Build: all"] for name, event in known.EVENTS.items()}
+        every = {name: list(event.kinds[:1]) if event.kinds else ["Build: all"] for name, event in known.EVENTS.items()}
         self.written(self.desk.run(given(starts={"events": every})))
         text = (self.desk.product / START_FILE).read_text()
         self.assertEqual({e.strip() for m in re.findall(r"\$\{\{(.*?)\}\}", text) for e in m.split("||")},
-                         {"github.token", "github.event_name", "github.event.action", *(event.number for event in known.EVENTS.values())})
-        for number in (event.number for event in known.EVENTS.values()):
-            self.assertRegex(number, r"^github\.(sha|event\.\w+\.(id|number))$")
+                         {"github.token", "github.repository", *(n for event in known.EVENTS.values() for n in event.numbers.values())})
+        for number in (n for event in known.EVENTS.values() for n in event.numbers.values()):
+            self.assertRegex(number, r"^github\.event\.\w+\.(id|number)$")
         read = yaml.load(text, yaml.BaseLoader)
-        self.assertEqual(read["on"]["push"], {"branches": ["main"]})
-        self.assertEqual(read["on"]["workflow_run"], {"workflows": ["Build: all"]})
+        self.assertEqual(read["on"]["workflow_run"], {"workflows": ["Build: all"], "types": ["completed"]})
         # The step itself, with what others could have written in the task, if anything of theirs came into it.
         self.desk.program("gh", '#!/bin/sh\nprintf "%s\\n" "$@" > "$OUT"\n')
         out = self.desk.folder / "out"
         subprocess.run(["bash", "-e", "-c", read["jobs"]["start"]["steps"][0]["run"]], check=True,
-                       env={**self.desk.env, "OUT": str(out), "GITHUB_REPOSITORY": "example/product", "TASK": "On GitHub: issues opened 12 $(touch /x) \"; x"})
-        self.assertEqual(out.read_text().splitlines(), ["workflow", "run", "agent-helper.yml", "--repo", "example/product", "--ref", "main", "--raw-field", "task=On GitHub: issues opened 12 $(touch /x) \"; x"])
+                       env={**self.desk.env, "OUT": str(out), "ISSUE": "12", "COMMENT": "5 $(touch /x) \"; x"})
+        self.assertEqual(out.read_text().splitlines(), ["workflow", "run", "agent-helper.yml", "--ref", "main", "-f", "task=On GitHub, issue 12, comment 5 $(touch /x) \"; x, pull request , discussion , run "])
 
     def test_it_runs_where_the_products_other_agents_run(self):
         other = "jobs:\n  a:\n    runs-on: {} # theirs\n"
@@ -304,7 +303,7 @@ class TheAnswers(Case):
             ("starts", {"schedule": "0 1 * XYZ *"}, "the month"), ("starts", {"schedule": "*/4 * * * *"}, "every 5 minutes"), ("starts", {"schedule": "59,2 * * * *"}, "every 5 minutes"),
             ("starts", {"schedule": "0 5-1 * * *"}, "ends before it begins"), ("starts", {"schedule": "@daily"}, "neither a time"), ("starts", {"schedule": "*/0 1 * * *"}, "not in the form"),
             ("starts", event(), "events must be"), ("starts", event(pull_request=["opened"]), "own copy of the workflow would run"), ("starts", event(fork=["x"]), "Possible: issue_comment"),
-            ("starts", event(issues=["open"]), 'issues has no type "open"'), ("starts", event(issues=[]), "must be a list of different types"), ("starts", event(push=["dev"]), 'only be ["main"]'),
+            ("starts", event(issues=["open"]), 'issues has no type "open"'), ("starts", event(issues=[]), "must be a list of different types"), ("starts", event(push=["main"]), "own copy of the workflow would run"),
             ("starts", event(workflow_run=["Agent: helper"]), "start itself for ever"), ("starts", event(workflow_run=["Build*"]), "not a pattern"),
             ("definition", "private", "public or product"), ("github", ["issues"], "must be such as"), ("github", {"issue": "write"}, 'no right "issue"'), ("github", {"issues": "admin"}, "issues must be read or write"),
             ("github", {"workflows": "read"}, "workflows must be write"), ("google", "no", "true or false"), ("zulip", {"channels": {"owner": "a"}}, "must be such as"),

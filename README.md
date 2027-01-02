@@ -305,7 +305,7 @@ The first five are the plugin: `plugins/NAME/` of the marketplace, or `.agents/N
 
 - **A tool that no answer asked for is not there.** `Bash` comes with a right on GitHub, an account at Google or another key; `Write` and `Edit` with `contents: write`; the tools that read Zulip only if it reads there. Another one, such as `WebSearch`, you add to `tools:` in `agents/NAME.md` before you propose it.
 - **The workflows run** where the product's other agents do, or on `ubuntu-latest` if there is none, and for 25 minutes at most. [Change both times together](#running-an-agent).
-- **An event never reaches the agent's keys.** `start-NAME.yml` holds no key, and can do one thing: start workflows of this repository. It runs only once `AGENTS_ON` names the agent. The task that it gives holds what GitHub itself says, such as `On GitHub: issues opened 12`, and nothing that others wrote. What the agent itself does never starts it again, but two agents that answer each other could go on for ever: prevent that in their instructions.
+- **An event never reaches the agent's keys.** `start-NAME.yml` holds no key, and can do one thing: start workflows of this repository. It runs only once `AGENTS_ON` names the agent. The task that it gives holds what GitHub itself says, such as `On GitHub, issue 12`, and nothing that others wrote. An agent with a right to write on GitHub is not started by what it does itself. But two agents that answer each other could go on for ever: prevent that in their instructions.
 - **Everything that asks it is served,** one run after the other. At most 100 wait ([`queue: max`](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)); GitHub drops what comes after that.
 - **Without a schedule, a run without a task is only a test.** So its default task asks the agent to change nothing.
 
@@ -342,11 +342,10 @@ With `--answers FILE`, or `-` for the standard input, no question is asked. Each
 | Event | Its list holds | The task names |
 |---|---|---|
 | `issues`, `pull_request_target`, `discussion` | [Types](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows), such as `opened` | Its number |
-| `issue_comment` | Types, such as `created` | The comment's id. A comment on a pull request is one too |
-| `workflow_run` | Names of workflows | The run's id, when it was requested, has begun and has ended |
-| `push` | Only `main` | The commit |
+| `issue_comment` | Types, such as `created` | The number of the issue and the comment's id. A comment on a pull request is one too |
+| `workflow_run` | Names of workflows | The run's id, once it has ended, however that was |
 
-Any other event is refused. With `pull_request`, for one, GitHub runs the copy of the workflow that the pull request brings, so whoever opened it could write what is started.
+Any other event is refused. For what reaches `main`, name the workflow that runs then. With `pull_request`, for one, GitHub runs the copy of the workflow that the pull request brings, so whoever opened it could write what is started.
 
 **For a program:** with `--json`, the standard output holds one JSON object, and all else goes to the error output: `agent`, the `answers` as they were used, the `files` in each checkout, the name of the `workflow`, the `accounts` and `keys` that the store has to have, its `tools`, what it could do with them (`reach`), and what is `left`. So a product can add what only it has, such as its list of keys. The questions are asked as before.
 

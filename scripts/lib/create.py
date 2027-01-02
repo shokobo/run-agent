@@ -422,7 +422,7 @@ def typed_starts():
         found["asked"] = True
     if {"event", "events"} & set(kinds):
         say("Which events? One in a line, and an empty line at the end. Such as:", "  issues opened", "  pull_request_target opened ready_for_review",
-            "  issue_comment created", "  discussion created", "  push main", "  workflow_run NAME OF THE WORKFLOW    when it has started and ended")
+            "  issue_comment created", "  discussion created", "  workflow_run NAME OF THE WORKFLOW    when a run of it has ended")
         found["events"] = {}
         while line := ask("Event:"):
             name, _, rest = line.partition(" ")

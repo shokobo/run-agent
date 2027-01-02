@@ -46,25 +46,27 @@ FAR = {
 class Event(NamedTuple):
     """Something that happens on GitHub. Only such whose workflow is always main's own copy: in that of a
     pull request, `pull_request` for one, whoever opened it could write what is started."""
-    kinds: tuple | None  # GitHub's activity types; None: `field` holds something else
-    number: str  # the expression for what GitHub itself calls it. Never a title, a text or a branch's name
-    field: str = "types"
+    kinds: tuple | None  # GitHub's activity types. None: it is the end of a run of the workflows that are named
+    numbers: dict  # word for the task -> the expression with GitHub's own number. Never a title, a text or a branch's name
+
+    @property
+    def field(self):
+        return "types" if self.kinds else "workflows"
 
 
 # https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows
 EVENTS = {
-    "issue_comment": Event(("created", "edited", "deleted"), "github.event.comment.id"),
+    "issue_comment": Event(("created", "edited", "deleted"), {"issue": "github.event.issue.number", "comment": "github.event.comment.id"}),
     "issues": Event(("opened", "edited", "deleted", "transferred", "pinned", "unpinned", "closed", "reopened", "assigned", "unassigned", "labeled",
-                     "unlabeled", "locked", "unlocked", "milestoned", "demilestoned", "typed", "untyped"), "github.event.issue.number"),
+                     "unlabeled", "locked", "unlocked", "milestoned", "demilestoned", "typed", "untyped"), {"issue": "github.event.issue.number"}),
     "pull_request_target": Event(("opened", "reopened", "ready_for_review", "synchronize", "closed", "labeled", "unlabeled", "edited", "assigned", "unassigned",
                                   "converted_to_draft", "locked", "unlocked", "milestoned", "demilestoned", "review_requested", "review_request_removed",
-                                  "auto_merge_enabled", "auto_merge_disabled", "enqueued", "dequeued"), "github.event.pull_request.number"),
+                                  "auto_merge_enabled", "auto_merge_disabled", "enqueued", "dequeued"), {"pull request": "github.event.pull_request.number"}),
     "discussion": Event(("created", "edited", "deleted", "transferred", "pinned", "unpinned", "labeled", "unlabeled", "locked", "unlocked",
-                         "category_changed", "answered", "unanswered"), "github.event.discussion.number"),
-    "workflow_run": Event(None, "github.event.workflow_run.id", "workflows"),
-    "push": Event(None, "github.sha", "branches"),  # last: every other event has a github.sha too
+                         "category_changed", "answered", "unanswered"), {"discussion": "github.event.discussion.number"}),
+    "workflow_run": Event(None, {"run": "github.event.workflow_run.id"}),
 }
-BRANCHS_OWN = ("pull_request", "pull_request_review", "pull_request_review_comment", "create", "deployment", "deployment_status", "release", "merge_group")
+BRANCHS_OWN = ("push", "pull_request", "pull_request_review", "pull_request_review_comment", "create", "deployment", "deployment_status", "release", "merge_group")
 
 
 class Wrong(Exception):
@@ -163,14 +165,12 @@ def events(value, agent):
             raise Wrong(f"{name} must be a list of different {event.field}")
         if event.kinds and (other := [w for w in which if w not in event.kinds]):
             raise Wrong(f"{name} has no type {shown(other[0])}. Possible: {', '.join(event.kinds)}")
-        if name == "push" and which != ["main"]:
-            raise Wrong('push can only be ["main"]: with any other branch, that branch\'s own copy of the workflow would run')
         if name == "workflow_run":
             for workflow in which:
                 one_line(workflow, 200)
                 if re.search(r"[*?+!\[\]\\]", workflow):
                     raise Wrong(f"{shown(workflow)} must be the name of one workflow, not a pattern")
-                if workflow.lower() in (f"agent: {agent}", f"start agent: {agent}"):
+                if workflow.lower() in (f"agent: {agent}", f"start: {agent}"):
                     raise Wrong(f"{shown(workflow)} is this agent's own workflow, so it would start itself for ever")
     return {name: list(value[name]) for name in EVENTS if name in value}
 
