@@ -613,9 +613,8 @@ def left(files, answers):
 
 def cannot_set_up(answers):
     """What `agent setup` refuses today. README.md, "Setting an agent up", says the same."""
-    return [*(["an agent that the product keeps"] if answers["definition"] == "product" else []),
-            *(["one that an event starts"] if "events" in answers["starts"] else []),
-            *(["one without a schedule"] if "schedule" not in answers["starts"] else [])]
+    return [*(["an agent that an event starts"] if "events" in answers["starts"] else []),
+            *(["an agent without a schedule"] if "schedule" not in answers["starts"] else [])]
 
 
 def result_keys(agent, answers):

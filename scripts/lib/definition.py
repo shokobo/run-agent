@@ -20,11 +20,15 @@ def is_agent(name):
 def read_plugin(place, agent, folder, marketplace_key):
     """Writes the agent's plugin into `folder`, which is new, and gives its definition."""
     place.write_plugin(agent, folder)
-    try:
-        data = (folder / FILE).read_bytes()
-    except OSError:
-        raise Stop(NO_PLUGIN, f"the plugin {agent} has no {FILE}") from None
-    return read(data, agent, marketplace_key)
+    return read_place(place, agent, marketplace_key)
+
+
+def read_place(place, agent, marketplace_key):
+    """The definition in the agent's plugin, which has to be one that a run can get. It writes nothing."""
+    files = place.plugin(agent)
+    if FILE not in files:
+        raise Stop(NO_PLUGIN, f"the plugin {agent} has no {FILE}")
+    return read(place.content(files[FILE]), agent, marketplace_key)
 
 
 class Definition(NamedTuple):

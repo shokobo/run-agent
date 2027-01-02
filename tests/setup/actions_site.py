@@ -124,7 +124,7 @@ class Actions:
             return found([{"name": n, "path": f".github/workflows/{n}", "sha": number(text), "type": "file", "size": len(text)} for n, text in files.items()]) if files else (404, None)
         if m := re.fullmatch("git/blobs/([0-9a-f]{40})", path):
             text = next((text for text in files.values() if number(text) == m[1]), None)
-            return found({"sha": m[1], "encoding": "base64", "content": base64.encodebytes(text.encode()).decode()}) if text else (404, None)
+            return found({"sha": m[1], "encoding": "base64", "content": base64.encodebytes(text.encode()).decode()}) if text else None
         if path == f"actions/workflows/{name}":
             return found({"id": 1, "name": "Agent: helper", "state": self.state}) if self.text("main") else (404, None)
         if path == f"actions/workflows/{name}/runs":

@@ -7,7 +7,8 @@ What must hold, however the command is stopped:
   person started by hand right then. Two such runs, or one at another time, are nobody's.
 - No run is started while another of the same workflow is going.
 - A run shows how the agent does now only if it began with the workflow file that main has now, with the
-  .agents/config.yml that this command read, which names the store, and used the newest version of each key. Which ones it used, the run says itself: the store can give out the
+  .agents/config.yml that this command read, which names the store, with the plugin that it read if the
+  product keeps it, and used the newest version of each key. Which ones it used, the run says itself: the store can give out the
   one before for some time. It passed only if it is green and its answer is there."""
 import base64
 import calendar
@@ -50,7 +51,7 @@ NEXT = {
     "no key": "What the run says names the login or the key. If a line of the list above is about it and is not \"ok\", correct that first. If all of them are \"ok\", "
               "the store does not let the workflow in: the product's own set-up of the store has to let {file} on main sign in as {agent}, and read its keys. "
               "If a key was stored only some hours ago, the store may not give it out yet: then a second try is enough. " + SAME,
-    "no plugin": "Correct what the run names: it is in .agents/config.yml or {file} on main of {product}, or in the agent's plugin, which is in the marketplace or in .agents/{agent}/ of {product}, and never in both. " + SAME,
+    "no plugin": "Correct what the run names: it is in .agents/config.yml or {file} on main of {product}, or in the agent's plugin, which is in the marketplace or in .agents/{name}/ of {product}, and never in both. " + SAME,
     "usage limit": "Anthropic refused to go on. Wait until the limit of the Claude plan is over, which https://claude.ai/settings/usage shows, or pay the balance. " + SAME,
     "time limit": "The agent was still at work when its time was over. Give it more in {file} on main: `time-limit` under `with:`, and the job's `timeout-minutes` at least 5 more. " + SAME,
     "crash": "Open the run: the end of its log says what failed. If that is the runner, or Docker on it, correct it there. If it names nothing that you can correct, a second try may be enough. " + SAME,
@@ -154,10 +155,11 @@ def conditions(text):
 
 class Runs:
     """`stored` says when the agent's keys were made, `folder` is where the number of the test run is kept.
-    `commit` is the one of main at which the command read the product's file."""
+    `commit` is the one of main at which the command read the product's file, and `kept` the product at that
+    commit if the agent's plugin is there."""
 
-    def __init__(self, product, agent, me, stored, folder, commit):
-        self.product, self.agent, self.me, self.stored, self.folder, self.commit = product, agent, me, stored, folder, commit
+    def __init__(self, product, agent, me, stored, folder, commit, kept=None):
+        self.product, self.agent, self.me, self.stored, self.folder, self.commit, self.kept_at = product, agent, me, stored, folder, commit, kept
         self.name = f"agent-{agent}.yml"
         self.path = f"{FOLDER}/{self.name}"
         self.page = f"https://github.com/{product.name}/actions/workflows/{self.name}"
@@ -168,7 +170,7 @@ class Runs:
         self.used, self.keys = {}, {}  # key -> the version of it that this run was given, and the newest one
 
     def words(self, text):
-        return text.replace("{file}", self.path).replace("{product}", self.product.name).replace("{agent}", f"agent-{self.agent}")
+        return text.replace("{file}", self.path).replace("{product}", self.product.name).replace("{agent}", f"agent-{self.agent}").replace("{name}", self.agent)
 
     def link(self, run):
         return f"https://github.com/{self.product.name}/actions/runs/{run if type(run) is int else run.id}"
@@ -373,6 +375,8 @@ class Runs:
                 if e.status != 404:
                     raise
             return why
+        if self.kept_at and not self.kept_at.same_at(run.commit, self.agent):
+            return f"it did not have the {self.kept_at.holder}{self.agent}/ that this command read"
         return ""
 
     def notes(self, run, level):
