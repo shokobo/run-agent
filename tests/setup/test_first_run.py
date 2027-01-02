@@ -1123,7 +1123,8 @@ class TheReplacedKeys(Ready):
     def test_nothing_if_one_cannot_be_read(self):
         for change, says in ((lambda: self.versions(b"old", ("disabled", b"x"), self.KEY), f"version 2 of {APP} is disabled, so it cannot be compared"),
                              (lambda: self.google.set(fails={f"access 2 --secret {APP}": "INTERNAL"}), "gcloud gave no usable answer"),
-                             (lambda: self.google.set(fails={f"access 2 --secret {APP}": "PERMISSION_DENIED"}), "Google refuses it")):
+                             (lambda: self.google.set(fails={f"access 2 --secret {APP}": "PERMISSION_DENIED"}), "Google refuses it"),
+                             (lambda: self.google.set(says={f"access 2 --secret {APP}": "!"}), "This is a fault of this command")):
             with self.subTest(says=says):
                 self.untested()
                 self.versions(b"old", b"older", self.KEY)

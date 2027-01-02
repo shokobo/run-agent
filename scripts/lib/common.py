@@ -12,9 +12,9 @@ import urllib.request
 
 NO_KEY, NO_PLUGIN = "no key", "no plugin"
 # How a store's script ends for a person, when it is neither done (0) nor could not say (1): they have to
-# sign in; the store was never set up for this; it was, and what is there cannot be used; or the account that
-# they signed in with lacks a right.
-SIGN_IN, NO_PLACE, UNUSABLE, NO_RIGHT = 3, 4, 5, 6
+# sign in; the store was never set up for this; it was, and what is there cannot be used; the account that
+# they signed in with lacks a right; or the script does not understand what the store answered.
+SIGN_IN, NO_PLACE, UNUSABLE, NO_RIGHT, NOT_UNDERSTOOD = 3, 4, 5, 6, 7
 CALL_LIMIT, CALL_MOST = 30, 20_000_000  # seconds and bytes: what one answer of an API may take
 LIFETIME = 3600  # seconds: how long GitHub's logins last, and Google's are asked to
 # An agent's or a key's name. It becomes part of paths, accounts and addresses, so nothing else passes.

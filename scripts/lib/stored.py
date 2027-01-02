@@ -9,7 +9,7 @@ import subprocess
 from typing import NamedTuple
 
 import programs
-from common import NO_PLACE, NO_PLUGIN, NO_RIGHT, SIGN_IN, UNUSABLE, Refused, Stop, moment, whole
+from common import NO_PLACE, NO_PLUGIN, NO_RIGHT, NOT_UNDERSTOOD, SIGN_IN, UNUSABLE, Refused, Stop, moment, whole
 from identities import KINDS
 from keys import STORES
 from look import Check
@@ -19,6 +19,8 @@ AGAIN = "Then run the same command again."
 LIMIT = 400  # seconds for one call of the store's script, which may ask the store three times
 SIGN_IN_WAIT = 15 * 60  # seconds for a person's sign-in
 SET_UP = f"Apply the product's own set-up of the store first: it makes the agent's accounts, and a place for each key. {AGAIN}"
+FAULT = ("This is a fault of this command, and nothing that you can correct. Running it again ends the same way. "
+         "Report it to the people who keep shokobo/run-agent, with what this command printed.")
 # Where a person gets a new one. Of any other key, the agent's plugin says it.
 MADE = {
     "claude": "To make a new one, run: claude setup-token. It ends by printing the token.",
@@ -32,11 +34,11 @@ class Told(Refused):
 
     def __init__(self, text, code, then=""):
         super().__init__(text)
-        self.code, self.then = code, then
+        self.code, self.then = code, then or (FAULT if code == NOT_UNDERSTOOD else "")
 
     def not_read(self, says):
         """The Check for what could not be asked because of this."""
-        then = f"{self.then} {AGAIN}" if self.then else "" if self.code == SIGN_IN else "Run the same command again in a few minutes. What is done stays done."
+        then = self.then if self.code == NOT_UNDERSTOOD else f"{self.then} {AGAIN}" if self.then else "" if self.code == SIGN_IN else "Run the same command again in a few minutes. What is done stays done."
         return Check(says, (str(self),), None, then, asked=False, sign_in=self.code == SIGN_IN, refused=self.code == NO_RIGHT)
 
 
@@ -223,12 +225,12 @@ class Stored:
                 if not re.fullmatch("[1-9][0-9]{0,17}", number) or state not in ("enabled", "disabled", "destroyed"):
                     raise ValueError
                 found.append(Version(int(number), state, moment(made, what)))
-        except (ValueError, Told) as e:
-            if isinstance(e, Told):
-                raise
-            raise Refused(f"{what}: no usable answer") from None
+        except Told:
+            raise
+        except (ValueError, Refused):
+            raise Told(f"{what}: the store's script gave an answer that this command does not understand", NOT_UNDERSTOOD) from None
         if [v.number for v in found] != sorted({v.number for v in found}, reverse=True) or [v.made for v in found] != sorted((v.made for v in found), reverse=True):
-            raise Refused(f"{what}: their order is not clear")
+            raise Told(f"{what}: their order is not clear", NOT_UNDERSTOOD)
         return found
 
     def newest(self):
@@ -289,7 +291,8 @@ class Stored:
         except (Refused, OSError) as e:
             text = str(e) if isinstance(e, Refused) else f"{key_file} cannot be read: {e.strerror}"
             then = [part for part in (getattr(e, "then", ""), self.line(number) if number else "") if part]
-            self.not_destroyed = Told(f"{f'version {number} was not destroyed: ' if number else 'nothing was destroyed: '}{text}", UNUSABLE, " ".join(then))
+            self.not_destroyed = Told(f"{f'version {number} was not destroyed: ' if number else 'nothing was destroyed: '}{text}",
+                                      NOT_UNDERSTOOD if getattr(e, "code", 0) == NOT_UNDERSTOOD else UNUSABLE, " ".join(then))
             say(f"{str(self.not_destroyed)[:1].upper()}{str(self.not_destroyed)[1:]}.")
 
 
