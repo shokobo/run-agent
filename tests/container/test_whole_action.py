@@ -143,7 +143,7 @@ class Whole(ActionCase):
         w.answer = watched
         task = """
             echo words >/run/agent/files/post.txt; ls /run/agent/keys /run/agent/plugins/2/after | tr '\\n' ' '
-            grep -rl marked-posts /run/agent /tmp /home/node /checkout 2>/dev/null; env | grep -c marked-posts || true"""
+            grep -rl --exclude=task marked-posts /run/agent /tmp /home/node /checkout 2>/dev/null; env | grep -c marked-posts || true"""
         job = self.go(task)
         self.assertEqual(job.outputs, {"state": "answered", "reason": ""}, self.said)
         self.assertEqual(seen, [[]], "its key is read once, after the container is gone")
