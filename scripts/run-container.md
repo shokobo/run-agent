@@ -62,7 +62,7 @@ flowchart LR
 
 ## Out
 
-`answer.md` in the folder `--out`: the session's last message. Or `reason`: one of these on the first line, the detail below. After "unsaved work" there are both.
+`answer.md` in the folder `--out`: the session's last message. Or `reason`: one of these on the first line, the detail below. After "unsaved work" there are both. With `--files`, [the files that the agent hands over](#the-files-that-it-hands-over) are in that folder, only beside an answer with exit code 0.
 
 | Exit | Reason | When |
 |---|---|---|
@@ -85,7 +85,7 @@ flowchart LR
 
 ## The look for unsaved work
 
-All that the agent wrote is gone with its container. So `start-agent` waits for Claude Code to end. If its exit code is 0, `start-agent` ends whatever the agent has left running and starts `find-unsaved`, in the container, as the agent's user and behind the same walls.
+All that the agent wrote is gone with its container, but for its answer and [the files that it hands over](#the-files-that-it-hands-over). So `start-agent` waits for Claude Code to end. If its exit code is 0, `start-agent` ends whatever the agent has left running and starts `find-unsaved`, in the container, as the agent's user and behind the same walls.
 
 - **Where:** every folder that the agent can write to, at any depth. Links are not followed.
 - **What a clone is:** a folder with files whose `.git` has what git needs to call it a repository (a `HEAD` with a branch or commit, `objects` and `refs`), or a worktree of a repository. An empty `.git`, a marker file, a bare repository and pieces of a repository are none, and say nothing.
