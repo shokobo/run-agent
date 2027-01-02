@@ -118,7 +118,7 @@ class EveryKind(unittest.TestCase):
 
             self.workflow(yaml.load(new[f"product/{AGENT_FILE}"], yaml.BaseLoader), kinds)
             if "events" in kinds:
-                self.start(yaml.load(new[f"product/{START_FILE}"], yaml.BaseLoader), github)
+                self.start(yaml.load(new[f"product/{START_FILE}"], yaml.BaseLoader))
             return True
         finally:
             desk.close()
@@ -148,11 +148,11 @@ class EveryKind(unittest.TestCase):
         self.assertRegex(task, r"^\$\{\{ inputs\.task \|\| '[\w ]+' \}\}$")
         self.assertEqual("nothing" in task, not scheduled)  # the test of one without a regular run must do no harm
 
-    def start(self, read, github):
+    def start(self, read):
         (step,) = read["jobs"]["start"].pop("steps")
         self.assertEqual(read, {
             "name": "Start: helper", "on": {"issues": {"types": ["opened"]}}, "permissions": {"actions": "write"},
-            "jobs": {"start": {"if": "contains(fromJSON(vars.AGENTS_ON || '[]'), 'helper')" + (" && github.actor != 'example-helper[bot]'" if github else ""),
+            "jobs": {"start": {"if": "contains(fromJSON(vars.AGENTS_ON || '[]'), 'helper') && github.actor != 'example-helper[bot]'",
                                "runs-on": "ubuntu-latest", "timeout-minutes": "5"}}})
         self.assertEqual(step, {"run": "gh workflow run agent-helper.yml --ref main -f task=\"On GitHub, issue $ISSUE\"",
                                 "env": {"GH_TOKEN": "${{ github.token }}", "GH_REPO": "${{ github.repository }}", "ISSUE": "${{ github.event.issue.number }}"}})

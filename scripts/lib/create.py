@@ -284,7 +284,7 @@ def read_back(files, answers, new, changed):
         if (wants.identities, wants.secrets, config.values) != (pieces.identities(answers), pieces.secrets(answers), pieces.channel_values(answers)):
             raise Refused("a run would read something else than the answers say")
         line = runs.condition(agent) if "schedule" in answers["starts"] else None
-        jobs = [(files.workflow, [line])] + ([(files.start, [pieces.start_condition(agent, answers, config.product)])] if "events" in answers["starts"] else [])
+        jobs = [(files.workflow, [line])] + ([(files.start, [pieces.start_condition(agent, config.product)])] if "events" in answers["starts"] else [])
         for path, conditions in jobs:
             if runs.conditions(new[PRODUCT, path]) != conditions:
                 raise Refused(f"{path} does not have the condition that it must have")

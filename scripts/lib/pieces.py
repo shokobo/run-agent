@@ -167,10 +167,9 @@ def workflow(agent, answers, commit, runs_on):
     return "\n".join([*lines, f"          task: ${{{{ inputs.task || '{default}' }}}}"]) + "\n"
 
 
-def start_condition(agent, answers, product):
+def start_condition(agent, product):
     """Off until the list names the agent. What the agent does itself starts it never, or it could go on for ever."""
-    own = f" && github.actor != '{product}-{agent}[bot]'" if "write" in answers["github"].values() else ""
-    return f"if: contains(fromJSON(vars.{runs.SWITCH} || '[]'), '{agent}'){own}"
+    return f"if: contains(fromJSON(vars.{runs.SWITCH} || '[]'), '{agent}') && github.actor != '{product}-{agent}[bot]'"
 
 
 def start(agent, answers, product):
@@ -186,8 +185,8 @@ def start(agent, answers, product):
             f"  {name}:", f"    {EVENTS[name].field}: [{', '.join(map(quoted, which))}]", *([] if EVENTS[name].kinds else ["    types: [completed]"]))), "",
         "permissions:", "  actions: write # starts the other workflow", "",
         "jobs:", "  start:",
-        f"    # Off until the repository variable {runs.SWITCH}, a JSON list, names this agent.",
-        f"    {start_condition(agent, answers, product)}",
+        f"    # Off until the repository variable {runs.SWITCH}, a JSON list, names this agent. Never by what the agent does itself.",
+        f"    {start_condition(agent, product)}",
         f"    runs-on: {GITHUBS_RUNNER}", "    timeout-minutes: 5", "    steps:",
         f"      - run: gh workflow run agent-{agent}.yml --ref main -f task=\"On GitHub, {', '.join(f'{word} ${variables[word]}' for word in numbers)}\"",
         "        env:", "          GH_TOKEN: ${{ github.token }}", "          GH_REPO: ${{ github.repository }}",
