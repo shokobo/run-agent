@@ -4,7 +4,7 @@ A GitHub action that starts one agent in a container, and the images it runs in.
 
 `main` changes only when the owner approves a pull request. Issues are switched off, and pull requests are open to collaborators only.
 
-**State:** the action runs an agent. `scripts/agent setup` makes an agent's GitHub app, stores its key, checks the agent's other keys and its bot on Zulip, tests the agent once, and turns its schedule on if you say so. There is one image and one kind of result, and no version tag yet: name a commit.
+**State:** the action runs an agent. `scripts/agent create` writes the files of a new one. `scripts/agent setup` makes an agent's GitHub app, stores its key, checks the agent's other keys and its bot on Zulip, tests the agent once, and turns its schedule on if you say so. There is one image and one kind of result, and no version tag yet: name a commit.
 
 ## Running an agent
 
@@ -228,7 +228,7 @@ The marketplace is public. A product keeps an agent to itself when its texts wou
 - **Let nobody change `.agents/`, the workflow, or `skills/` if a plugin links there, without a review by a person,** such as by code owners and a rule for the main branch. An agent that could change them itself could give itself new instructions, and every right that its GitHub app has.
 - **Put no key in it.** Whoever can read the repository can read the plugin, and so can each of its agents: all get the checkout.
 
-[`scripts/agent setup`](#setting-an-agent-up) does not know such an agent yet: it looks for the definition in the marketplace only.
+[`scripts/agent setup`](#setting-an-agent-up) does not know such an agent yet: it looks for the definition in the marketplace only. Nor does it know one that has no schedule, or that an event starts. While a file `start-NAME.yml` is on `main`, it turns on the schedule of no agent.
 
 ## Keys in the store
 
@@ -272,9 +272,99 @@ Both logins last an hour, and are asked for again while the agent works. `login`
 
 An answer that it does not understand is a 1, never a 0. It puts no key in an argument, in the environment, in a message or in a file, and that holds for the programs it calls and their logs. It keeps itself out of core dumps. `scripts/agent` ends it after 400 seconds, or when it ends itself, with all that it has started, but for a program in a session of its own; so it starts none.
 
+## Making an agent
+
+Any agent is made in two steps: `scripts/agent create` writes its files and changes nothing else, and [`scripts/agent setup`](#setting-an-agent-up) makes what they name real.
+
+```mermaid
+flowchart LR
+  create["agent create NAME<br/>your answers, and a draft by Claude"] --> files["Files in two checkouts"]
+  files --> read["You read them, and<br/>propose them to both repositories"]
+  read --> keys["The store of keys,<br/>the bot on Zulip"]
+  keys --> setup["agent setup NAME<br/>the app, a test, the schedule"]
+```
+
+You need Python 3.10 or later, git, and Claude Code, signed in if it is to draft the texts. Run it in a terminal, with a fresh checkout of the marketplace and one of the product, which has [its file](#the-products-file-agentsconfigyml) already:
+
+```sh
+scripts/agent create helper --marketplace ../agents --product ../product
+```
+
+1. **It asks** what the agent is for, what starts it, and what it gets. Only [what it cannot work out](#the-answers). A name that is taken or not allowed is refused before the first question.
+2. **Claude drafts two texts,** the instructions and the product's page for the agent, and the terminal shows them. Say `yes`, type what Claude shall change, or type `edit` to change them in your editor. What only you can know stands there as `TO DO:`.
+3. **It reads everything as a run would:** the definition, the product's file, the condition of each workflow, and the plugin with `claude plugin validate`. If anything is refused, nothing is written.
+4. **It writes the files,** and lists what is left in order, each with its command or address.
+
+It writes into the two checkouts only. It commits, pushes and opens nothing, and overwrites no file. Nor does it take one over: a file of this name that is not exactly what these answers give, or a text there that they do not give, means that the name is taken. It needs no login of GitHub, Google or Zulip. Claude drafts without tools, and with no login but its own. Run again with the same answers, it adds only what is missing. An agent that exists is changed in its files, by hand.
+
+Exit code 0: written, or there already. 1: nothing was written, and it says why. 2: stopped by you, and nothing was written. 3: everything was written, but it ended before it had said what is left: it prints all answers, both texts among them, to run it again with.
+
+### The files
+
+| File | What it is for | When |
+|---|---|---|
+| `agents/NAME.md` | The agent: its model and tools, and below them what it is told in every run, for any product | Always |
+| `agent.json` | [Its definition](#an-agents-definition-agentjson): its identities with their rights, and its keys | Always |
+| `.claude-plugin/plugin.json` | Makes the folder a plugin of Claude Code | Always |
+| `.mcp.json` | The Zulip server, kept to the channels that the product names | With a bot |
+| `tests/test_NAME.py` | Shows that Claude Code loads the plugin with these tools, and that the bot is kept to its channels. It needs `claude`, and with a bot `zulipmcp`, which [the image](images/shokobo-agent/Dockerfile) shows how to install | In the marketplace |
+| `.claude-plugin/marketplace.json` | One entry more: the list of plugins | In the marketplace |
+| `.agents/NAME.md` | What the agent has to know about this product. It reads that first, and stops without it | Always |
+| `agent-NAME.yml` | [Runs the agent](#running-an-agent). The only workflow that gets its keys | Always |
+| `start-NAME.yml` | Starts `agent-NAME.yml` when an event happens | With an event |
+| `.agents/config.yml` | One entry more: the names of its channels | With a bot |
+
+The first five are the plugin: `plugins/NAME/` of the marketplace, or `.agents/NAME/` of the product. The workflows are in `.github/workflows/` of the product.
+
+- **A tool that no answer asked for is not there.** `Bash` comes with a right on GitHub, an account at Google or another key; `Write` and `Edit` with `contents: write`; the tools that read Zulip only if it reads there. Another one, such as `WebSearch`, you add to `tools:` in `agents/NAME.md` before you propose it. So you do with `"files": true` in `agent.json`, for an agent that hands over files beside its answer.
+- **The workflows run** where the product's other agents do, or on `ubuntu-latest` if there is none, and for 25 minutes at most. [Change both times together](#running-an-agent).
+- **An event never reaches the agent's keys.** `start-NAME.yml` holds no key, and can do one thing: start workflows of this repository. It runs only once `AGENTS_ON` names the agent. The task that it gives holds what GitHub itself says, such as `On GitHub, issue 12`, and nothing that others wrote. What the agent itself does never starts it. But two agents that answer each other could go on for ever: prevent that in their instructions. Instructions do not help with `workflow_run`, as a run ends whatever they say: so see to it that no workflow whose end starts this agent is started, directly or through others, by the end of this agent's run. The command warns of that, and does not look.
+- **Everything that asks it is served,** one run after the other. At most 100 wait ([`queue: max`](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)); GitHub drops what comes after that.
+- **Without a schedule, a run without a task is only a test.** So its default task asks the agent to change nothing.
+
+### The answers
+
+With `--answers FILE`, or `-` for the standard input, no question is asked. Each of the eight has to be there, and one that is missing or wrong is named, before anything is written:
+
+```json
+{
+  "purpose": "Says of each new issue what it is about, and asks for what is missing.",
+  "starts": { "schedule": "06:15", "asked": true, "events": { "issues": ["opened"] } },
+  "definition": "product",
+  "github": { "issues": "write" },
+  "google": false,
+  "zulip": { "channels": { "owner": "issue desk" }, "reads": false },
+  "keys": ["search-api"],
+  "model": "sonnet"
+}
+```
+
+| Answer | |
+|---|---|
+| `purpose` | What it is for, in one line. It is also the agent's description |
+| `starts` | At least one. `schedule`: a time in UTC for every day, or the five fields of a schedule. `asked`: a person, or another agent that may start workflows. `events`: below |
+| `definition` | `public`: in the marketplace, with its `purpose` and instructions. `product`: [the product keeps it](#an-agent-that-the-product-keeps) |
+| `github` | Its rights on this one repository, each `read` or `write`. `{}`: no app, no login. For a right that reaches far the command says what the agent could do with it |
+| `google` | `true`: a service account of its own. The product gives that its rights |
+| `zulip` | `channels`: for each a word that says what it is for, and its name. The word becomes the name of the product's value, such as `PRODUCT_ZULIP_OWNER_CHANNEL`. `reads`: whether it also reads there. `{}`: no bot |
+| `keys` | The names of other keys. `claude` is always there. `[]`: none. In the store a key is `agent-NAME-KEY`, and one that another agent of the product has under that name is refused |
+| `model` | `opus`, `sonnet`, `haiku`, `fable`, or a full name |
+| `instructions`, `page` | The two texts, if Claude is not to draft them. Without a terminal they have to be given: `--draft` writes no file and prints all answers with both texts, to be read, corrected and given back |
+| `runs_on` | The runner, as in the workflow's `runs-on`. Needed only if the product's agents use different ones |
+
+| Event | Its list holds | The task names |
+|---|---|---|
+| `issues`, `pull_request_target`, `discussion` | [Types](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows), such as `opened` | Its number |
+| `issue_comment` | Types, such as `created` | The number of the issue and the comment's id. A comment on a pull request is one too |
+| `workflow_run` | Names of workflows | The run's id, once it has ended, however that was |
+
+Any other event is refused. For what reaches `main`, name the workflow that runs then. With `pull_request`, for one, GitHub runs the copy of the workflow that the pull request brings, so whoever opened it could write what is started.
+
+**For a program:** with `--json`, the standard output holds one JSON object, and all else goes to the error output: `agent`, the `answers` as they were used, the `files` in each checkout, the name of the `workflow`, the `accounts` and `keys` that the store has to have, its `tools`, what it could do with them (`reach`), and what is `left`. So a product can add what only it has, such as its list of keys. The questions are asked as before.
+
 ## Setting an agent up
 
-`scripts/agent setup` makes the agent's own GitHub app with you, one click after the other, and stores the app's key. Then it asks GitHub, the store of keys and Zulip whether all is what the agent's definition says. When all is, it tests the agent once, shows you its answer, and asks whether to turn its schedule on. You need Python 3.10 or later, git, openssl, a browser on the same machine, and `gh` signed in as you, the owner of the product's repository and of the organization `shokobo`. For keys in Google you need `gcloud`; if it is not signed in as you, the command opens Google's sign-in. The product's own set-up of the store has to be applied first: it makes the agent's accounts and a place for each key. The [agent's workflow](#running-an-agent) has to be on `main`. Run the command in a terminal, from a fresh copy:
+First [`scripts/agent create`](#making-an-agent) writes the agent's files, and both repositories take them in. Then `scripts/agent setup` makes the agent's own GitHub app with you, one click after the other, and stores the app's key. Then it asks GitHub, the store of keys and Zulip whether all is what the agent's definition says. When all is, it tests the agent once, shows you its answer, and asks whether to turn its schedule on. You need Python 3.10 or later, git, openssl, a browser on the same machine, and `gh` signed in as you, the owner of the product's repository and of the organization `shokobo`. For keys in Google you need `gcloud`; if it is not signed in as you, the command opens Google's sign-in. The product's own set-up of the store has to be applied first: it makes the agent's accounts and a place for each key. The [agent's workflow](#running-an-agent) has to be on `main`. Run the command in a terminal, from a fresh copy:
 
 ```sh
 d=$(mktemp -d) && gh api repos/shokobo/run-agent/tarball/main | tar -xz -C "$d" --strip-components=1
@@ -341,4 +431,4 @@ After 1 and 2 it says what to do next.
 python3 -m unittest discover -s tests
 ```
 
-They take up to an hour and a half, need no key, and use stand-ins for Google, GitHub and Zulip on the same machine. Those of the action need PyYAML and read `action.yml` as GitHub's runner does, as far as this action uses it. Those of the container need Docker and the internet: [what they do](scripts/run-container.md#tests). `-s tests/action`, `-s tests/prepare` and `-s tests/setup` run without either. One test compares the reader of `.agents/config.yml` with PyYAML and is skipped where that is missing.
+They take up to an hour and a half, need no key, and use stand-ins for Google, GitHub and Zulip on the same machine. Those of the action need PyYAML and read `action.yml` as GitHub's runner does, as far as this action uses it. Those of the container need Docker and the internet: [what they do](scripts/run-container.md#tests). `-s tests/action`, `-s tests/create`, `-s tests/prepare` and `-s tests/setup` run without either. Those of `create` use the real `claude plugin validate` if `claude` is there, and also run the tests that it writes if `MARKETPLACE` names a checkout of `shokobo/agents`. One test compares the reader of `.agents/config.yml` with PyYAML and is skipped where that is missing.

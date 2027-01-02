@@ -1,9 +1,12 @@
 #!/usr/bin/env -S python3 -I
-"""Makes what an agent's definition names real, with the person who owns it. README.md has the rest.
+"""Makes an agent: `create` writes its files, `setup` makes what they name real. README.md has the rest.
 
+  agent create NAME --marketplace FOLDER --product FOLDER [--answers FILE [--draft]] [--json] [--action COMMIT]
   agent setup NAME --repository OWNER/NAME [--check]
 
-Makes the agent's own GitHub app by that person's clicks, stores its key, and proves with the answers of
+`create` is in lib/create.py. It writes only into the two checkouts it is given. Exit 0: written, or there
+already. 1: nothing was written, and it says why. 2: stopped. All else here is `setup`, with the person who owns
+the agent: makes the agent's own GitHub app by that person's clicks, stores its key, and proves with the answers of
 GitHub, the store of keys and Zulip that all is what the definition says. Then it tests the agent once, turns
 its schedule on if it answered and the person says yes, and destroys the keys that were replaced. Run again,
 it does only what is missing. --check opens and changes nothing. All it starts ends with it, but for the
@@ -27,6 +30,7 @@ from typing import NamedTuple
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "lib"))
+import create  # noqa: E402
 import definition  # noqa: E402
 import dumps  # noqa: E402
 import person  # noqa: E402
@@ -662,12 +666,16 @@ def read_line(asks):
 
 
 def read_arguments():
-    ap = argparse.ArgumentParser(prog="agent", description="Make what an agent's definition names real.")
-    s = ap.add_subparsers(dest="command", required=True).add_parser("setup", help="make the agent's own GitHub app, store its key, and check all it needs")
+    ap = argparse.ArgumentParser(prog="agent", description="Make an agent: first its files, then what they name.")
+    commands = ap.add_subparsers(dest="command", required=True)
+    create.add_to(commands)
+    s = commands.add_parser("setup", help="make the agent's own GitHub app, store its key, and check all it needs")
     s.add_argument("agent", metavar="NAME", help="the agent: its plugin's folder in the marketplace")
     s.add_argument("--repository", required=True, metavar="OWNER/NAME", help="the product's repository")
     s.add_argument("--check", action="store_true", help="open and change nothing, list what differs")
     args = ap.parse_args()
+    if args.command == "create":
+        return args
     if not definition.is_agent(args.agent):
         ap.error("NAME is not a name an agent can have")
     if not REPOSITORY.fullmatch(args.repository):
@@ -683,6 +691,8 @@ class State:
 def main():
     os.umask(0o077)
     args = read_arguments()
+    if args.command == "create":
+        return create.main(args)
     for s in SIGNALS:  # one way to stop, also where the caller had switched a signal off
         signal.signal(s, programs.stop)
     state, code = State(), None
