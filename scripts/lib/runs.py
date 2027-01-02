@@ -52,7 +52,7 @@ NEXT = {
               "If a key was stored only some hours ago, the store may not give it out yet: then a second try is enough. " + SAME,
     "no plugin": "Correct what the run names: it is in .agents/config.yml or {file} on main of {product}, or in the agent's plugin, which is in the marketplace or in .agents/{agent}/ of {product}, and never in both. " + SAME,
     "usage limit": "Anthropic refused to go on. Wait until the limit of the Claude plan is over, which https://claude.ai/settings/usage shows, or pay the balance. " + SAME,
-    "time limit": "The agent was still at work when its time was over. Give it more in {file} on main: `time-limit` under `with:`, and the job's `timeout-minutes` at least 5 more. " + SAME,
+    "time limit": "The agent was still at work when its time was over. Give it more in {file} on main: `time-limit` under `with:`, and the job's `timeout-minutes` at least 5 more, or 15 if the agent has a program for its output. " + SAME,
     "crash": "Open the run: the end of its log says what failed. If that is the runner, or Docker on it, correct it there. If it names nothing that you can correct, a second try may be enough. " + SAME,
     "ended without an answer": "The agent ended, and its last message was empty. Run the same command again: it makes a new test run. If that ends the same way, "
                                "the agent's plugin has to say that it ends with an answer.",
@@ -61,6 +61,8 @@ NEXT = {
                     "it is at the end of the run's page, under Artifacts. If work is lost again, "
                     "the agent's plugin has to say that it pushes all before it ends. If the run says that it could not be looked at, and says so again, the plugin has to say that "
                     "it removes a broken or very large clone, and one with a folder that it has closed to itself, before it ends. " + SAME,
+    "output not handled": "The agent answered, and its own program for its output, after/main.py in its plugin, failed or took too long. The run's summary has what it reports. "
+                          "A part may be done, such as a post that is public by now: look at that first. Then correct what the report names. " + SAME,
     "cancelled": "Somebody cancelled it, or a `timeout-minutes` of {file} was over. If it was the time, give the job more there, on main. " + SAME,
 }
 REFUSED = ("Open the run: its page says why GitHub did not start it. If it says that an action is not allowed, allow shokobo/run-agent@* and actions/* at "

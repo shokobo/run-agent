@@ -9,6 +9,7 @@ import subprocess
 from typing import NamedTuple
 
 import programs
+from after import PROGRAM
 from common import NO_PLACE, NO_PLUGIN, NO_RIGHT, SIGN_IN, UNUSABLE, Refused, Stop, moment, whole
 from identities import KINDS
 from keys import STORES
@@ -58,7 +59,9 @@ class Stored:
         self.env = {**os.environ, "STORE_AGENT": agent, "STORE_SETTINGS": json.dumps(config.store_settings)}
         self.identities = [name for name in wants.identities if KINDS[name].secret is None]  # the store itself signs these in
         brought = [kind.secret for name, kind in KINDS.items() if name in wants.identities and kind.secret]
-        self.keys = sorted(brought, key=lambda key: key != APP) + list(wants.secrets)  # the one that this command stores comes first
+        self.keys = sorted(brought, key=lambda key: key != APP) + list(wants.secrets) + list(wants.after or ())  # the one that this command stores comes first
+        self.has_program = wants.after is not None
+        self.never_given = wants.after or ()  # those of its program that handles its output
         self.found, self.zuliprc, self.where = [], None, ""
         self.replaced, self.not_destroyed = [], None  # the versions of the app's key to destroy, and why that did not come about
         self.holds = False  # whether a key of the app is there that is not the one on this machine; None: not known
@@ -153,7 +156,7 @@ class Stored:
 
     def other_key(self, key):
         name = self.name(key)
-        says = f"the key {name}"
+        says = f"the key {name}" + (f" (for {PROGRAM}, never given to the agent)" if key in self.never_given else "")
 
         def ask():
             value = self.run("read", name)

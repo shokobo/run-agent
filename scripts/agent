@@ -264,7 +264,7 @@ class Setup:
         elif self.tests:
             again = "again" if self.test and not self.test.missing else "once"
             steps.append(f"It tests {agent} {again}: it starts {its.name} on main of {self.app.product.name}, as its schedule will. This is a real run: {agent} does its daily work, and may "
-                         f"write and file things. It can take {its.minutes} minutes, and longer if it has to wait for a runner. The terminal waits, and shows what {agent} answers.")
+                         f"write and file things.{' Its own program then handles its output, which can make something public.' if self.stored.has_program else ''} It can take {its.minutes} minutes, and longer if it has to wait for a runner. The terminal waits, and shows what {agent} answers.")
         elif self.schedule.missing:
             steps.append(f"It shows what {agent} answered in its test run, {its.link(its.last)}. It makes no new one.")
         if self.schedule.missing:

@@ -604,6 +604,26 @@ class WhatCounts(Ready):
         self.assertNotIn("What helper answered", ran.text)
         self.assertEqual(len(actions.starts), 1)
 
+    def test_the_keys_of_its_program_for_its_output(self):
+        """They are listed as never given to the agent, each with how it is stored, and a test counts only with them."""
+        site, posts = self.untested(), "agent-helper-posts"
+        shown = f"the key {posts} (for after/main.py, never given to the agent)"
+        site.write_market({"plugins/helper/after/main.py": "pass\n"}, agent_json={"after": {"secrets": ["posts"]}})
+        self.google.put(posts, b"", ago=3600)
+        for args in ((), ("--check",)):
+            self.failed(site.setup(*args, enter=0), f"MISSING   {shown}\n", f"gcloud secrets versions add {posts} --project example-agents --data-file=FILE", starts=0)
+        self.google.put(posts, b"marked-posts", ago=3600)
+        self.google.marked.append("marked-posts")
+        self.actions.next = {"used": {"claude": 1, "github-app": 1, "zulip": 1}}
+        ran = site.setup()
+        self.failed(ran, f"ok        {shown} is stored, enabled and not empty", "Its own program then handles its output, which can make something public.",
+                    f"it does not say which version of {posts} it used")
+        self.actions.next = {}
+        ran = site.setup()
+        self.right(ran)
+        self.assertEqual(len(self.actions.starts), 2)
+        self.assertNotIn("never given to the agent) is", "".join(line for line in ran.text.splitlines() if posts not in line))
+
     def test_only_a_run_that_says_it_used_the_newest_of_each(self):
         """What a run used is not known from the time: the store can give out the version before for hours."""
         said = "Agent helper used these versions of its keys: {}"

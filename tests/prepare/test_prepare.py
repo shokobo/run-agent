@@ -120,6 +120,26 @@ class TwoFolders(Case):
                 w.write_market(agent_json={} if asks is None else {"files": asks})
                 self.assertEqual(self.ok(w.prepare(container=w.folder / f"c{asks}", outside=w.folder / f"o{asks}")).get("files"), says)
 
+    def test_the_program_for_its_output_is_put_aside_as_it_was_read(self):
+        w = self.world
+        w.keys["agent-helper-posts"] = b"marked-posts"
+        for keys in (["posts"], []):
+            with self.subTest(keys=keys):
+                w.write_market({"plugins/helper/after/main.py": "first\n", "plugins/helper/after/rules/one.py": "second\n"}, agent_json={"after": {"secrets": keys}})
+                out = self.ok(w.prepare(container=w.folder / f"c{len(keys)}", outside=w.folder / f"o{len(keys)}"))
+                self.assertEqual((out["after"], out["versions"]), ("yes", "chat 1, claude 1, github-app 1, zulip 1"))
+                files = self.files(w.outside)
+                plan = json.loads(files.pop("program/plan"))
+                self.assertEqual(sorted(files), ["github-app", "login", "program/after/main.py", "program/after/rules/one.py", "renew"])
+                self.assertEqual((files["program/after/main.py"], files["program/after/rules/one.py"]), (b"first\n", b"second\n"))
+                self.assertEqual((plan["agent"], plan["secrets"], plan["values"]), ("helper", keys, {"PRODUCT_CHANNEL": "a, b"}))
+                for path, content in (self.files(w.container) | files).items():
+                    self.assertNotIn(b"marked-posts", content, path)
+        self.assertFalse([p for _, p, _ in w.requests if "agent-helper-posts" in p])
+        w.git("rm", "-r", "--quiet", "plugins/helper/after/main.py")
+        w.commit()
+        self.stopped(w.prepare(), "no plugin", "the plugin helper has no after/main.py")
+
     def test_another_agents_settings_are_not_used(self):
         w = self.world
         others = """  other:
@@ -883,11 +903,15 @@ class FilesAreData(Case):
 
         def read(text):
             return definition.read(text.encode("utf-8", "surrogateescape"), "helper", "market")
-        self.assertEqual(read(json.dumps(good)), (good["identities"], ["claude"], "github_workflow_artifact", "shokobo-agent", False))
-        self.assertEqual(read(json.dumps(good | {"identities": {}, "secrets": [], "image": "web"})), ({}, [], "github_workflow_artifact", "web", False))
+        self.assertEqual(read(json.dumps(good)), (good["identities"], ["claude"], "github_workflow_artifact", "shokobo-agent", False, None))
+        self.assertEqual(read(json.dumps(good | {"identities": {}, "secrets": [], "image": "web"})), ({}, [], "github_workflow_artifact", "web", False, None))
         for files in (True, False):
             self.assertIs(read(json.dumps(good | {"files": files})).files, files)
+        for keys in ([], ["posts"], ["posts", "mail"]):
+            self.assertEqual(read(json.dumps(good | {"after": {"secrets": keys}})).after, keys)
         bad = [{"image": x} for x in (*HOSTILE, 1, None)]
+        bad += [{"after": x} for x in (*HOSTILE, True, None, [], {}, ["posts"], {"secrets": [], "program": "x"}, {"secrets": None}, {"secrets": "posts"})]
+        bad += [{"after": {"secrets": x}} for x in (*[[text] for text in HOSTILE], [1], ["posts", "posts"], ["claude"], ["github-app"], ["zulip"], ["market"])]
         bad += [{"files": x} for x in (*HOSTILE, "true", "yes", 1, 0, None, [], {}, ["report.md"])]
         bad += [{"result": x} for x in (*HOSTILE, "artifact", "github_pull_request_review", None, ["github_workflow_artifact"], {})]
         bad += [{"id": x} for x in (*HOSTILE, "other", "Helper", "helper ", None, 1)]
