@@ -20,7 +20,6 @@ import sys
 import tempfile
 import termios
 import time
-import urllib.parse
 from pathlib import Path
 from typing import NamedTuple
 
@@ -96,9 +95,7 @@ def read_product(repository, agent, me):
     change, belong, known = other_accounts(me)
     product = Product(name, field(found, "id", int, what), field(owner, "login", str, what), field(owner, "id", int, what),
                       field(owner, "type", str, what) == "Organization", change, belong, known)
-    commit = field(person.gh_json(f"{name}, main", f"repos/{name}/commits/main"), "sha", str, what)
-    data = person.gh(f"{settings.CONFIG} on main of {name}", f"repos/{name}/contents/{settings.CONFIG}?ref={urllib.parse.quote(commit)}",
-                     "application/vnd.github.raw+json")
+    commit, data = person.product_file(name)
     return product, settings.read_config(data, agent), commit
 
 

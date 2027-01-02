@@ -8,6 +8,7 @@
 For the person who sets an agent up, with the login that their `gcloud` keeps:
 
   gcp person login                opens Google's sign-in
+  gcp person login gcp_service_account   prints a login of the agent's own account, for its work
   gcp person place [IDENTITY]     whether the agent's accounts are there
   gcp person read NAME [VERSION]  prints that version of the key NAME, or the newest
   gcp person versions NAME        prints a line for each version, the newest first: number, state, when it was made
@@ -229,6 +230,22 @@ def place(accounts, at):
                         f"To let it work again, run: gcloud iam service-accounts enable {email} --project {at.project}.")
 
 
+def work_login(account, at):
+    """A login as the agent's own account, for an hour. gcloud makes it, and keeps the person's to itself."""
+    what = f"a login as {account.split('@')[0]}"
+    try:
+        login = gcloud(what, "auth", "print-access-token", f"--impersonate-service-account={account}", at=at).strip()
+    except Ended as e:
+        if e.code != NO_RIGHT:
+            raise
+        raise Ended(NO_RIGHT, f"{what}: Google refuses it to {at.account}",
+                    f"Have {at.account} given the role Service Account Token Creator (roles/iam.serviceAccountTokenCreator) on the account {account}, and on no other. "
+                    "The owner of a project does not have this right by being its owner. The place for it is where the product sets up the store.") from None
+    if not re.fullmatch(rb"[!-~]+", login):
+        raise Refused(f"{what}: gcloud gave no usable answer")
+    return login
+
+
 def for_person(agent, project, args):
     if args == ["login"]:
         try:
@@ -238,6 +255,8 @@ def for_person(agent, project, args):
             raise no_gcloud() from None
         except OSError:
             raise Refused("gcloud could not be started") from None
+    elif args == ["login", "gcp_service_account"]:
+        sys.stdout.buffer.write(work_login(f"agent-{agent}-run@{project}.iam.gserviceaccount.com", Place(project, person())))
     elif args[:1] == ["place"] and args[1:] in ([], ["gcp_service_account"]):
         place([f"agent-{agent}", f"agent-{agent}-run"][:len(args)], Place(project, person()))
     elif args == ["where"]:
@@ -282,7 +301,7 @@ def for_person(agent, project, args):
         with whole(key) as end:
             gcloud(f"key {name}", *store, "--data-file=-", "--quiet", role=USE_KEYS, at=at, stdin=end)
     else:
-        raise Refused("for a person this store knows login, place, place gcp_service_account, where, read NAME [VERSION], versions NAME, add NAME, line NAME [VERSION], destroy NAME VERSION and copy NAME")
+        raise Refused("for a person this store knows login, login gcp_service_account, place, place gcp_service_account, where, read NAME [VERSION], versions NAME, add NAME, line NAME [VERSION], destroy NAME VERSION and copy NAME")
 
 
 def main(args):

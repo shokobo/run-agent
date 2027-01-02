@@ -31,7 +31,7 @@ def log(text):
 
 def end(words):
     # A refusal repeats what was sent, as a real one may.
-    print("ERROR: (gcloud) " + words, " ".join(args), sent, file=sys.stderr)
+    print("ERROR: (gcloud) " + words, " ".join(args), sent, g.get("login", ""), file=sys.stderr)
     sys.exit(1)
 
 sent, project = "", %(project)r
@@ -70,6 +70,21 @@ if g["hangs"] and g["hangs"] in " ".join(args):
 if g["slow"] and g["slow"] in " ".join(args):
     print("slow", file=open(str(at) + ".slow", "w"))
     time.sleep(1)
+if args[:2] == ["auth", "print-access-token"]:
+    # Without the account it would print the person's own login. Its words for a refusal are those of gcloud 575.
+    assert len(args) == 3 and args[2].startswith("--impersonate-service-account="), args
+    account = args[2].partition("=")[2]
+    name, _, where = account.partition("@")
+    failed = "Failed to impersonate [" + account + "]. Make sure the account that's trying to impersonate it has access to the service account itself and the \"roles/iam.serviceAccountTokenCreator\" role. "
+    if where != project + ".iam.gserviceaccount.com" or name not in g["accounts"]:
+        end("NOT_FOUND: " + failed + "Not found; Gaia id not found for email " + account)
+    if name not in g["may_act_as"]:
+        end("PERMISSION_DENIED: " + failed + "Permission 'iam.serviceAccounts.getAccessToken' denied on resource (or it may not exist).")
+    made = "marked-own-" + os.urandom(8).hex()
+    g["logins"][made] = name
+    at.write_text(json.dumps(g))
+    print(made)
+    sys.exit(0)
 if len(args) == 7 and args[:3] == ["iam", "service-accounts", "describe"] and args[4:] == ["--project", project, "--format=value(email,disabled)"]:
     name, _, where = args[3].partition("@")
     if where != project + ".iam.gserviceaccount.com" or name not in g["accounts"]:
@@ -128,12 +143,14 @@ print("Created version [" + str(len(versions)) + "] of the secret [" + name + "]
 class Google:
     """`account` is whom gcloud is signed in as, `sign_in` what changes when the person signs in. `fails` and
     `says` answer any command that holds their text. After an adding, `late_after_add` lists show the version
-    before it. A command with the text `slow` takes a second, one with `hangs` half a minute."""
+    before it. `may_act_as` are the accounts that the person can get a login of, and `logins` those that they got.
+    A command with the text `slow` takes a second, one with `hangs` half a minute."""
 
     def __init__(self, at, shims, project):
         self.at, self.marked = at, []
         self.write({"account": "person@example.com", "auth": {}, "sign_in": None, "accounts": {"agent-helper": False},
-                    "secrets": {"agent-helper-github-app": []}, "fails": {}, "says": {}, "late": 0, "late_after_add": 0, "slow": "", "hangs": ""})
+                    "secrets": {"agent-helper-github-app": []}, "fails": {}, "says": {}, "late": 0, "late_after_add": 0, "slow": "", "hangs": "",
+                    "may_act_as": [], "logins": {}})
         shim = shims / "gcloud"
         shim.write_text(GCLOUD % {"python": sys.executable, "at": str(at), "project": project})
         shim.chmod(0o755)

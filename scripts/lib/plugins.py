@@ -50,12 +50,18 @@ class Commit:
         git(folder, "init", "--quiet", "--bare", "--template=", failed="git could not make a repository")
 
     def read_tree(self, commit, *only):
-        self.commit = commit
-        self.tree, seen = {}, set()  # path -> (mode, object), without folders
+        rows = []
         for row in git(self.folder, "ls-tree", "-r", "-t", "-z", commit, *only, failed=f"{self.name} cannot be listed").split(b"\0")[:-1]:
             head, path = row.split(b"\t", 1)
             mode, _, oid = head.decode().split()
-            path = path.decode("utf-8", "surrogateescape")
+            rows.append((path.decode("utf-8", "surrogateescape"), mode, oid))
+        self.keep_tree(commit, rows)
+
+    def keep_tree(self, commit, rows):
+        """`rows` are (path, mode, object), of folders too."""
+        self.commit = commit
+        self.tree, seen = {}, set()  # path -> (mode, object), without folders
+        for path, mode, oid in rows:
             if path in seen:
                 raise Stop(NO_PLUGIN, f"{self.name} has a file or folder twice, under one name")
             seen.add(path)

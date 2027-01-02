@@ -141,6 +141,38 @@ Everything written can be opened by the caller only. On success it prints `image
 
 **Files are data.** Whatever is not in the forms below stops the run. No key or login is in an argument, in the output or in a message.
 
+### For a person, without a job
+
+`prepare --person` fills the same two folders for an agent that you start on your own machine. The agent gets its own keys and logins, and none of yours.
+
+```sh
+memory=$(mktemp -d -p /dev/shm)
+scripts/prepare --person --agent helper --repository example/product \
+  --container "$memory/container" --outside "$memory/outside" --caller $$
+```
+
+Run it from a script that stays for as long as the agent works: **when the process of `--caller` ends, both folders are removed.** It needs Linux, Python 3.10 or later, git, openssl, `gh` signed in as you, and for keys in Google `gcloud` signed in as you. The task, if there is one, is in `AGENT_TASK`.
+
+| | In a job | For a person |
+|---|---|---|
+| The product's file, and a plugin that the product keeps | From the job's clone, at the commit that the run started on | From GitHub, at the tip of `main`, read with your `gh`. No file on your machine counts |
+| The agent's keys | With a login that the store gives for GitHub's note | With your own login at the store, by the calls that `agent setup` uses |
+| The GitHub login | Made with the app's key, and so renewed | The same. **Neither you nor your logins are needed again,** however long the run is |
+| The login as `agent-<id>-run` | Through `agent-<id>` | Made by `gcloud` for you, and again for each renewal: see below |
+| `outside/` | `login`, `github-app`, `renew` | `github-app`, `renew`. There is no login that reads the agent's keys |
+| Who empties the folders | The action | A small program that `prepare` leaves behind |
+
+`container/` holds the same in both. What checks the product's file, the plugin and its definition is the same code, and it refuses the same things.
+
+- **An agent with the identity `gcp_service_account`** needs one right more: the role Service Account Token Creator (`roles/iam.serviceAccountTokenCreator`) for you, on the account `agent-<id>-run` and no other. The owner of a project does not have it by being its owner. Without it nothing is prepared, and the message says so. Each renewal asks `gcloud` again, so that login ends when yours does: a company can have its people sign in again after some hours. The renewal then fails, says so, and is tried again until you have signed in.
+- **Your own logins** stay with `gh` and `gcloud`. They are in neither folder, and in no argument and no message. Like every program of yours, the two go on keeping them where they always do.
+- **What is missing** is named with what to do about it, as by [`scripts/agent setup`](#setting-an-agent-up): that you are not signed in, a right, a key, a place for it, the app. An agent whose accounts were disabled to stop it does not start here either.
+- **However the run ends, the folders go,** also after Ctrl-C, a closed terminal or a kill: the small program is in a session of its own, and is at work before the first key is read. Only if that program itself is killed outright does nobody remove them before the machine stops. To remove them earlier, do it yourself: it ends when both are empty or gone.
+- **No key that stays outside is on a disk.** Folders that are not in memory are refused. The app's private key is locked in memory too, so that the machine does not write it to its swap space, and a crash stores none. What is left: the programs through which a key passes hold it for some seconds, and could be swapped out then. Hibernation writes all memory to the disk. And what is for the agent, in `container/`, is in memory but not locked.
+- **Every program that runs as you can read both folders** while the run lasts, as it can read your own logins. The wall is around the agent, not around you.
+- **`versions=` is empty:** which version of a key a run had matters only to the tests of `agent setup`.
+- **Its tests** are in `tests/person`, which run without Docker or the internet, and in `tests/container/test_for_a_person.py`.
+
 ## The product's file, `.agents/config.yml`
 
 ```yaml
@@ -238,6 +270,7 @@ Both logins last an hour, and are asked for again while the agent works. `login`
 | Call | It |
 |---|---|
 | `person login` | Has the person sign in, in their terminal |
+| `person login <identity>` | Prints a login for the agent's own work in that system, as `login <identity>` does, and asks nobody for anything. For [`prepare --person`](#for-a-person-without-a-job), which uses `place` and `read` too |
 | `person place [<identity>]` | Finds out whether the accounts are there that the agent signs in with, for `login` and for `login <identity>` |
 | `person read <name> [<version>]` | Prints the newest version of the key, which a run gets once the store gives it out everywhere, or the version with that number, and nothing else |
 | `person versions <name>` | Prints a line for each version, the newest first: its number, `enabled`, `disabled` or `destroyed`, and when it was made, such as `2026-01-31T12:00:00.5Z`, with a space between them. A later version has a higher number |

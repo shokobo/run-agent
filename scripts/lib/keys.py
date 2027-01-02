@@ -40,6 +40,9 @@ class Store:
     def login(self, *identity):
         return self.run("login", *identity)
 
+    def expect(self, identities, place):
+        """Nothing in a job: the store shows which accounts are there when it signs in."""
+
     def read(self, key, given):
         """The key. `given` says whether it is for the container; no key is both, whoever names it."""
         if self.uses.setdefault(key, given) != given:

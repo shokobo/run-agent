@@ -16,6 +16,7 @@ class Run(NamedTuple):
     repository: str
     owner: int | None  # the number of the repository's owner
     outside: Path  # the folder that the container never sees
+    write: Callable = Path.write_bytes  # how a key is put there
 
 
 class Kind(NamedTuple):
@@ -42,7 +43,7 @@ def github_login(run, holds, key):
         raise Stop(NO_KEY, "the definition has the identity github_app, so --owner-id is needed")
     file = run.outside / "github-app"
     if key is not None:  # a renewal finds it there
-        file.write_bytes(key)
+        run.write(file, key)
     return github.login(run.app, file, run.repository, run.owner, holds).encode()
 
 

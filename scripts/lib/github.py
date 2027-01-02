@@ -32,6 +32,12 @@ def client_of(name, login):
         record = call(what, "GET", f"{API}/apps/{urllib.parse.quote(name, safe='')}", login, headers=HEADERS)
     except Refused as e:
         raise Stop(NO_KEY, f"{what}: there is none that everybody can see; `scripts/agent setup` makes it" if e.status == 404 else str(e)) from None
+    return client_in(name, record)
+
+
+def client_in(name, record):
+    """The client id in what GitHub says of the app with this name, if that is one of ours."""
+    what = f"the GitHub app {name}"
     if record.get("slug") != name or not ours(record):
         raise Stop(NO_KEY, f"{what}: it does not belong to {ORGANIZATION}, so it is not used")
     client = record.get("client_id")

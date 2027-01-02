@@ -4,6 +4,11 @@
   prepare --agent NAME --config FILE --container FOLDER --outside FOLDER
           --caller PROCESS [--github-app CLIENT_ID] [--repository OWNER/NAME] [--owner-id NUMBER]
           [--checkout FOLDER] [--commit SHA]
+  prepare --person --agent NAME --repository OWNER/NAME --container FOLDER --outside FOLDER --caller PROCESS
+
+The first is for a job of GitHub. The second is for a person at this machine, with the logins of their own `gh`
+and store of keys: it reads the product at the tip of its `main` on GitHub, and when PROCESS ends, both folders
+are removed.
 
 PROCESS is $$ in a shell: when that process ends, so does the run. The task, if any, is in the
 environment as AGENT_TASK. Without --github-app, the app of an agent that has one is looked up by its
@@ -27,21 +32,44 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "lib"))
 import definition  # noqa: E402
+import dumps  # noqa: E402
 import github  # noqa: E402
 import guard  # noqa: E402
+import hold  # noqa: E402
 import settings  # noqa: E402
-from common import NO_KEY, NO_PLUGIN, REPOSITORY, Stop  # noqa: E402
+from common import NO_KEY, NO_PLUGIN, REPOSITORY, Refused, Stop  # noqa: E402
+from for_person import ForPerson  # noqa: E402
 from identities import KINDS, Run, bring  # noqa: E402
 from keys import Store, refuse_unfit  # noqa: E402
 from plugins import COMMON, Marketplace, Product, only_one  # noqa: E402
 from renewal import write_plan  # noqa: E402
 
 
+class ForJob:
+    """What a run takes from its job. lib/for_person.py has the same for a person."""
+
+    explained, write = contextlib.nullcontext, staticmethod(Path.write_bytes)
+
+    def __init__(self, args, outside):
+        self.args, self.outside, self.repository, self.owner = args, outside, args.repository, args.owner_id
+        self.config = settings.load_config(args.config, args.agent)
+
+    def store(self):
+        store = Store(self.config.store, self.config.store_settings, self.args.agent, self.outside)
+        store.login()
+        return store
+
+    def product(self, folder):
+        return Product(self.args.checkout, self.args.commit, folder)
+
+    def client(self, name):
+        return github.client_of(name, os.environ.get("GITHUB_TOKEN"))
+
+
 def prepare(args, task, container, outside):
     agent, began = args.agent, time.time()  # no login is older than this
-    config = settings.load_config(args.config, agent)
-    store = Store(config.store, config.store_settings, agent, outside)
-    store.login()
+    given = ForPerson(agent, args.repository, outside) if args.person else ForJob(args, outside)
+    config, store = given.config, given.store()
     marketplace_key = store.read(config.marketplace_key, given=False) if config.marketplace_key else None
 
     plugins, keys = container / "plugins", container / "keys"
@@ -50,13 +78,14 @@ def prepare(args, task, container, outside):
         for name in ("marketplace", "product"):
             Path(scratch, name).mkdir()
         marketplace = Marketplace(config.version, marketplace_key, Path(scratch, "marketplace"))
-        product = Product(args.checkout, args.commit, Path(scratch, "product"))
+        product = given.product(Path(scratch, "product"))
         marketplace.write_plugin(COMMON, plugins / COMMON)
         place = only_one(agent, marketplace, product)
         wants = definition.read_plugin(place, agent, plugins / agent, config.marketplace_key)
     app = args.github_app
     if app is None and "github_app" in wants.identities:
-        app = github.client_of(f"{config.product}-{agent}", os.environ.get("GITHUB_TOKEN"))
+        app = given.client(f"{config.product}-{agent}")
+    store.expect(wants.identities, place)
 
     if config.values:
         (container / "values").mkdir()
@@ -74,16 +103,45 @@ def prepare(args, task, container, outside):
             file.write(value)
     for secret in wants.secrets:
         give(secret, store.read(secret, given=True))
-    run = Run(store.login, app, args.repository, args.owner_id, outside)
+    run = Run(store.login, app, given.repository, given.owner, outside, given.write)
     for kind in KINDS:
         if kind in wants.identities:
-            give(kind, bring(kind, wants.identities[kind], run, store))
+            with given.explained():
+                login = bring(kind, wants.identities[kind], run, store)
+            give(kind, login)
     for file in keys.iterdir():  # again, now that every key that stays outside has been read
         refuse_unfit(file.name, file.read_bytes(), outside, store.kept_back)
-    write_plan(outside, began, config, run, agent, wants.identities)
+    write_plan(outside, began, config, run, agent, wants.identities, args.person)
     return {"image": wants.image, "result": wants.result, "marketplace": marketplace.commit,
             **({"product": product.commit} if place is product else {}),
             "versions": ", ".join(f"{key} {number}" for key, number in sorted(store.versions.items()))}
+
+
+def prepare_for_person(args, task, folders):
+    """With what removes the folders again at the end of the run, whoever or whatever ends it."""
+    try:
+        dumps.keep_out()
+    except dumps.Unsafe as e:
+        raise Stop(NO_KEY, str(e)) from None
+    hold.check(folders)
+    holder = hold.Holder(folders, args.caller)
+
+    def work():
+        try:
+            out = prepare(args, task, *folders)
+        except Refused as e:
+            raise Stop(NO_KEY, str(e)) from None
+        holder.ask(b"lock")  # until then this process has the key locked
+        return out
+
+    def told(out):
+        holder.ask(b"stay")
+        tell(out)
+    try:
+        guard.run(work, folders, told, args.caller)
+    except BaseException:
+        holder.dismiss()
+        raise
 
 
 def open_folders(*paths):
@@ -113,16 +171,27 @@ class Parser(argparse.ArgumentParser):
 def read_arguments():
     ap = Parser(prog="prepare", description="Fill the two folders of one agent's run.")
     ap.add_argument("--agent", required=True)
-    ap.add_argument("--config", required=True, help="the product's .agents/config.yml")
+    ap.add_argument("--person", action="store_true", help="for a person at this machine, and not for a job")
+    ap.add_argument("--config", help="the product's .agents/config.yml")
     ap.add_argument("--container", required=True, help="the folder for the container")
     ap.add_argument("--outside", required=True, help="the folder that stays outside it")
     ap.add_argument("--caller", required=True, help="the process whose end ends the run: $$ in a shell")
     ap.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""), help="OWNER/NAME, for the GitHub login")
-    ap.add_argument("--owner-id", default=os.environ.get("GITHUB_REPOSITORY_OWNER_ID") or None, help="the number of its owner")
-    ap.add_argument("--checkout", default=os.environ.get("GITHUB_WORKSPACE", ""), help="a clone of the product's repository")
-    ap.add_argument("--commit", default=os.environ.get("GITHUB_SHA", ""), help="the commit that the run started on")
+    ap.add_argument("--owner-id", help="the number of its owner")
+    ap.add_argument("--checkout", help="a clone of the product's repository")
+    ap.add_argument("--commit", help="the commit that the run started on")
     ap.add_argument("--github-app", help="the client id of the agent's GitHub app; asked of GitHub if left out")
     args = ap.parse_args()
+    of_a_job = {"config": None, "owner_id": "GITHUB_REPOSITORY_OWNER_ID", "checkout": "GITHUB_WORKSPACE", "commit": "GITHUB_SHA", "github_app": None}
+    if args.person:
+        if any(getattr(args, name) is not None for name in of_a_job):
+            raise Stop(NO_PLUGIN, "with --person, the product is read on GitHub: only --agent, --repository, --container, --outside and --caller are for it")
+    elif args.config is None:
+        raise Stop(NO_PLUGIN, "the command line is not in the form that --help shows")
+    else:
+        for name, variable in of_a_job.items():
+            if getattr(args, name) is None and variable:
+                setattr(args, name, os.environ.get(variable) or (None if name == "owner_id" else ""))
     if not definition.is_agent(args.agent):
         raise Stop(NO_PLUGIN, "--agent is not a name an agent can have")
     if not REPOSITORY.fullmatch(args.repository):
@@ -148,7 +217,11 @@ def main():
     try:
         args = read_arguments()
         folders = open_folders(args.container, args.outside)
-        guard.run(lambda: prepare(args, os.environ.get("AGENT_TASK"), *folders), folders, tell, args.caller)
+        task = os.environ.get("AGENT_TASK")
+        if args.person:
+            prepare_for_person(args, task, folders)
+        else:
+            guard.run(lambda: prepare(args, task, *folders), folders, tell, args.caller)
         return 0
     except Stop as e:
         reason, text = e.reason, str(e)

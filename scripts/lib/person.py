@@ -3,9 +3,11 @@ two things that change something are in changes.py."""
 import json
 import re
 import subprocess
+import urllib.parse
 
 import programs
-from common import NO_KEY, Refused, Stop, limited_until, refusal
+from common import NO_KEY, Refused, Stop, limited_until, refusal, text_of
+from settings import CONFIG
 
 LIMIT = 60  # seconds for one answer
 
@@ -61,3 +63,9 @@ def who(what="who you are on GitHub"):
     if user.get("type") != "User" or type(user.get("id")) is not int or not isinstance(user.get("login"), str):
         raise Stop(NO_KEY, "gh has no login of a person here. Look at: gh auth status. If GH_TOKEN or GITHUB_TOKEN is set, unset it")
     return user["id"], user["login"]
+
+
+def product_file(name):
+    """(commit, data): the tip of the product's `main`, and its .agents/config.yml there."""
+    commit = text_of(gh_json(f"{name}, main", f"repos/{name}/commits/main"), "sha", f"{name}, main")
+    return commit, gh(f"{CONFIG} on main of {name}", f"repos/{name}/contents/{CONFIG}?ref={urllib.parse.quote(commit)}", "application/vnd.github.raw+json")

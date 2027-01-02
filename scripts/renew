@@ -17,6 +17,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+import dumps  # noqa: E402
 import guard  # noqa: E402
 import renewal  # noqa: E402
 from common import Stop  # noqa: E402
@@ -35,6 +36,8 @@ def main():
     def tell(out):
         print(json.dumps(out), flush=True)
     try:
+        if "person" in renewal.read_plan(args.outside):
+            dumps.keep_out()
         if args.list:
             tell(renewal.names(args.outside))
         else:
@@ -43,8 +46,8 @@ def main():
         return 0
     except guard.Cancelled:
         text = "cancelled"
-    except Stop as e:
-        text = str(e)
+    except (Stop, dumps.Unsafe) as e:
+        text = " ".join(str(e).split())
     except Exception as e:  # noqa: BLE001 - its own text could repeat a login
         text = f"unexpected {type(e).__name__}"
     print(f"renew: {text}", file=sys.stderr)
