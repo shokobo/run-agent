@@ -391,8 +391,9 @@ def find_runner(files, given, person):
             found.setdefault(re.sub(r"\s#.*", "", line).strip(), name)
     if not found:
         return pieces.GITHUBS_RUNNER
-    if len(found) == 1 and known.RUNNER.fullmatch(one := next(iter(found))):
-        return one
+    if len(found) == 1:
+        with contextlib.suppress(known.Wrong):
+            return known.runner(next(iter(found)), None)
     unclear = "where this product's agents run is not clear from its workflows:", *(f"  {name}: {look.plain(runs_on)}" for runs_on, name in found.items())
     if not person:
         raise Refused(*unclear, "Say it with the answer runs_on.")
@@ -629,7 +630,8 @@ def result_keys(agent, answers):
 def refuse_name(name):
     why = ("it is the plugin that every agent loads" if name == COMMON else "it is longer than 20 characters" if len(name) > 20
            else "it ends in -run, which is the name of an agent's second account" if name.endswith("-run")
-           else "it must be lower-case words of letters and digits, joined by single hyphens, and begin with a letter" if not definition.is_agent(name) else None)
+           else "it must be lower-case words of letters and digits, joined by single hyphens, and begin with a letter" if not definition.is_agent(name)
+           else "without quotes, YAML reads it as something other than text, and the workflow would have no such agent" if known.NOT_TEXT.fullmatch(name) else None)
     if why:
         raise Refused(f"{look.plain(name)} is not a name that an agent can have: {why}")
 

@@ -376,6 +376,26 @@ class TheName(Case):
                 self.refused(b"not even read", "is not a name that an agent can have", why, name=name)
         self.written(self.desk.run(given(), name="a" * 20))
 
+    @unittest.skipUnless(yaml, "needs PyYAML")
+    def test_what_stands_without_quotes_in_yaml_is_read_as_text(self):
+        """Each name that passes, and each runner's label, is the text itself to a reader of YAML."""
+        text = lambda word: yaml.SafeLoader("").resolve(yaml.ScalarNode, word, (True, False)) == "tag:yaml.org,2002:str"  # noqa: E731
+        words = ["null", "true", "false", "yes", "no", "on", "off", "y", "n"]  # the last two only to some readers
+        every = ["".join(w) for n in (1, 2, 3, 4) for w in itertools.product("abcdefghijklmnopqrstuvwxyz", repeat=n)]
+        self.assertEqual({w for w in every if not text(w)} - set(words), set())
+        others = ["12", "1.5", "1_0", "0x1F", "0o17", "1e3", "1:30", "2026-01-31", "NULL", "True", "Off"]
+        self.assertEqual([w for w in others if text(w) and w not in ("0o17", "1e3")], [])
+        for word in words:
+            self.refused(b"not even read", "is not a name that an agent can have", "something other than text", name=word)
+        for word in (*others, "~"):
+            self.refused(b"not even read", "is not a name that an agent can have", name=word)
+        for word in (*words, *others, "[self-hosted, null]", "[1, a]"):
+            self.refused(given(runs_on=word), "something other than text" if ":" not in word else "what runs-on can hold")
+        for word in ("nulls", "on-call", "yes-man", "noon"):
+            create.refuse_name(word)
+        for label in ("2core-ubuntu", "[self-hosted, agents]", "ubuntu-24.04"):
+            self.assertEqual(known.runner(label, None), label)
+
     def test_one_that_is_taken_in_either_place_is_refused_and_says_where(self):
         places = {
             "market": ["plugins/helper/x", "plugins/helper/.claude-plugin/plugin.json"],

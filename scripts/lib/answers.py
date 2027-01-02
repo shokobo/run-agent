@@ -13,6 +13,8 @@ MODELS = ("opus", "sonnet", "haiku", "fable")
 MODEL = re.compile("|".join(MODELS) + r"|claude-[a-z0-9]+([.-][a-z0-9]+)*")
 LABEL = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
 RUNNER = re.compile(rf"{LABEL}|\[{LABEL}(, {LABEL})*\]|\$\{{\{{ vars\.[A-Za-z_][A-Za-z0-9_]{{0,99}} \}}\}}")
+# What readers of YAML, old ones too, take for nothing, yes or no, a number or a date if it stands without quotes.
+NOT_TEXT = re.compile(r"(?i:null|true|false|yes|no|on|off|y|n)|[0-9][0-9a-fxo_.:tz-]*", re.I)
 TEXT_MOST = 100_000  # characters
 CLAUDE = "claude"  # the key that every agent has: Claude's login
 
@@ -309,6 +311,8 @@ def text(value, _):
 def runner(value, _):
     if not isinstance(value, str) or not RUNNER.fullmatch(value):
         raise Wrong("it must be what runs-on can hold: a label, labels such as [self-hosted, agents], or a variable such as ${{ vars.AGENTS_RUNNER }}")
+    if other := [label for label in value.strip("[]").split(", ") if NOT_TEXT.fullmatch(label)]:
+        raise Wrong(f"the label {other[0]} would be read as something other than text in the workflow. Give the runner another label")
     return value
 
 
