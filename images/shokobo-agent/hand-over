@@ -1,0 +1,49 @@
+#!/usr/bin/env -S python3 -I
+"""Prints the files that the agent hands over: start-agent asks when the session is over and the agent's programs are ended.
+
+Called as `hand-over MOST BYTES`, the limits on their number and on their size together. It prints
+`name:content` for each, both in base64, with a space between two, or `refused` and why. Whoever reads
+it outside judges the names and the contents, and trusts nothing here: this runs as the agent's user."""
+import base64
+import os
+import stat
+import sys
+
+FOLDER = "/run/agent/files"
+
+
+class Refused(Exception):
+    pass
+
+
+def files(most, left):
+    try:
+        folder = os.open(FOLDER, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return  # the agent removed it, and so hands over nothing
+    except NotADirectoryError:
+        raise Refused("kind") from None
+    for count, name in enumerate(map(os.fsencode, os.listdir(folder)), 1):
+        if count > most:
+            raise Refused("count")
+        if not stat.S_ISREG(os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode):
+            raise Refused("kind")
+        with open(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=folder), "rb") as file:
+            data = file.read(left + 1)
+        left -= len(data)
+        if left < 0:
+            raise Refused("size")
+        yield name, data
+
+
+def main(most, size):
+    try:
+        print(*(b":".join(map(base64.b64encode, file)).decode() for file in files(int(most), int(size))))
+    except Refused as e:
+        print("refused", e)
+    except OSError:
+        print("refused unread")
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

@@ -1,6 +1,7 @@
 #!/usr/bin/env -S python3 -I
 """Runs one agent, once, in a container of its own. See run-container.md beside this file."""
 import argparse
+import base64
 import collections
 import contextlib
 import io
@@ -39,12 +40,15 @@ EXIT = {NO_KEY: 10, NO_PLUGIN: 11, USAGE_LIMIT: 12, TIME_LIMIT: 13, CRASH: 14, N
 LOOK = 60  # seconds that start-agent gives the look for unsaved work, within the time limit
 WAKE = 2  # seconds
 SESSION_ENDED, FOUND = b"run-agent: the session has ended", rb"run-agent: unsaved (\d{1,9}) (\d{1,9})"  # its last lines
+FILES = b"run-agent: files "  # and the one between them, if the agent hands over files
 
 MAX_KEYS, MAX_VALUES, MAX_PLUGIN, MAX_TASK = 64 << 10, 1 << 20, 32 << 20, 4 << 20  # bytes
 # What the agent prints is read in steps of READ. Of it, at most LAST_LINES lines of at most MAX_LINE
 # and the last MAX_TAIL of its errors are kept, and few lines are parsed: so whatever it prints, and
 # however much, this program stays small and hears a signal at once.
 READ, MAX_LINE, LAST_LINES, MAX_TAIL, MAX_SAID = 64 << 10, 1 << 20, 4, 64 << 10, 600
+# What an agent may hand over. All of it comes out in one line, in base64, so it has to fit into MAX_LINE.
+MAX_FILES, MAX_HANDED = 10, 500_000  # files, and bytes together
 
 # Seconds. A login is renewed when it has RENEW_AT left, and the agent does not start with less than
 # LEAST. A renewal may take ATTEMPT, and one that failed is tried again after RETRY.
@@ -200,6 +204,44 @@ def pack(files):
 
 # --- What goes out -------------------------------------------------------------------------------
 
+class Refused(Exception):
+    """Files that are not handed over. Its text is this program's own, and is logged."""
+
+
+# What `hand-over` in the container finds wrong. The rest is found here.
+REFUSED = {"kind": "the folder holds something that is not a plain file, or is none itself",
+           "count": f"there are more than {MAX_FILES}",
+           "size": f"they are larger than {MAX_HANDED:,} bytes together",
+           "unread": "they could not be read"}
+
+
+def handed_over(said, keys):
+    """name -> bytes of the files that the agent hands over, from the line `said` in which they came. It was
+    written in the container, as the agent's user, so it may be anything."""
+    words = (b"refused unread" if said is None else said).split(None, MAX_FILES + 1)
+    if words[:1] == [b"refused"]:
+        raise Refused(REFUSED.get(b" ".join(words[1:]).decode("ascii", "replace"), REFUSED["unread"]))
+    if len(words) > MAX_FILES:
+        raise Refused(REFUSED["count"])
+    files = {}
+    for word in words:
+        try:
+            name, data = (base64.b64decode(part, validate=True) for part in word.split(b":"))
+        except ValueError:
+            raise Refused(REFUSED["unread"]) from None
+        name = name.decode("utf-8", "replace")
+        if keys.in_it(name) or keys.in_it(data.decode("utf-8", "replace")):
+            raise Refused("one holds what looks like a key")
+        # What keeps them outside names them in its log if two are the same but for capitals.
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", name) or name.lower() in map(str.lower, files):
+            raise Refused("a name is not plain: 1 to 100 letters, digits and . _ -, beginning with a letter or digit, "
+                          "and no two that differ in capitals only")
+        files[name] = data
+    if sum(map(len, files.values())) > MAX_HANDED:
+        raise Refused(REFUSED["size"])
+    return files
+
+
 PIECE = 12  # characters of a key that count as a part of it
 
 
@@ -239,6 +281,9 @@ class Keys:
         for part, name in self.short.items():
             text = text.replace(part, f"(key {name} removed)")
         return text
+
+    def in_it(self, text):
+        return self.out_of(text) != text
 
 
 def plain(text):
@@ -281,7 +326,7 @@ class Events:
     def __init__(self):
         self.line, self.too_long, self.skipped = bytearray(), False, False
         self.init, self.tries, self.last = None, 0, collections.deque(maxlen=LAST_LINES)
-        self.ending = b""
+        self.ending, self.files = b"", None  # the line with the files is never the last: `ending` stays as it was
 
     def take(self, data):
         first, *more = data.split(b"\n")
@@ -303,8 +348,12 @@ class Events:
             self.init = self.event(self.line, "system", "init")
         if re.search(rb'"type"\s*:\s*"result"', self.line):
             self.last.append(bytes(self.line))
-        if self.line or self.too_long:
+        if self.line.startswith(FILES):
+            self.files = bytes(self.line[len(FILES):])
+        elif self.line or self.too_long:
             self.ending = bytes(self.line[:100])
+            if self.ending == SESSION_ENDED:
+                self.files = None  # until now, only the agent can have said it
         self.line.clear()
         self.too_long = False
 
@@ -513,6 +562,7 @@ class Run:
         self.network = None
         self.children = []
         self.keys = {}
+        self.files = {}  # name -> bytes of what the agent hands over
         self.given = []  # (name, key) of all that the agent ever had, the renewed logins too
         self.logins = Logins(self, None)
         self.streams = selectors.DefaultSelector()
@@ -748,7 +798,8 @@ class Run:
             "--memory", args.memory, "--memory-swap", args.memory, "--pids-limit", str(args.processes),
             "--tmpfs", f"{IN_CONTAINER}:{memory}", "--tmpfs", f"/home/node:{memory}", "--tmpfs", f"/tmp:{memory}",
             *mount(args.checkout, "/checkout"), *(mount(self.logins.folder, LOGINS) if self.logins.inside else ()),
-            "--env", "HOME=/home/node", "--env", f"AGENT={args.agent or ''}", "--env", f"LOOK_SECONDS={LOOK}"])
+            "--env", "HOME=/home/node", "--env", f"AGENT={args.agent or ''}", "--env", f"LOOK_SECONDS={LOOK}",
+            *(("--env", f"HAND_OVER={MAX_FILES} {MAX_HANDED}") if args.files else ())])
         agent = self.child("docker", "start", "--attach", "--interactive", self.agent,
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         started = time.monotonic()
@@ -794,6 +845,11 @@ class Run:
             raise Failed(CRASH, "the container that holds the agent's network ended before the agent")
         text = self.verdict(agent.returncode, events, errors.text())
         self.check_saved(events, text)
+        if args.files:
+            try:
+                self.files = handed_over(events.files, Keys(self.given))
+            except Refused as e:
+                raise Unsaved(f"the files that the agent hands over were refused: {e}", text) from None
         log(f"the agent has answered after {time.monotonic() - started:.0f} seconds")
         return text
 
@@ -828,6 +884,7 @@ def main():
     ap.add_argument("--values", metavar="FOLDER", help="one file an environment variable, PRODUCT_...")
     ap.add_argument("--time-limit", required=True, type=int, metavar="SECONDS")
     ap.add_argument("--out", required=True, metavar="FOLDER", help="where answer.md, or reason, is written")
+    ap.add_argument("--files", metavar="FOLDER", help="the agent may hand over files, and they are written here; empty")
     ap.add_argument("--image", metavar="FOLDER", help="an image of your own: a Dockerfile that starts with ARG BASE, FROM $BASE")
     ap.add_argument("--memory", default="4g", metavar="SIZE", help="with what it writes, all in memory (default: %(default)s)")
     ap.add_argument("--processes", default=2048, type=int, metavar="N", help="at most (default: %(default)s)")
@@ -843,9 +900,11 @@ def main():
             raise Wrong("--time-limit and --processes are numbers from 1, --memory a size such as 512m or 4g")
         if args.agent and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", args.agent):
             raise Wrong("--agent: not an agent's name")
-        for option, folder in (("--out", args.out), ("--checkout", args.checkout), ("--image", args.image), ("--values", args.values)):
+        for option, folder in (("--out", args.out), ("--checkout", args.checkout), ("--image", args.image), ("--values", args.values), ("--files", args.files)):
             if folder and not os.path.isdir(folder):
                 raise Wrong(f"{option}: there is no such folder")
+        if args.files and (os.listdir(args.files) or os.path.samefile(args.files, args.out)):
+            raise Wrong("--files: must be an empty folder, and not that of --out")
         args.checkout, keys = os.path.realpath(args.checkout), os.path.realpath(args.keys)
         for option, path in (("--checkout", args.checkout), ("--keys", keys)):
             if re.search(r"[\r\n]", path):
@@ -898,12 +957,19 @@ def main():
         log("cancelled; nothing is left")
         return 128 + run.signal
     try:
+        if not failed and args.files:
+            for name, data in run.files.items():
+                with open(os.open(os.path.join(args.files, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+                    file.write(data)
         if not failed or failed.reason == UNSAVED:
             (out / "answer.md").write_text(answer, encoding="utf-8", errors="replace")
         if not failed:
             return 0
     except OSError as e:
-        failed = Failed(CRASH, "answer.md cannot be written", str(e))
+        failed = Failed(CRASH, "answer.md or a file that the agent hands over cannot be written", str(e))
+        for name in run.files:  # all of them, or none
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(args.files, name))
     # First without keys, then cut: half a key could not be recognised.
     said = plain(Keys(run.given).out_of(failed.said))[-MAX_SAID:]
     log(f"{failed.reason}: {failed.detail}" + ("; more in the file named reason" if said else ""))

@@ -74,7 +74,7 @@ def prepare(agent, container, outside, until):
     raise Failed(reason, ran.errors.strip().removeprefix(f"prepare: {reason}: "))
 
 
-def run_container(agent, container, outside, answer, until):
+def run_container(agent, container, outside, answer, files, until):
     """Returns if there is an answer to keep: None, or what is said of the work that was lost."""
     def answered():
         try:
@@ -85,7 +85,7 @@ def run_container(agent, container, outside, answer, until):
     ran = Program("run-container", "--task", container / "task", "--agent", f"{agent}:{agent}",
                   "--plugin", container / "plugins/common", "--plugin", container / "plugins" / agent,
                   "--checkout", os.environ["GITHUB_WORKSPACE"], "--keys", container / "keys", "--renew", outside,
-                  *(("--values", values) if values.is_dir() else ()),
+                  *(("--values", values) if values.is_dir() else ()), *(("--files", files) if files else ()),
                   # It counts from the agent's start, and this step from the action's. So this step ends it
                   # first, and its own limit is there in case this step cannot.
                   "--time-limit", max(1, int(until - time.monotonic())), "--out", answer,
@@ -124,11 +124,16 @@ def run():
     output(marketplace=wants["marketplace"], product=wants.get("product", ""), versions=wants.get("versions", ""))
     if wants["image"] != IMAGE:
         raise Failed(NO_PLUGIN, f"the agent's image is {wants['image']}, and only {IMAGE} can be built so far")
-    lost = run_container(agent, container, outside, memory / "answer", until)
+    files = memory / "files" if wants.get("files") == "yes" else None
+    if files:
+        files.mkdir()
+    lost = run_container(agent, container, outside, memory / "answer", files, until)
     if lost is not None:
         # This step ends well all the same, so that the next one keeps the answer. The last one is red.
         log(f"{UNSAVED}: {lost}")
         output(reason=UNSAVED, detail=plain(lost))
+    elif files and any(files.iterdir()):
+        output(files="yes")
     output(result=wants["result"])
 
 

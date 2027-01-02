@@ -112,12 +112,15 @@ class Job:
         self.upload = self.keep
 
     def keep(self, given):
-        """actions/upload-artifact, for one file."""
-        file = Path(given["path"])
-        if given["name"] in self.artifacts or not file.is_file():
+        """actions/upload-artifact, for one file or for a folder of files: then they are at the artifact's top. It
+        leaves out hidden ones."""
+        assert given["if-no-files-found"] == "error", "otherwise it is green without an artifact"
+        path = Path(given["path"])
+        files = {f.name: f.read_bytes() for f in ([path] if path.is_file() else path.iterdir() if path.is_dir() else []) if not f.name.startswith(".")}
+        if given["name"] in self.artifacts or not files:
             return False
-        self.artifacts[given["name"]] = {file.name: file.read_bytes()}
-        return {"artifact-id": "1"}
+        self.artifacts[given["name"]] = files
+        return {"artifact-id": str(len(self.artifacts))}
 
     def find(self, name):
         kind, *rest = name

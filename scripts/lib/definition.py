@@ -32,6 +32,7 @@ class Definition(NamedTuple):
     secrets: list
     result: str
     image: str
+    files: bool  # whether it hands over files beside its answer
 
 
 def read(data, agent, marketplace_key):
@@ -46,12 +47,15 @@ def read(data, agent, marketplace_key):
         given = json.loads(data.decode("utf-8"), object_pairs_hook=once)
     except (ValueError, RecursionError):
         raise wrong(FILE, "not JSON, or a field is given twice") from None
-    check_fields(FILE, given, ("id", "identities", "secrets", "result"), ("image",))
+    check_fields(FILE, given, ("id", "identities", "secrets", "result"), ("image", "files"))
     if given["id"] != agent:
         raise wrong(f"{FILE}, id", "it is not the name of the plugin's folder and of the agent asked for")
     if not isinstance(given["result"], str) or given["result"] not in RESULTS:
         raise wrong(f"{FILE}, result", "it must be " + " or ".join(RESULTS))
     image = check_text(f"{FILE}, image", given.get("image", IMAGE), NAME, "not the name of an image")
+
+    if not isinstance(given.get("files", False), bool):
+        raise wrong(f"{FILE}, files", "it must be true or false")
 
     identities = given["identities"]
     check_fields(f"{FILE}, identities", identities, (), KINDS)
@@ -67,4 +71,4 @@ def read(data, agent, marketplace_key):
     for secret in secrets:
         if secret == marketplace_key or secret in [kind.secret for kind in KINDS.values()]:
             raise wrong(f"{FILE}, secrets", f"{secret} is not given this way: an identity brings its login, or only the action uses it")
-    return Definition(identities, secrets, given["result"], image)
+    return Definition(identities, secrets, given["result"], image, given.get("files", False))

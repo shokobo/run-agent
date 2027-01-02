@@ -20,6 +20,7 @@ It needs Python 3.9, Docker on Linux (x86-64, cgroup v2), and `setfacl` if the c
 | `--keys` | A folder in memory (tmpfs), your own, mode 0700, with one plain file for each key. `claude` is Claude's login: an API key, or else the token of `claude setup-token`. **The folder is deleted as soon as it is read.** With `--renew` it stays until the run ends, with nothing in it but the logins that are renewed |
 | `--renew` | Optional. The folder in memory that `prepare` filled to stay outside the container: [the logins are renewed from it](#logins-that-end). It needs Python 3.10 |
 | `--values` | Optional. A folder with one file for each environment variable, named `PRODUCT_...` |
+| `--files` | Optional. An empty folder, not that of `--out`: [the files that the agent hands over](#the-files-that-it-hands-over) are written there. Without it the agent can hand over none |
 | `--time-limit` | Seconds, from the agent's start. Building the image does not count |
 | `--memory`, `--processes` | Limits. All that the agent writes is in memory, so it counts too |
 | `--image` | Optional. A folder with a Dockerfile that starts with `ARG BASE` and `FROM $BASE`; it is built on `shokobo-agent` |
@@ -61,7 +62,7 @@ flowchart LR
 
 ## Out
 
-`answer.md` in the folder `--out`: the session's last message. Or `reason`: one of these on the first line, the detail below. After "unsaved work" there are both.
+`answer.md` in the folder `--out`: the session's last message. Or `reason`: one of these on the first line, the detail below. After "unsaved work" there are both. With `--files`, [the files that the agent hands over](#the-files-that-it-hands-over) are in that folder, only beside an answer with exit code 0.
 
 | Exit | Reason | When |
 |---|---|---|
@@ -72,7 +73,7 @@ flowchart LR
 | 13 | time limit | The agent was still working |
 | 14 | crash | Anything else, the machine's Docker, the image and the network included |
 | 15 | ended without an answer | The last message was empty |
-| 16 | unsaved work | Answered, but [work of the agent is lost](#the-look-for-unsaved-work), or it could not be looked at whether it is |
+| 16 | unsaved work | Answered, but [work of the agent is lost](#the-look-for-unsaved-work), or it could not be looked at whether it is. Also when the files that it hands over were refused |
 | 2 | (no file) | Called wrongly. Nothing was started, and the keys were not touched |
 | 130, 143 | (no file) | Cancelled. During the look for unsaved work: both files, with "unsaved work" |
 
@@ -84,7 +85,7 @@ flowchart LR
 
 ## The look for unsaved work
 
-All that the agent wrote is gone with its container. So `start-agent` waits for Claude Code to end. If its exit code is 0, `start-agent` ends whatever the agent has left running and starts `find-unsaved`, in the container, as the agent's user and behind the same walls.
+All that the agent wrote is gone with its container, but for its answer and [the files that it hands over](#the-files-that-it-hands-over). So `start-agent` waits for Claude Code to end. If its exit code is 0, `start-agent` ends whatever the agent has left running and starts `find-unsaved`, in the container, as the agent's user and behind the same walls.
 
 - **Where:** every folder that the agent can write to, at any depth. Links are not followed.
 - **What a clone is:** a folder with files whose `.git` has what git needs to call it a repository (a `HEAD` with a branch or commit, `objects` and `refs`), or a worktree of a repository. An empty `.git`, a marker file, a bare repository and pieces of a repository are none, and say nothing.
@@ -98,15 +99,25 @@ All that the agent wrote is gone with its container. So `start-agent` waits for 
 
 A run that failed for another reason keeps that one, and nothing is looked for.
 
+## The files that it hands over
+
+With `--files`, the agent finds the empty folder `/run/agent/files`, in memory like all that it writes. After the look for unsaved work, when all its programs have ended, `start-agent` starts `hand-over`. That prints the files, names and contents in base64, in one line. `run-container` reads the line, checks it, and writes the files to the folder of `--files` once the containers are gone.
+
+- **When:** only if the run ends with exit code 0. After any other end the folder of `--files` is empty.
+- **What is refused:** more than 10 files, or more than 500,000 bytes together, which is what fits into a line of 1 MB in base64. Anything that is not a plain file, or a link in place of the folder. A name that is not 1 to 100 letters, digits and `. _ -`, beginning with a letter or digit, or that differs from another in capitals only. A file that cannot be read within 10 seconds for all. A name or a file with a key in it, recognised as in `answer.md`.
+- **Then** no file is written, the reason is "unsaved work", and the detail says which rule it was. The answer is kept. If work is lost too, the detail says only that.
+- **What they are afterwards:** plain files with mode 0600. An agent that removed the folder hands over nothing, as one that left it empty.
+- **Whose word it is:** the agent's. `hand-over` runs as the agent's user, so nothing it says is trusted, and each rule but that on links and other kinds is checked again outside, where a name and a content are all that can arrive. What is in the files nobody checks but for keys.
+
 ## What holds
 
 1. **The agent has no rights:** not root, no capability, `no-new-privileges`, Docker's seccomp profile, no Docker socket, limits on memory and processes. A Docker that cannot hold these limits is refused. Claude Code itself asks nothing before it uses a tool: the container is the wall.
-2. **Nothing it writes reaches the disk.** The image and the checkout are read-only, the rest is memory that is never swapped, and a crash is not handed to the machine's crash handler. An image of your own with a `VOLUME` breaks this.
-3. **Keys go in through a pipe,** and logins that are renewed through a folder in memory. They are in no argument, environment setting, image or log that Docker keeps. In `answer.md` and `reason`, a secret that is recognised in a key file is replaced by the key's name, whether it was there from the start or came later, and so is any piece of it from 12 characters on. Recognised are:
+2. **Nothing it writes reaches the disk.** The image and the checkout are read-only, the rest is memory that is never swapped, and a crash is not handed to the machine's crash handler. What leaves the container, the answer and the files that it hands over, goes where the caller of the script says. An image of your own with a `VOLUME` breaks this.
+3. **Keys go in through a pipe,** and logins that are renewed through a folder in memory. They are in no argument, environment setting, image or log that Docker keeps. In `answer.md` and `reason`, a secret that is recognised in a key file is replaced by the key's name, whether it was there from the start or came later, and so is any piece of it from 12 characters on. A file that the agent hands over is not changed but refused if it holds one. Recognised are:
    - a file of one line, from 8 characters on, that is not JSON: so the logins of Claude, GitHub and Google;
    - a value after a name that ends in `key`, `secret`, `token` or `password`, from 8 characters on and up to a space, quote or comma: so the key in a `.zuliprc`;
    - a private key in PEM form;
-   - any run of 16 or more letters, digits and `+ / _ -` with a digit in it. A name or an address from a key file can be one, and is then missing from the answer.
+   - any run of 16 or more letters, digits and `+ / _ -` with a digit in it. A name or an address from a key file can be one, and is then missing from the answer, or has a file refused.
 
    Nothing else is: not a password without a digit under another name, for example, or as one of two bare lines.
 4. **The network is closed before the agent's container is made.** A second container holds the network and refuses the rest in one step or not at all. The agent reaches names, through Docker's resolver, and public IPv4 addresses. It does not reach:
@@ -118,15 +129,16 @@ A run that failed for another reason keeps that one, and nothing is looked for.
 5. **The end of the script is the end of the agent.** The second container stops when the script does, however that ends, and the agent's processes stop with it.
 6. **Nothing is left** after success, a failure, the time limit or a cancel, also in the middle of a renewal: no process, container, network, volume or key. The folder given with `--renew` is the caller's to empty. A cancel takes about a second, also while the agent prints without end. Images stay.
 7. **A run uses the image it built,** by the id that `docker build` returned. Docker's cache decides by the files' content whether there is anything to build.
-8. **What the agent prints costs the script little.** It reads in small steps and keeps at most a few lines of 1 MB each. A last message in a longer line is not read: that is "ended without an answer".
+8. **What the agent prints costs the script little.** It reads in small steps and keeps at most a few lines of 1 MB each, the one with the files among them. A last message in a longer line is not read: that is "ended without an answer".
 9. **A crash of the script stores no key.** The script and the docker clients that it starts are kept out of core dumps, whatever the machine's settings. Where the limit on core dumps is 0 and cannot be raised to 1, and crashes go to a program, the script refuses to start: with 0, the kernel would still hand the memory over.
 10. **An agent cannot disturb a renewal.** The logins that are renewed are files that only the outside can change: in the container their folder is mounted read-only. Each is replaced in one step, so a program reads the old one or the new one, whole. Nothing for it runs in the container, and nothing is read from there. An agent that removes its own link in `/run/agent/keys` harms only itself; `/run/logins/<name>` stays.
 11. **What renews is out of reach:** the app's private key, the login that reads the agent's keys, GitHub's signed note and what a job asks for it with are in no file, environment or process that the container can see.
 12. **What the agent prints or leaves running does not hide unsaved work.** The result of the look is the last line from the container, written after all other processes of the agent's user were killed: once before the look and once after it, as git runs programs that a clone's settings name. If that line is missing, or is anything but two numbers, it could not be looked at. Nothing of a clone leaves the container but these numbers.
+13. **Files come out as data.** No folder outside is open to the agent: the files come through the same pipe as the answer, and the script itself writes them, under names of plain letters, as files that did not exist before and that nobody can execute. Without `--files`, such a line is not looked at.
 
 ## What does not
 
-- **The agent can send out what it can read:** all public addresses are open to it, and so are names. It can also write a key in another form (encoded, or in parts), which is then not recognised in the answer.
+- **The agent can send out what it can read:** all public addresses are open to it, and so are names. It can also write a key in another form (encoded, or in parts), which is then not recognised in the answer or in a file that it hands over.
 - **Building `--image` is not behind these walls.** Its `RUN` lines run as root in an ordinary build container, on Docker's normal network: they reach the internet, this machine and what is around it. They get no key. Give only a Dockerfile that you would run yourself, never one that an agent or a stranger can change.
 - **The look for unsaved work finds what was forgotten, not what an agent hides.** It has the agent's own rights. An agent can delete its clone, have git ignore a file, or note a push that never was. On a machine that lets a process change another one of the same user (`kernel.yama.ptrace_scope` 0), it can also change `start-agent` itself. Commits that only git's own log of the clone still has, and ignored files, are not counted.
 - **A flaw in the kernel** is not stopped by a container.

@@ -61,6 +61,6 @@ RUN git config --system safe.directory /checkout \
 ENV DISABLE_AUTOUPDATER=1 ENABLE_CLAUDEAI_MCP_SERVERS=false CLOUDSDK_CORE_DISABLE_PROMPTS=1 GIT_TERMINAL_PROMPT=0 LANG=C.UTF-8
 
 # chmod: a checkout made under a strict umask has them closed to the agent's user.
-COPY close-network start-agent find-unsaved gh git-login /usr/local/bin/
-RUN cd /usr/local/bin && chmod 755 close-network start-agent find-unsaved gh git-login
+COPY close-network start-agent find-unsaved hand-over gh git-login /usr/local/bin/
+RUN cd /usr/local/bin && chmod 755 close-network start-agent find-unsaved hand-over gh git-login
 USER node

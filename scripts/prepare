@@ -8,8 +8,8 @@
 PROCESS is $$ in a shell: when that process ends, so does the run. The task, if any, is in the
 environment as AGENT_TASK. Without --github-app, the app of an agent that has one is looked up by its
 name, with the job's own login in GITHUB_TOKEN. Both folders are new or empty, and should be in memory.
-Exit 0: filled; prints image=, result=, marketplace= and versions=, one a line, and product= if the agent's
-plugin is the product's own. Otherwise both are empty again, it
+Exit 0: filled; prints image=, result=, marketplace= and versions=, one a line, product= if the agent's
+plugin is the product's own, and files=yes if it hands over files. Otherwise both are empty again, it
 prints reason=no key or reason=no plugin, and says more on the error output; a cancelled run gives no
 reason. README.md has the rest.
 """
@@ -82,7 +82,7 @@ def prepare(args, task, container, outside):
         refuse_unfit(file.name, file.read_bytes(), outside, store.kept_back)
     write_plan(outside, began, config, run, agent, wants.identities)
     return {"image": wants.image, "result": wants.result, "marketplace": marketplace.commit,
-            **({"product": product.commit} if place is product else {}),
+            **({"product": product.commit} if place is product else {}), **({"files": "yes"} if wants.files else {}),
             "versions": ", ".join(f"{key} {number}" for key, number in sorted(store.versions.items()))}
 
 

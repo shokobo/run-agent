@@ -1,6 +1,6 @@
 #!/usr/bin/env -S python3 -I
 """The action's last step, which always runs: removes all that the run had in memory, and says how it
-ended. It is green only if the agent answered, lost no work and its answer was kept."""
+ended. It is green only if the agent answered, lost no work, and its answer and the files it handed over were kept."""
 import os
 import re
 import sys
@@ -31,18 +31,24 @@ def kept():
     return given("KEPT") == "success" and bool(given("ARTIFACT"))
 
 
+def files_kept():
+    return given("FILES_KEPT") == "success" and bool(given("FILES_ARTIFACT"))
+
+
 def verdict():
     """The reason and its detail, or None if the agent answered."""
     if given("REASON") == UNSAVED and not kept():
         return UNSAVED, given("DETAIL", "") + "; and its answer could not be kept"
     if given("REASON") in REASONS:
         return given("REASON"), given("DETAIL", "")
-    if kept():
+    if kept() and (files_kept() or not given("FILES")):
         return None
     if given("JOB") == "cancelled":
         return CANCELLED, "by somebody, or by the job's own timeout-minutes"
     if given("CHECKED_OUT") == "failure":
         return CRASH, "the repository could not be checked out, and the log says why. The job needs contents: read"
+    if kept():
+        return CRASH, "the agent answered, but the files it handed over could not be kept, and the log says why"
     if given("RESULT"):
         return CRASH, "the agent answered, but its answer could not be kept, and the log says why"
     return CRASH, "a step ended without saying why, and the log may show it"
@@ -58,6 +64,8 @@ def summary(agent, failed, said):
             rows.append(("Last error", code(said)))
     if kept():
         rows.append(("Answer", f"the artifact `answer-{agent}` of this run"))
+    if files_kept():
+        rows.append(("Files", f"the artifact `files-{agent}` of this run"))
     rows += [("Commit of the action", code(given("ACTION", ""))), ("Commit of the marketplace", code(given("MARKETPLACE", "")))]
     if given("PRODUCT"):  # the agent's plugin is the product's own
         rows.append(("Commit of the plugin in this repository", code(given("PRODUCT"))))
@@ -81,7 +89,8 @@ def main():
     if re.fullmatch(r"[a-z0-9-]+ [0-9]+(, [a-z0-9-]+ [0-9]+)*", given("VERSIONS", "")):
         # `agent setup` reads this line, scripts/lib/runs.py: only a run with the newest ones shows how the agent does.
         print(f"::notice::Agent {agent} used these versions of its keys: {given('VERSIONS')}")
-    print(f"Agent {agent} answered. The answer is the artifact answer-{agent} of this run.")
+    print(f"Agent {agent} answered. The answer is the artifact answer-{agent} of this run"
+          + (f", and the files it handed over are the artifact files-{agent}." if files_kept() else "."))
     return 0
 
 

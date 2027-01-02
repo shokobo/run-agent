@@ -33,6 +33,7 @@ TEXTS = ["it's \"quoted\"", "$(touch canary)", "`touch canary`", "x; touch canar
 
 class Case(unittest.TestCase):
     maxDiff = None
+    MAY_KEEP_THE_ANSWER = ("unsaved work",)
 
     def setUp(self):
         self.world = w = World()
@@ -67,14 +68,18 @@ class Case(unittest.TestCase):
         self.assertEqual(job.ran[-1], "end")
         state, reason = job.outputs["state"], job.outputs["reason"]
         if state == "answered":
-            self.assertEqual((job.conclusion, reason, list(job.artifacts)), ("success", "", [f"answer-{job.inputs['agent']}"]), self.said)
+            agent = job.inputs["agent"]
+            self.assertEqual((job.conclusion, reason), ("success", ""), self.said)
+            self.assertIn(list(job.artifacts), ([f"answer-{agent}"], [f"answer-{agent}", f"files-{agent}"]))
         else:
             self.assertEqual(state, "failed", self.said)
             self.assertIn(job.conclusion, ("failure", "cancelled"))
             self.assertIn(reason, ("no key", "no plugin", "usage limit", "time limit", "crash", "ended without an answer", "unsaved work", "cancelled"))
             self.assertIn(f"| Reason | `{reason}` |", self.shown)
-            self.assertIn(list(job.artifacts), ([], [f"answer-{job.inputs['agent']}"]) if reason == "unsaved work" else ([],))
-        self.assertEqual(f"| Answer | the artifact `answer-{job.inputs['agent']}` of this run |" in self.shown, bool(job.artifacts))
+            self.assertIn(list(job.artifacts), ([], [f"answer-{job.inputs['agent']}"]) if reason in self.MAY_KEEP_THE_ANSWER else ([],))
+        for kind, name in (("Answer", "answer"), ("Files", "files")):
+            name = f"{name}-{job.inputs['agent']}"
+            self.assertEqual(f"| {kind} | the artifact `{name}` of this run |" in self.shown, name in job.artifacts)
         self.assertIn(f"| State | `{state}` |", self.shown)
         self.assertRegex(self.shown, r"\A### Agent [a-z(][^\n]*\n\n\| \| \|\n\|---\|---\|\n(\| [A-Z][a-z ]+ \| [^|\n]+ \|\n)+\n\Z")
         for secret in self.world.secrets():
@@ -217,6 +222,76 @@ class Answered(Shell):
         w.commits["v1"] = "x\n| y |"
         self.job()
         self.assertIn("| Commit of the action | `not known` |", self.shown)
+
+
+class HandsOverFiles(Shell):
+    """An agent whose definition has `"files": true`."""
+
+    MAY_KEEP_THE_ANSWER = ("unsaved work", "crash", "cancelled")  # it is kept first, and the files may fail after that
+    GIVEN = {"report.md": b"# Unique words\n", "data.bin": bytes(range(256))}
+
+    def setUp(self):
+        super().setUp()
+        self.world.write_market(agent_json={"files": True})
+        source = self.world.folder / "given"
+        source.mkdir()
+        for name, data in self.GIVEN.items():
+            (source / name).write_bytes(data)
+        self.PUTS = f'cp {source}/* "$files/"'
+
+    def test_they_are_an_artifact_of_their_own(self):
+        self.how(f"{self.PUTS}; {self.ANSWER}")
+        job = self.job()
+        self.assertEqual(job.outputs, {"state": "answered", "reason": ""}, self.said)
+        self.assertEqual(job.artifacts, {"answer-helper": {"answer.md": b"The answer is forty-two.\n"}, "files-helper": self.GIVEN})
+        self.assertIn("| Files | the artifact `files-helper` of this run |\n", self.shown)
+        for text in (self.said, self.shown, job.echo):
+            for word in ("Unique words", "report.md", "data.bin"):
+                self.assertNotIn(word, text)
+
+    def test_none_was_left(self):
+        self.assertEqual(list(self.job().artifacts), ["answer-helper"])
+        self.assertIn("--files", dict(self.called()))
+
+    def test_an_agent_that_does_not_ask(self):
+        for asks in ({}, {"files": False}):
+            self.world.write_market(agent_json=asks)
+            self.assertEqual(list(self.job().artifacts), ["answer-helper"])
+            self.assertNotIn("--files", dict(self.called()))
+
+    def test_after_any_other_end_there_is_none(self):
+        """Whatever run-container has written by then."""
+        for reason, code in (("usage limit", 12), ("time limit", 13), ("crash", 14), ("unsaved work", 16)):
+            with self.subTest(reason):
+                self.ends(reason, code)
+                script = self.world.scripts / "run-container"
+                script.write_text(script.read_text().replace("printf '%s\\n' \"" + reason, f"{self.PUTS}; {self.ANSWER}; printf '%s\\n' \"{reason}"))
+                job = self.job()
+                self.failed(job, reason)
+                self.assertNotIn("files-helper", job.artifacts)
+
+    def test_they_cannot_be_kept(self):
+        self.how(f"{self.PUTS}; {self.ANSWER}")
+        for done in (False, {"artifact-id": ""}):
+            with self.subTest(done=done):
+                def only_the_answer(job, done=done):
+                    job.upload = lambda given: job.keep(given) if given["name"].startswith("answer-") else done
+                job = self.job(prepare_job=only_the_answer)
+                self.failed(job, "crash", "the agent answered, but the files it handed over could not be kept")
+                self.assertEqual(list(job.artifacts), ["answer-helper"])
+
+    def test_the_answer_cannot_be_kept(self):
+        self.how(f"{self.PUTS}; {self.ANSWER}")
+        job = self.job(prepare_job=lambda job: setattr(job, "upload", lambda given: given["name"].startswith("files-") and job.keep(given)))
+        self.failed(job, "crash", "its answer could not be kept")
+        self.assertEqual(job.artifacts, {})
+
+    def test_cancelled_before_they_are_kept(self):
+        self.how(f"{self.PUTS}; {self.ANSWER}")
+        for when in ("before", "in"):
+            with self.subTest(when):
+                job = self.job(cancel=lambda at, w=when: at == (w, "keep-files"))
+                self.assertEqual((job.outputs, list(job.artifacts)), ({"state": "failed", "reason": "cancelled"}, ["answer-helper"]), self.said)
 
 
 class TheProductsOwn(Shell):
@@ -551,6 +626,12 @@ sys.stdin.read()"""
     def test_it_is_over_before_the_answer_of_lost_work_is_kept(self):
         self.how("""echo x >"$out/answer.md"; printf '%s\\n' "unsaved work" "as it says" >"$out/reason"; exit 16""")
         self.assertEqual(self.late(minutes=8 / 60, slow={"keep": 9}), "unsaved work")
+
+    def test_it_is_over_before_the_files_are_kept(self):
+        """`late` sees that they go when the job is over."""
+        self.world.write_market(agent_json={"files": True})
+        self.how(f'echo x >"$files/said"; {self.ANSWER}')
+        self.assertEqual(self.late(minutes=8 / 60, slow={"keep-files": 9}), "crash")
 
     def test_it_is_over_in_the_steps_around_it(self):
         self.assertEqual(self.late(folders=0, minutes=0), "crash")
