@@ -42,7 +42,7 @@ The line with `if:` keeps the schedule off until the repository variable `AGENTS
 
 | Output | |
 |---|---|
-| `state` | `answered` or `failed`. The step is green only for `answered`: the agent ended normally, left no unsaved work, its answer is not empty, and the answer is kept |
+| `state` | `answered` or `failed`. The step is green only for `answered`: the agent ended normally, left no unsaved work, its answer is not empty, and the answer and [the files it handed over](#files-that-it-hands-over) are kept |
 | `reason` | Empty for `answered`, otherwise one of these |
 
 | `reason` | |
@@ -51,14 +51,14 @@ The line with `if:` keeps the schedule off until the repository variable `AGENTS
 | `no plugin` | What was asked for cannot be used: an input, the product's file, the marketplace, a plugin, its definition or its image. Also when the agent's plugin is in both the marketplace and the product, or in neither |
 | `usage limit` | Anthropic refused to go on, for the plan's limit, a rate or the balance |
 | `time limit` | `time-limit` was over |
-| `crash` | Anything else: the checkout, the runner, Docker, Claude Code, keeping the answer, or cleaning up |
+| `crash` | Anything else: the checkout, the runner, Docker, Claude Code, keeping the answer or the files, or cleaning up |
 | `ended without an answer` | The agent's last message was empty |
-| `unsaved work` | The agent answered, and [work of its own is lost](#work-that-is-lost), or it could not be looked at whether it is. The answer is kept |
+| `unsaved work` | The agent answered, and [work of its own is lost](#work-that-is-lost), or it could not be looked at whether it is. Also when [the files it hands over](#files-that-it-hands-over) were refused. The answer is kept |
 | `cancelled` | Somebody cancelled the run, or a `timeout-minutes` of the workflow was over |
 
 A later step reads them with `if: always()` and `steps.<id>.outputs.reason`. A job that ends before the action's first step has no outputs.
 
-- **The answer** is the agent's last message. It is the file `answer.md` in the run's artifact `answer-<agent>`, for as long as the repository keeps artifacts: after `answered`, and after `unsaved work`, as it can hold the text that was lost. It is in neither the log nor the summary. One agent can run once in a workflow run: a second artifact of the same name is refused, and that run says `crash`.
+- **The answer** is the agent's last message. It is the file `answer.md` in the run's artifact `answer-<agent>`, for as long as the repository keeps artifacts: after `answered`, and after `unsaved work`, as it can hold the text that was lost. When the run fails or is cancelled after the answer was kept, it is there too. It is in neither the log nor the summary. One agent can run once in a workflow run: a second artifact of the same name is refused, and that run says `crash`.
 - **The run's summary** shows the state, the reason with its detail, and the commits of the action and of the marketplace. For [an agent that the product keeps](#an-agent-that-the-product-keeps) it also shows the commit that its plugin was read at. After a failure in the container it also shows the last error from inside, without keys, at most 600 plain characters. Whoever can see the run can read that. If the workflow names a branch or tag of the action, its commit is asked of GitHub when the run starts.
 - **The versions of its keys** that a run was given stand in a notice on its page after an answer, such as `Agent helper used these versions of its keys: claude 3, github-app 2`. The numbers are no secret. [`scripts/agent setup`](#setting-an-agent-up) reads them there.
 
@@ -73,18 +73,30 @@ It fails so too if that could not be looked at. An agent that made no clone, or 
 
 **This finds work that was forgotten, not work that an agent hides.** The look has the agent's own rights: one that deletes its clone, or changes what git ignores in it, is not found out. Nor is work in a clone so broken that it is no repository any more, in one inside a closed folder, or in a bare repository: [what is not found](scripts/run-container.md#the-look-for-unsaved-work).
 
+### Files that it hands over
+
+An agent whose [definition](#an-agents-definition-agentjson) has `"files": true` finds the empty folder `/run/agent/files` in its container. What it has left there when it ends is the artifact `files-<agent>` of the run: the same files, byte for byte, under the same names, at the artifact's top. So a later step or workflow of the product can use them, with a key that the agent never gets.
+
+- **Only after `answered`.** An agent that left no file has no such artifact, and its run is green. Any other agent hands over nothing, whatever it writes.
+- **At most 10 files, and 500,000 bytes together.** Plain files only: no folder and no link. None can be executed afterwards.
+- **A name** has 1 to 100 letters, digits and `. _ -`, and begins with a letter or digit. No two names may differ in capitals only.
+- **No key.** A file or a name in which a key is recognised, [as in the answer](scripts/run-container.md#what-holds), is refused.
+- **One that breaks a rule stops all.** Nothing is handed over, the run fails with `unsaved work`, and the answer is kept. The log and the summary say which rule it was, and no name or text of a file.
+
+**The files are the agent's word, and nobody has checked it.** Whoever reached the agent, with a page that it read, may have written them. Whatever uses them has to look at the number, the names and the contents itself, must not run them or put a text from them into a script, and decides alone what may become of them. It should use them only if the whole run is green: when the clean-up fails, or the run is cancelled in its last seconds, the artifact can be there although the run did not end well.
+
 ### What it needs
 
 - **A runner** with Linux on x86-64, Docker, Python 3.10 or later, git and openssl, and `setfacl` if its files are closed to other users.
 - **`contents: read`** for the checkout, and **`id-token: write`** for the store of keys.
-- **A folder in memory** for all that the run holds: keys, logins, plugins and the answer. It is `/dev/shm`, as on GitHub's own runners. A runner of your own can name another in the environment variable `AGENT_JOB_DIR`: a full path, letters, digits and `. _ -` only. If that folder, or `/dev/shm` without one, is not in memory, the run stops before any key is read. Docker must see the folder too. Nothing is started from it, so it may be mounted `noexec`. [In memory is not "never on a disk"](scripts/run-container.md#what-does-not): most of GitHub's own runners have a swap file, to which a key could be written when memory runs short. They are thrown away after the job.
+- **A folder in memory** for all that the run holds: keys, logins, plugins, the answer and the files it hands over. It is `/dev/shm`, as on GitHub's own runners. A runner of your own can name another in the environment variable `AGENT_JOB_DIR`: a full path, letters, digits and `. _ -` only. If that folder, or `/dev/shm` without one, is not in memory, the run stops before any key is read. Docker must see the folder too. Nothing is started from it, so it may be mounted `noexec`. [In memory is not "never on a disk"](scripts/run-container.md#what-does-not): most of GitHub's own runners have a swap file, to which a key could be written when memory runs short. They are thrown away after the job.
 
 ### What is left
 
 **However the action ends, no key outlives it, and `state` and `reason` are set.**
 
 - **The last step always runs,** after success, a failure and a cancel at any step. It removes the folder with everything in it, and says how it ended.
-- **With `timeout-minutes` on the step that uses this action, GitHub ends the last step too,** mostly before it can do anything. A small process outside the steps then removes the keys, the logins and the task within seconds, and the rest, such as the answer, when the job is over. `reason` is what the steps before said, or `crash`, and there is no summary. So set `timeout-minutes` on the job, not on the step.
+- **With `timeout-minutes` on the step that uses this action, GitHub ends the last step too,** mostly before it can do anything. A small process outside the steps then removes the keys, the logins and the task within seconds, and the rest, such as the answer and the files, when the job is over. `reason` is what the steps before said, or `crash`, and there is no summary. So set `timeout-minutes` on the job, not on the step.
 - **Nobody cleans up** only when the whole machine is stopped, or all processes on it are killed at once. So a runner of your own has to empty that folder between jobs.
 
 ## Preparing a run
@@ -127,7 +139,7 @@ GitHub's signed note about the run, which opens the first login, is only passed 
 
 Then [`scripts/run-container`](scripts/run-container.md) runs the agent with what is in `container/`. Given `outside/` with `--renew`, it has the logins that last an hour renewed for as long as the agent works. `scripts/renew` does that, outside the container; its first lines say how it is called.
 
-Everything written can be opened by the caller only. On success it prints `image=`, `result=` and `marketplace=` (the commit it read), one a line, and `product=`, the commit of the product, if the agent's plugin came from there. Otherwise it exits with 1, prints one reason, and explains it in one line on the error output. A cancelled run gives no reason.
+Everything written can be opened by the caller only. On success it prints `image=`, `result=` and `marketplace=` (the commit it read), one a line, `product=`, the commit of the product, if the agent's plugin came from there, and `files=yes` if the agent hands over files. Otherwise it exits with 1, prints one reason, and explains it in one line on the error output. A cancelled run gives no reason.
 
 | | |
 |---|---|
@@ -186,8 +198,9 @@ In the agent's plugin, beside `.claude-plugin/plugin.json`. The plugin is `plugi
 | `secrets` | The names of the keys that no identity brings. Never `github-app`, `zulip` or the key in `agents_key` |
 | `result` | What becomes of its answer, by a script outside the container once the agent has stopped. Only `github_workflow_artifact` for now |
 | `image` | The name of the image it runs in. Leave it out for `shokobo-agent` |
+| `files` | `true` if it [hands over files](#files-that-it-hands-over) beside its answer. Leave it out if not |
 
-All but `image` are required, and `identities` and `secrets` may be empty. An unknown field, identity or result stops the run. So does a private key in the form in which GitHub gives out an app's, under whatever name it would go into the container.
+All but `image` and `files` are required, and `identities` and `secrets` may be empty. An unknown field, identity or result stops the run. So does a private key in the form in which GitHub gives out an app's, under whatever name it would go into the container.
 
 ### Identities
 

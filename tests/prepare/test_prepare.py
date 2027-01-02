@@ -113,6 +113,13 @@ class TwoFolders(Case):
         self.assertEqual(w.github_logins, {})
         self.assertNotIn("agent-helper-run", w.logins.values())
 
+    def test_an_agent_that_hands_over_files_says_so(self):
+        w = self.world
+        for asks, says in ((True, "yes"), (False, None), (None, None)):
+            with self.subTest(asks=asks):
+                w.write_market(agent_json={} if asks is None else {"files": asks})
+                self.assertEqual(self.ok(w.prepare(container=w.folder / f"c{asks}", outside=w.folder / f"o{asks}")).get("files"), says)
+
     def test_another_agents_settings_are_not_used(self):
         w = self.world
         others = """  other:
@@ -876,9 +883,12 @@ class FilesAreData(Case):
 
         def read(text):
             return definition.read(text.encode("utf-8", "surrogateescape"), "helper", "market")
-        self.assertEqual(read(json.dumps(good)), (good["identities"], ["claude"], "github_workflow_artifact", "shokobo-agent"))
-        self.assertEqual(read(json.dumps(good | {"identities": {}, "secrets": [], "image": "web"})), ({}, [], "github_workflow_artifact", "web"))
+        self.assertEqual(read(json.dumps(good)), (good["identities"], ["claude"], "github_workflow_artifact", "shokobo-agent", False))
+        self.assertEqual(read(json.dumps(good | {"identities": {}, "secrets": [], "image": "web"})), ({}, [], "github_workflow_artifact", "web", False))
+        for files in (True, False):
+            self.assertIs(read(json.dumps(good | {"files": files})).files, files)
         bad = [{"image": x} for x in (*HOSTILE, 1, None)]
+        bad += [{"files": x} for x in (*HOSTILE, "true", "yes", 1, 0, None, [], {}, ["report.md"])]
         bad += [{"result": x} for x in (*HOSTILE, "artifact", "github_pull_request_review", None, ["github_workflow_artifact"], {})]
         bad += [{"id": x} for x in (*HOSTILE, "other", "Helper", "helper ", None, 1)]
         bad += [{"secrets": x} for x in (*[[text] for text in HOSTILE], "claude", None, [1], [["claude"]], ["claude", "claude"])]

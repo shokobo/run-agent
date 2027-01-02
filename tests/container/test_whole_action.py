@@ -109,6 +109,20 @@ class Whole(ActionCase):
         self.assertEqual(job.artifacts, {"answer-helper": {"answer.md": b"the answer\n"}})
         self.assertNotIn("unique", self.said + self.shown)
 
+    def test_files_that_are_handed_over(self):
+        self.world.write_market(agent_json={"files": True})
+        job = self.go("printf 'unique\\r\\0words' >/run/agent/files/unique-name.txt; echo the answer")
+        self.assertEqual(job.outputs, {"state": "answered", "reason": ""}, self.said)
+        self.assertEqual(job.artifacts, {"answer-helper": {"answer.md": b"the answer\n"}, "files-helper": {"unique-name.txt": b"unique\r\0words"}})
+        self.assertNotIn("unique", self.said + self.shown)
+        job = self.go("echo x >/run/agent/files/unique-name.txt; cp /run/agent/keys/claude /run/agent/files/unique; echo the answer")
+        self.failed(job, "unsaved work", "the files that the agent hands over were refused: one holds what looks like a key")
+        self.assertEqual(job.artifacts, {"answer-helper": {"answer.md": b"the answer\n"}})
+        self.assertNotIn("unique", self.said + self.shown)
+        self.world.write_market(agent_json={})
+        job = self.go("mkdir /run/agent/files; echo x >/run/agent/files/x; echo the answer")
+        self.assertEqual((job.outputs["state"], list(job.artifacts)), ("answered", ["answer-helper"]), self.said)
+
     def test_the_time_limit(self):
         file = self.world.folder / "action/run"
         file.write_text(file.read_text().replace("+ 60 * int(", "+ 40 * int("))

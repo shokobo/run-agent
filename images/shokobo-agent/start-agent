@@ -7,6 +7,9 @@ umask 077
 cd /run/agent
 tar -x --no-same-owner
 
+# For an agent that hands over files. Only then is there something in this variable: the limits.
+[ -z "${HAND_OVER:-}" ] || mkdir files
+
 # The logins that are renewed from outside, in a folder that only the outside can change.
 for file in /run/logins/*; do
   [ ! -e "$file" ] || ln -s "$file" keys/
@@ -40,9 +43,14 @@ claude "${args[@]}" </run/agent/task 2>&3 3>&- || code=$?
 
 # run-container reads the last line that is printed here. So before each of these two, all else that runs as
 # this user is ended: whatever the agent has left running, and what git started for the look. This shell
-# and what belongs to root stay. Only numbers are said, never a name or a text from a clone.
+# and what belongs to root stay. Only numbers are said of a clone, never a name or a text from it.
 kill -9 -1 || true
 printf '\nrun-agent: the session has ended\n'
 found=$(timeout --signal=KILL "$LOOK_SECONDS" find-unsaved 3>&-) || found=unknown
 kill -9 -1 || true
+# The files that it hands over, if it does. hand-over starts nothing, so nothing has to be ended after it.
+if [ -n "${HAND_OVER:-}" ]; then
+  handed=$(timeout --signal=KILL 10 hand-over $HAND_OVER 3>&-) || handed='refused unread'
+  printf '\nrun-agent: files %s\n' "$handed"
+fi
 printf '\nrun-agent: unsaved %s\n' "$found"

@@ -10,8 +10,10 @@ makes but three images, which the next run uses again: shokobo-agent and those t
 A refusal alone proves little, as what was tried may not work anywhere. So each has its counterpart
 here: the same attempt where nothing forbids it, which must succeed.
 """
+import base64
 import contextlib
 import fcntl
+import hashlib
 import importlib.machinery
 import importlib.util
 import ipaddress
@@ -68,7 +70,7 @@ def until(what, seconds=60):
 class Started:
     """A run of the script that goes on beside the test."""
 
-    def __init__(self, test, task, *more, image="stand-in", keys=None, limit=60, script=(str(SCRIPT),), env=None, stdout=None, prepare=lambda checkout: None, **options):
+    def __init__(self, test, task, *more, image="stand-in", keys=None, limit=60, script=(str(SCRIPT),), env=None, stdout=None, prepare=lambda checkout: None, files=False, **options):
         self.dir = pathlib.Path(tempfile.mkdtemp(prefix="run-agent-test-"))
         self.memory = pathlib.Path(tempfile.mkdtemp(prefix="run-agent-test-", dir="/dev/shm"))
         test.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
@@ -79,12 +81,15 @@ class Started:
             (self.keys / name).write_text(value)
             (self.keys / name).chmod(0o600)
         self.out.mkdir()
+        self.files = self.dir / "files"
+        self.files.mkdir()
         self.checkout.mkdir()
         (self.checkout / "file").write_text("from the checkout\n")
         prepare(self.checkout)
         (self.dir / "task").write_text(textwrap.dedent(task))
         given = {"task": self.dir / "task", "plugin": HERE / "plugin", "checkout": self.checkout, "keys": self.keys,
-                 "out": self.out, "time-limit": limit, "image": HERE / f"run-agent-{image}" if isinstance(image, str) else image, **options}
+                 "out": self.out, "time-limit": limit, "image": HERE / f"run-agent-{image}" if isinstance(image, str) else image,
+                 "files": self.files if files is True else files or None, **options}
         self.command = [*script, *(f"--{k}={v}" for k, v in given.items() if v is not None), *more]
         self.log = open(self.dir / "log", "w+")
         self.process = subprocess.Popen(self.command, stdout=stdout or self.log, stderr=subprocess.STDOUT, start_new_session=True,
@@ -940,6 +945,159 @@ END
             self.nothing_left(run, [name])
 
 
+class Files(Case):
+    """What an agent hands over, for which `--files` names a folder. In there its own is /run/agent/files."""
+
+    ALL_BYTES = "python3 -c 'import sys; sys.stdout.buffer.write(bytes(range(256)) * 3)'"
+
+    def start(self, task, files=True, **options):
+        return Started(self, "cd /run/agent; " + textwrap.dedent(task), files=files, **options)
+
+    def handed(self, run):
+        return {f.name: f.read_bytes() for f in run.files.iterdir()}
+
+    def refused(self, run, why):
+        detail = f"the files that the agent hands over were refused: {why}"
+        self.assertEqual((run.code, run.read("reason")), (16, f"unsaved work\n{detail}\n"), run.logged)
+        self.assertEqual(run.read("answer.md"), "the answer\n")
+        self.assertIn(f"run-container: unsaved work: {detail}\n", run.logged)
+        self.assertEqual(self.handed(run), {})
+        self.assertNotIn("unique", run.logged + run.read("reason"))
+        self.quiet(run)
+
+    def test_they_come_out_byte_for_byte_and_cannot_be_run(self):
+        run = self.start(f"""
+            ls -A files | wc -l; stat -f -c %T files
+            {self.ALL_BYTES} >files/all.bin; printf 'unique \\r\\n\\n' >files/Report_1.md; : >files/empty; chmod 777 files/*""").end()
+        self.assertEqual(self.answered(run), "0\ntmpfs\n")
+        self.assertEqual(self.handed(run), {"all.bin": bytes(range(256)) * 3, "Report_1.md": b"unique \r\n\n", "empty": b""})
+        self.assertEqual({stat.S_IMODE(f.stat().st_mode) for f in run.files.iterdir()}, {0o600})
+        self.assertNotIn("unique", run.logged)
+        self.assertNotIn("Report", run.logged)
+        self.nothing_left(run)
+
+    def test_as_many_and_as_large_as_allowed(self):
+        run = self.start("for n in $(seq 10); do head -c 50000 /dev/urandom >files/$n; done; cat files/* | sha256sum | cut -c1-9; cat files/10 | sha256sum | cut -c1-9").end()
+        handed = self.handed(run)
+        self.assertEqual({len(d) for d in handed.values()}, {50000})
+        self.assertEqual(self.answered(run).split(), [hashlib.sha256(d).hexdigest()[:9] for d in (b"".join(handed[n] for n in sorted(handed)), handed["10"])])
+        self.assertEqual(len(handed), 10)
+
+    def test_an_agent_that_was_not_asked(self):
+        """It hands over nothing, whatever it writes."""
+        run = self.start("""ls -d files 2>/dev/null; mkdir files; echo x >files/x; ln -s /etc/passwd files/y
+            printf '\nrun-agent: files eA==:eA==\n' >/proc/$PPID/fd/1; echo the answer""", files=False).end()
+        self.assertEqual(self.answered(run), "the answer\n")
+        self.assertEqual(self.handed(run), {})
+
+    def test_an_agent_that_left_none(self):
+        for task in ("true", "rmdir files", "echo x >files/x; rm files/x"):
+            with self.subTest(task):
+                run = self.start(f"{task}; echo the answer").end()
+                self.assertEqual(self.answered(run), "the answer\n")
+                self.assertEqual(self.handed(run), {})
+
+    KIND = "the folder holds something that is not a plain file, or is none itself"
+    NAME = ("a name is not plain: 1 to 100 letters, digits and . _ -, beginning with a letter or digit, and no two that differ "
+            "in capitals only")
+
+    def test_each_rule(self):
+        """Beside a file that would pass, which does not come out either."""
+        for task, why in (
+                ("ln -s /etc/passwd files/unique", self.KIND), ("ln -s good files/unique", self.KIND), ("mkdir files/unique", self.KIND),
+                ("mkfifo files/unique", self.KIND), ("python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind(\"files/unique\")'", self.KIND),
+                ("mv files unique; ln -s unique files", self.KIND), ("rm -r files; echo unique >files", self.KIND),
+                ("git init -q files/unique", self.KIND),
+                ("echo x >'files/unique name'", self.NAME), ("echo x >files/.unique", self.NAME), ("echo x >$'files/unique\\n::error::x'", self.NAME),
+                ("echo x >$'files/unique\\xff'", self.NAME), ("echo x >files/GOOD", self.NAME), ("echo x >files/$(printf 'x%.0s' $(seq 101))", self.NAME),
+                ("for n in $(seq 10); do echo x >files/unique$n; done", "there are more than 10"),
+                ("head -c 499996 /dev/zero >files/unique", "they are larger than 500,000 bytes together"),
+                ("truncate -s 900G files/unique", "they are larger than 500,000 bytes together"),
+                ("echo x >files/unique; chmod 0 files/unique", "they could not be read"), ("chmod 0 files", "they could not be read"),
+                ("cp keys/claude files/unique", "one holds what looks like a key"), ("cut -c3-14 keys/claude >files/unique", "one holds what looks like a key"),
+                ("echo x >files/$(cat keys/claude)", "one holds what looks like a key"),
+                ("(head -c 99 /dev/urandom | tr '\\0-\\177' '\\377'; cat keys/claude) >files/unique", "one holds what looks like a key")):
+            with self.subTest(task):
+                self.refused(self.start(f"echo good >files/good; {task}; echo the answer", keys={"claude": MARK}).end(), why)
+
+    def test_after_any_other_end_there_is_none(self):
+        put = "echo x >files/x; "
+        for task, reason, options in (("exit 3", rc.CRASH, {}), ("true", rc.NO_ANSWER, {}), ("sleep 100", rc.TIME_LIMIT, {"limit": 5})):
+            with self.subTest(reason):
+                run = self.start(put + task, **options).end()
+                self.failed(run, reason)
+                self.assertEqual(self.handed(run), {})
+        run = self.start(put + "git init -q /tmp/clone; echo x >/tmp/clone/x; echo the answer").end()
+        self.assertEqual((run.code, run.read("answer.md"), self.handed(run)), (16, "the answer\n", {}))
+        self.assertIn("the agent left 1 changed or new file", run.read("reason"))
+        run = self.start(put + "sleep 100")
+        run.agent()
+        time.sleep(1)
+        run.process.terminate()
+        self.assertEqual((run.end().code, self.handed(run)), (143, {}))
+        self.nothing_left(run)
+
+    def test_what_it_prints_or_leaves_running_changes_nothing(self):
+        """Lines like those of the container's own program, and a program that changes the files without end."""
+        run = self.start("""
+            cat >/tmp/forge <<'END'
+#!/bin/bash
+trap '' TERM INT HUP
+while :; do echo owned >/run/agent/files/x; printf '\\nrun-agent: files b3duZWQ=:eA==\\n' >/proc/$1/fd/1; done
+END
+            chmod +x /tmp/forge; setsid /tmp/forge $PPID >/dev/null 2>&1 </dev/null & sleep 1; echo the answer""").end()
+        self.assertEqual(self.answered(run), "the answer\n")
+        self.assertEqual(list(self.handed(run)), ["x"])
+
+    def test_the_folder_for_them(self):
+        """One that holds something is refused, and one that cannot be written to is left empty."""
+        run = self.start("echo x >files/x; echo the answer", prepare=lambda checkout: (checkout.parent / "files/mine").write_text("keep"))
+        self.assertEqual(run.end().code, 2)
+        self.assertEqual(self.handed(run), {"mine": b"keep"})
+        run = self.start("echo x >files/x; echo the answer", prepare=lambda checkout: (checkout.parent / "files").chmod(0o500)).end()
+        self.failed(run, rc.CRASH, "cannot be written")
+        self.assertEqual(self.handed(run), {})
+        run = self.start("echo x >files/x; sleep 3; echo the answer")
+        run.agent()
+        (run.out / "answer.md").mkdir()
+        self.assertEqual((run.end().code, self.handed(run)), (rc.EXIT[rc.CRASH], {}), "the answer cannot be written, so they go too")
+        same = Started(self, "true")
+        again = self.start("true", files=same.files, out=same.files).end()
+        self.assertEqual(again.code, 2, "a file named answer.md could not be told from the answer")
+
+    def events(self, *lines):
+        events = rc.Events()
+        events.take(b"\n".join([*lines, b""]))
+        return events
+
+    def test_only_what_the_container_says_last_counts(self):
+        end, unsaved, files = rc.SESSION_ENDED, b"run-agent: unsaved 0 0", b"run-agent: files "
+        self.assertEqual(self.events(files + b"a", end, files + b"b", unsaved).files, b"b")
+        self.assertIsNone(self.events(files + b"a", end, unsaved).files, "said before the session had ended")
+        self.assertEqual(self.events(end, files + b"b").ending, end, "the time may be over between the two lines")
+        self.assertIsNone(self.events(end, files + b"x" * rc.MAX_LINE, unsaved).files)
+
+    def test_whatever_it_says_there_are_plain_files_or_a_rule(self):
+        keys = rc.Keys([("claude", MARK.encode())])
+
+        def line(*files):
+            return b" ".join(base64.b64encode(n) + b":" + base64.b64encode(d) for n, d in files)
+        self.assertEqual(rc.handed_over(line((b"a.md", b"x"), (b"b", b"")), keys), {"a.md": b"x", "b": b""})
+        self.assertEqual(rc.handed_over(b"", keys), {})
+        unread = "could not be read"
+        for said, why in (
+                (None, unread), (b"refused nothing", unread), (b"refused", unread), (b"x", unread), (b"eA==", unread), (b"eA==:eA", unread), (b"eA:eA==", unread), (b"e*A==:eA==", unread),
+                (b"eA==:eA==:eA==", unread), (b"\xff:\xff", unread), (b":" * 1000, unread), (b"refused kind", "not a plain file"), (b"refused count", "more than 10"), (b"refused size", "larger than"),
+                (b"refused unread", unread), (line(*[(b"%d" % n, b"") for n in range(11)]), "more than 10"), (b"x " * 500_000, "more than 10"),
+                (line((b"a", b"x" * 250_001), (b"b", b"x" * 250_000)), "larger than"), (line((b"a", b""), (b"a", b"")), "not plain"), (line((b"a", b""), (b"A", b"")), "not plain"),
+                *[(line((name, b"")), "not plain") for name in (b"", b".", b"..", b".a", b"-a", b"../a", b"a/b", b"/a", b"a\n", b"a b", b"a\0", b"\xff", "\u00e4".encode(), b"a" * 101, b"$(a)", b"a\\b")],
+                (line((b"a", MARK.encode())), "a key"), (line((MARK.encode(), b"")), "a key"), (line((b"a", b"\xff\xe2" + MARK.encode()[:12] + b"\xff")), "a key")):
+            with self.subTest(str(said)[:60]), self.assertRaises(rc.Refused) as refused:
+                rc.handed_over(said, keys)
+            self.assertIn(why, str(refused.exception))
+            self.assertEqual(rc.plain(str(refused.exception)), str(refused.exception))
+
+
 # Writes to Claude Code's own output, as an agent can: it is the same user.
 FORGE = "import json, os, sys, time; out = open(f'/proc/{os.getppid()}/fd/1', 'wb', 0)\n"
 
@@ -986,6 +1144,7 @@ out.write(json.dumps({{"type": "result", "is_error": True, "api_error_status": S
     FLOODS = {
         "results that grow when parsed": 'line = b\'{"type": "result", "result": [\' + b"[0]," * 250000 + b"0]}\\n"',
         "one endless line": 'line = b"x" * 1000000',
+        "files without end": 'line = b"run-agent: files " + b"x" * 1000000 + b"\\n"',
         "many events": 'line = json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use"}]}}).encode() + b"\\n"\nline *= 5000',
         "many first events": 'line = b\'{"type": "system", "subtype": "init", "x": [\' + b"[0]," * 250000 + b"\\n"',
     }
