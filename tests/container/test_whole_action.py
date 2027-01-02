@@ -123,6 +123,39 @@ class Whole(ActionCase):
         job = self.go("mkdir /run/agent/files; echo x >/run/agent/files/x; echo the answer")
         self.assertEqual((job.outputs["state"], list(job.artifacts)), ("answered", ["answer-helper"]), self.said)
 
+    def test_its_own_program_handles_its_output(self):
+        """After the container is gone, with a key that was never in it."""
+        w, seen = self.world, []
+        w.keys["agent-helper-posts"] = b"marked-posts-0123456789"
+        w.write_market({"plugins/helper/after/main.py": textwrap.dedent("""
+            import sys
+            from pathlib import Path
+            files, answer, keys, report = map(Path, sys.argv[2::2])
+            key = (keys / "posts").read_text()
+            report.write_text(f"{[f.name for f in files.iterdir()][0]} {(files / 'post.txt').read_text().strip()} {len(answer.read_text().split())} {len(key)}\\n{key}\\n")""")},
+                       agent_json={"files": True, "after": {"secrets": ["posts"]}})
+        answer = w.answer
+
+        def watched(method, url, login, body):
+            if "agent-helper-posts" in url.path:
+                seen.append(self.containers())
+            return answer(method, url, login, body)
+        w.answer = watched
+        task = """
+            echo words >/run/agent/files/post.txt; ls /run/agent/keys /run/agent/plugins/2/after | tr '\\n' ' '
+            grep -rl marked-posts /run/agent /tmp /home/node /checkout 2>/dev/null; env | grep -c marked-posts || true"""
+        job = self.go(task)
+        self.assertEqual(job.outputs, {"state": "answered", "reason": ""}, self.said)
+        self.assertEqual(seen, [[]], "its key is read once, after the container is gone")
+        self.assertEqual(job.artifacts["files-helper"], {"post.txt": b"words\n"})
+        found = job.artifacts["answer-helper"]["answer.md"].decode()
+        self.assertEqual(found.split(), "/run/agent/keys: chat claude gcp_service_account github_app zulip_bot /run/agent/plugins/2/after: main.py 0".split())
+        self.assertEqual(job.artifacts["report-helper"]["report.txt"].decode(), f"post.txt words {len(found.split())} 23\n(1 with a key in it left out)\n")
+        self.assertIn("posts 1", self.said)
+        job = self.go("git init -q /tmp/x; echo x >/tmp/x/x; echo the answer")
+        self.failed(job, "unsaved work")
+        self.assertEqual(len(seen), 1)
+
     def test_the_time_limit(self):
         file = self.world.folder / "action/run"
         file.write_text(file.read_text().replace("+ 60 * int(", "+ 40 * int("))

@@ -1,0 +1,244 @@
+#!/usr/bin/env -S python3 -I
+"""The step after the answer and the files are kept: starts the agent's own program, after/main.py of its
+plugin, which handles them with keys that the agent never gets.
+
+Three processes. This one hears GitHub's signals and keeps the time. The overseer, in a session of its own,
+does no work: whatever its worker starts and leaves behind becomes its child, so it can end all of it, and it
+does when the work is done, when it is told to, and when this process is gone, also when that was killed.
+The worker reads the keys and starts the program.
+"""
+import contextlib
+import ctypes
+import fcntl
+import json
+import os
+import select
+import signal
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from step import CANCELLED, CRASH, KEYS_IN, NO_KEY, NOT_HANDLED, Failed, main, output, plain, removed  # noqa: E402
+
+import after  # noqa: E402
+import dumps  # noqa: E402
+from common import Stop  # noqa: E402
+from keys import Store  # noqa: E402
+from recognised import Keys  # noqa: E402
+
+LIMIT = 10 * 60  # seconds for the keys and the program together. README.md says it, and what the job needs for it
+GONE = 10  # seconds for what was killed to be gone
+REPORT_READ, REPORT_LINES, REPORT_LINE = 1_000_000, 40, 300  # bytes, lines, characters
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+PARENT = os.getppid()
+LIBC = ctypes.CDLL(None)
+DEATH_SIGNAL, SUBREAPER = 1, 36  # PR_SET_PDEATHSIG, PR_SET_CHILD_SUBREAPER
+
+
+def end_with(parent):
+    """In a new process: it ends when its parent does."""
+    LIBC.prctl(DEATH_SIGNAL, signal.SIGKILL, 0, 0, 0)
+    if os.getppid() != parent:
+        os._exit(1)
+
+
+# --- The worker ---------------------------------------------------------------------------------------------
+
+def work(memory, handling, tell):
+    """Reads the keys, then runs the program. What it finds out goes to the first process by `tell`."""
+    plan = after.read_plan(memory / after.FOLDER)
+    keys, files, scratch, signed_in = (handling / name for name in ("keys", "files", "scratch", "store"))
+    for folder in (keys, files, scratch, signed_in):
+        folder.mkdir()
+    if plan["secrets"]:
+        store = Store(plan["store"], plan["store_settings"], plan["agent"], signed_in)
+        store.login()
+        for name in plan["secrets"]:
+            (keys / name).write_bytes(store.read(name, given=False))
+        tell(versions=", ".join(f"{key} {number}" for key, number in sorted(store.versions.items())))
+    if not removed(signed_in, GONE):  # the login that read them is not for the program
+        raise Stop(CRASH, "the login at the store of keys could not be removed")
+    handed_over = memory / "files"
+    me = os.getpid()
+    # Of this step's environment it gets PATH alone. Its errors could repeat a key, so nobody keeps them.
+    env = {"PATH": os.environ.get("PATH", os.defpath), "LANG": "C.UTF-8", "HOME": str(scratch), "TMPDIR": str(scratch), **plan["values"]}
+    tell(started=True)
+    program = subprocess.Popen([sys.executable, "-I", str(memory / after.FOLDER / after.PROGRAM), "--files", str(handed_over if handed_over.is_dir() else files),
+                                "--answer", str(memory / "answer/answer.md"), "--keys", str(keys), "--report", str(handling / "report")],
+                               env=env, cwd=scratch, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               preexec_fn=lambda: end_with(me))
+    tell(code=program.wait())
+
+
+def worker(memory, handling, said, overseer):
+    """Never returns."""
+    try:
+        end_with(overseer)
+        for number in SIGNALS:
+            signal.signal(number, signal.SIG_DFL)
+
+        def tell(**what):
+            os.write(said, json.dumps(what).encode() + b"\n")
+        try:
+            work(memory, handling, tell)
+        except Stop as e:
+            tell(reason=e.reason, text=str(e))
+        except Exception as e:  # noqa: BLE001 - its own text could repeat a key
+            tell(reason=CRASH, text=f"an error in the action itself, {type(e).__name__}")
+    finally:
+        os._exit(0)
+
+
+# --- The overseer -------------------------------------------------------------------------------------------
+
+def end_children():
+    """Ends all that is left of the worker, its programs and theirs. A process whose parent ended is a child
+    of this one, so when this one has none, nothing is left. Whether that came about."""
+    me, until = str(os.getpid()), time.monotonic() + GONE
+    while time.monotonic() < until:
+        for entry in os.listdir("/proc"):
+            if entry.isdecimal():
+                with contextlib.suppress(OSError, IndexError):
+                    if Path("/proc", entry, "stat").read_text(errors="replace").rpartition(")")[2].split()[1] == me:
+                        os.kill(int(entry), signal.SIGKILL)
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def read_report(handling):
+    """What the program reports, in lines that hold no key and nothing that means something to who reads them."""
+    try:
+        # Whatever the program has put there, this does not wait, and follows no link.
+        file = os.open(handling / "report", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with open(file, "rb") as opened:
+            if not stat.S_ISREG(os.fstat(file).st_mode):
+                return []
+            data = opened.read(REPORT_READ + 1)
+    except OSError:
+        return []
+    if len(data) > REPORT_READ:
+        data = data[:REPORT_READ].rpartition(b"\n")[0]  # without a part of a line, which could be a part of a key
+    keys = {file.name: file.read_bytes() for file in (handling / "keys").iterdir()} if (handling / "keys").is_dir() else {}
+    known = Keys(keys.items())
+    # And each line of a key as it stands, however short: a key that is not recognised as one is no less secret.
+    whole = [line.strip() for key in keys.values() for line in key.decode("utf-8", "replace").splitlines() if line.strip(" \t{}[],")]
+    lines, with_key = [], 0
+    for line in data.decode("utf-8", "replace").splitlines():
+        if known.in_it(line) or any(part in line for part in whole):
+            with_key += 1
+        elif plain(line):
+            lines.append(plain(line, REPORT_LINE))
+    left_out = [f"({len(lines) - REPORT_LINES} more lines are left out)"] if len(lines) > REPORT_LINES else []
+    return [*lines[:REPORT_LINES], *left_out, *([f"({with_key} with a key in it left out)"] if with_key else [])]
+
+
+def overseer(memory, handling, told, said):
+    """Never returns. `told` ends when the first process does, or wants all of this to end."""
+    try:
+        os.setsid()
+        for number in SIGNALS:
+            signal.signal(number, signal.SIG_IGN)
+        LIBC.prctl(SUBREAPER, 1, 0, 0, 0)
+        me, its_worker = os.getpid(), os.fork()
+        if its_worker == 0:
+            os.close(told)
+            worker(memory, handling, said, me)
+        while not select.select([told], [], [], 0.05)[0] and not os.waitid(os.P_PID, its_worker, os.WEXITED | os.WNOWAIT | os.WNOHANG):
+            pass
+        gone = end_children()
+        with contextlib.suppress(Exception):
+            if lines := read_report(handling):
+                (memory / "report").mkdir()
+                (memory / "report/report.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        if removed(handling, GONE) and gone:
+            os.write(said, b'{"gone": true}\n')
+    finally:
+        os._exit(0)
+
+
+# --- The first process --------------------------------------------------------------------------------------
+
+def oversee(memory, handling, signals):
+    """What the worker and the overseer said, and whether the time was over."""
+    until, late = time.monotonic() + LIMIT, False
+    told, line = os.pipe()
+    said_out, said = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(line)
+        os.close(said_out)
+        overseer(memory, handling, told, said)
+    os.close(told)
+    os.close(said)
+    while not os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT | os.WNOHANG):
+        if not signals and os.getppid() != PARENT:
+            signals.append(signal.SIGTERM)
+        late = late or not signals and time.monotonic() >= until
+        if line is not None and (signals or late):
+            os.close(line)
+            line = None
+        time.sleep(0.02)
+    os.waitpid(child, 0)
+    if line is not None:
+        os.close(line)
+    with open(said_out, "rb") as file:
+        found = {}
+        for row in file:
+            found |= json.loads(row)
+    return found, late
+
+
+def handle():
+    signals = []
+    for number in SIGNALS:
+        signal.signal(number, lambda n, _: signals.append(n))
+    given = os.environ.get
+    if not given("ARTIFACT") or given("FILES") and not given("FILES_ARTIFACT"):
+        return  # the last step says that they were not kept
+    try:
+        dumps.keep_out()
+    except dumps.Unsafe as e:
+        raise Failed(CRASH, f"{e}. So the output was not handled") from None
+    memory = Path(os.environ["MEMORY"])
+    lock = os.open(memory, os.O_RDONLY)  # never closed: `keeper` removes the keys when nobody has it any more
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    for name in KEYS_IN:  # `keeper` has done so. The program gets no key or login of the agent's, even if it has not
+        if not removed(memory / name, GONE):
+            raise Failed(CRASH, "the keys of the agent could not be removed, so its output was not handled")
+    handling = memory / "handling"
+    handling.mkdir()
+    found, late = oversee(memory, handling, signals)
+    clean = removed(handling, GONE) and found.get("gone")
+    if (memory / "report").is_dir():
+        output(report="yes")
+    started, code = found.get("started"), found.get("code")
+    part = "; a part of what it does may be done" + ("" if clean else ", and something that it left running or wrote may still be there")
+    if code == 0 and clean:
+        output(handled="yes", versions=found.get("versions", ""))
+    elif found.get("reason"):
+        raise Failed(found["reason"], found["text"])
+    elif code:
+        raise Failed(NOT_HANDLED, f"{after.PROGRAM} ended with {f'signal {-code}' if code < 0 else f'exit code {code}'}{part}")
+    elif code == 0:
+        raise Failed(CRASH, f"the output was handled, but what {after.PROGRAM} left running or wrote could not be removed")
+    elif signals:
+        raise Failed(CANCELLED, f"while {after.PROGRAM} was at work{part}" if started else f"before {after.PROGRAM} was started")
+    elif late and started:
+        raise Failed(NOT_HANDLED, f"{after.PROGRAM} was still at work after {LIMIT // 60} minutes{part}")
+    elif late:
+        raise Failed(NO_KEY, f"the keys of {after.PROGRAM} could not be read within {LIMIT // 60} minutes, so it was not started")
+    else:
+        raise Failed(NOT_HANDLED, f"what watches over {after.PROGRAM} was ended from outside{part if started else ''}")
+
+
+if __name__ == "__main__":
+    sys.exit(main(handle))

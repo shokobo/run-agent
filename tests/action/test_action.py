@@ -3,6 +3,7 @@
 shell take the place of `run-container`; tests/container/test_whole_action.py has the real one.
 """
 import contextlib
+import http.server
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -34,6 +36,7 @@ TEXTS = ["it's \"quoted\"", "$(touch canary)", "`touch canary`", "x; touch canar
 class Case(unittest.TestCase):
     maxDiff = None
     MAY_KEEP_THE_ANSWER = ("unsaved work",)
+    MAY_KEEP_FILES_TOO = False
 
     def setUp(self):
         self.world = w = World()
@@ -67,17 +70,19 @@ class Case(unittest.TestCase):
         self.assertEqual([str(p) for p in self.world.folder.rglob("canary")], [])
         self.assertEqual(job.ran[-1], "end")
         state, reason = job.outputs["state"], job.outputs["reason"]
+        of_the_agent = [name for name in job.artifacts if not name.startswith("report-")]
         if state == "answered":
             agent = job.inputs["agent"]
             self.assertEqual((job.conclusion, reason), ("success", ""), self.said)
-            self.assertIn(list(job.artifacts), ([f"answer-{agent}"], [f"answer-{agent}", f"files-{agent}"]))
+            self.assertIn(of_the_agent, ([f"answer-{agent}"], [f"answer-{agent}", f"files-{agent}"]))
         else:
             self.assertEqual(state, "failed", self.said)
             self.assertIn(job.conclusion, ("failure", "cancelled"))
-            self.assertIn(reason, ("no key", "no plugin", "usage limit", "time limit", "crash", "ended without an answer", "unsaved work", "cancelled"))
+            self.assertIn(reason, ("no key", "no plugin", "usage limit", "time limit", "crash", "ended without an answer", "unsaved work", "output not handled", "cancelled"))
             self.assertIn(f"| Reason | `{reason}` |", self.shown)
-            self.assertIn(list(job.artifacts), ([], [f"answer-{job.inputs['agent']}"]) if reason in self.MAY_KEEP_THE_ANSWER else ([],))
-        for kind, name in (("Answer", "answer"), ("Files", "files")):
+            may = ([], [f"answer-{job.inputs['agent']}"]) if reason in self.MAY_KEEP_THE_ANSWER else ([],)
+            self.assertIn(of_the_agent, [*may, *([*a, f"files-{job.inputs['agent']}"] for a in may if self.MAY_KEEP_FILES_TOO)])
+        for kind, name in (("Answer", "answer"), ("Files", "files"), ("Report", "report")):
             name = f"{name}-{job.inputs['agent']}"
             self.assertEqual(f"| {kind} | the artifact `{name}` of this run |" in self.shown, name in job.artifacts)
         self.assertIn(f"| State | `{state}` |", self.shown)
@@ -292,6 +297,338 @@ class HandsOverFiles(Shell):
             with self.subTest(when):
                 job = self.job(cancel=lambda at, w=when: at == (w, "keep-files"))
                 self.assertEqual((job.outputs, list(job.artifacts)), ({"state": "failed", "reason": "cancelled"}, ["answer-helper"]), self.said)
+
+
+class HandlesItsOutput(Shell):
+    """An agent whose plugin has a program for its output, after/main.py."""
+
+    MAY_KEEP_THE_ANSWER = ("unsaved work", "output not handled", "no key", "crash", "cancelled")
+    MAY_KEEP_FILES_TOO = True
+    # It writes down all that it was given. The lines of a test come after that.
+    PROGRAM = """
+import argparse, json, os, signal, subprocess, sys, time
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent))
+from beside import WORD
+ap = argparse.ArgumentParser()
+for name in ("files", "answer", "keys", "report"):
+    ap.add_argument(f"--{name}", type=Path, required=True)
+given = ap.parse_args()
+folder = Path("WORLD")
+def read(at):
+    return {file.name: file.read_bytes().decode("latin-1") for file in at.iterdir()}
+(folder / "program").write_text(json.dumps({"files": read(given.files), "answer": given.answer.read_text(), "keys": read(given.keys), "word": WORD, "env": dict(os.environ),
+    "cwd": [os.getcwd(), os.listdir()], "arguments": sys.orig_argv, "memory": sorted(str(p.relative_to(given.answer.parent.parent)) for p in given.answer.parent.parent.rglob("*"))}))
+def end_above(which):
+    "Ends one of the action's three processes: 0 is the worker, 2 the step. Never any other."
+    number, found = os.getppid(), []
+    while len(found) <= which:
+        assert b"action/handle" in Path(f"/proc/{number}/cmdline").read_bytes()
+        found.append(number)
+        number = int(Path(f"/proc/{number}/stat").read_text().rpartition(")")[2].split()[1])
+    os.kill(found[which], 9)
+def leave(ignores=""):
+    "A process in a session of its own, whose parent is gone."
+    code = f"import os, signal, sys, time; os.fork() and os._exit(0); os.setsid(); os.fork() and os._exit(0); {ignores}; open(sys.argv[1], 'w').close(); time.sleep(60)"
+    subprocess.run([sys.executable, "-c", code, str(folder / "left")])
+    while not (folder / "left").exists():
+        time.sleep(0.01)
+"""
+    REPORTS = 'given.report.write_text("Posted: https://social.example/post/1")'
+
+    def setUp(self):
+        super().setUp()
+        self.key = self.world.keys["agent-helper-posts"] = b"marked-posts-" + os.urandom(8).hex().encode()
+        self.does(self.REPORTS)
+        self.how(f'printf "unique words" >"$files/post.txt"; {self.ANSWER}')
+
+    def does(self, lines, files=True, secrets=("posts",)):
+        self.world.write_market({"plugins/helper/after/main.py": self.PROGRAM.replace("WORLD", str(self.world.folder)) + lines + "\n",
+                                 "plugins/helper/after/beside.py": "WORD = 'beside'\n"}, agent_json={"files": files, "after": {"secrets": list(secrets)}})
+
+    def saw(self):
+        return json.loads((self.world.folder / "program").read_text())
+
+    def not_started(self, key_read=False):
+        self.assertFalse((self.world.folder / "program").exists())
+        self.assertEqual(self.key_was_read(), key_read)
+
+    def key_was_read(self):
+        return any("agent-helper-posts" in path for _, path, _ in self.world.requests)
+
+    def test_it_gets_what_was_handed_over_and_its_keys_and_nothing_else(self):
+        w = self.world
+        job = self.job()
+        self.assertEqual(job.outputs, {"state": "answered", "reason": ""}, self.said)
+        self.assertEqual(job.artifacts, {"answer-helper": {"answer.md": b"The answer is forty-two.\n"}, "files-helper": {"post.txt": b"unique words"},
+                                         "report-helper": {"report.txt": b"Posted: https://social.example/post/1\n"}})
+        self.assertIn("| Output | handled by the agent's own program |\n| Report | the artifact `report-helper` of this run |\n"
+                      "| It reports | `Posted: https://social.example/post/1` |\n", self.shown)
+        saw = self.saw()
+        self.assertEqual((saw["files"], saw["answer"], saw["keys"], saw["word"]),
+                         ({"post.txt": "unique words"}, "The answer is forty-two.\n", {"posts": self.key.decode()}, "beside"))
+        interpreter, isolated, program, *options = saw["arguments"]
+        self.assertEqual((Path(interpreter).is_absolute(), isolated, program[-14:], options[::2]), (True, "-I", "/after/main.py", ["--files", "--answer", "--keys", "--report"]))
+        self.assertEqual((saw["cwd"][1], saw["env"]), ([], {"PATH": self.environment["PATH"], "LANG": "C.UTF-8", "HOME": saw["cwd"][0], "TMPDIR": saw["cwd"][0], "PRODUCT_CHANNEL": "a, b"}))
+        # No key or login of the agent's, none of the app's, and not the one that read its own keys.
+        self.assertEqual({p.split("/")[0] for p in saw["memory"]}, {"answer", "files", "handling", "program"})
+        self.assertEqual([p for p in saw["memory"] if p.startswith("handling/")], ["handling/files", "handling/keys", "handling/keys/posts", "handling/scratch"])
+        self.assertIn("used these versions of its keys: chat 1, claude 1, github-app 1, posts 1, zulip 1\n", self.said)
+        for text in (self.said, self.shown, job.echo):
+            self.assertNotIn("unique words", text)
+
+    def test_no_secret_of_the_steps_around_it_can_be_read_from_them(self):
+        """It runs as the same user as what starts it, whose environment can have a login made."""
+        self.does("""
+number, found = os.getppid(), []
+while number > 1:
+    try:
+        if b"ACTIONS_ID_TOKEN" in Path(f"/proc/{number}/environ").read_bytes():
+            found.append(Path(f"/proc/{number}/cmdline").read_bytes().decode())
+    except PermissionError:
+        pass
+    number = int(Path(f"/proc/{number}/stat").read_text().rpartition(")")[2].split()[1])
+(folder / "found").write_text(json.dumps(found))""")
+        self.assertEqual(self.job().outputs["state"], "answered", self.said)
+        self.assertEqual([c for c in json.loads((self.world.folder / "found").read_text()) if "action/" in c], [])
+
+    def test_its_keys_are_read_only_once_all_is_kept(self):
+        seen = []
+
+        def watched(job):
+            def upload(given):
+                seen.append((given["name"], self.key_was_read()))
+                return job.keep(given)
+            job.upload = upload
+        during = self.world.folder / "during"
+        self.how(f'cp -r "$renew/.." {during}; {self.ANSWER}; echo x >"$files/x"')
+        self.assertEqual(self.job(prepare_job=watched).outputs["state"], "answered", self.said)
+        self.assertEqual(seen, [("answer-helper", False), ("files-helper", False), ("report-helper", True)])
+        for file in during.rglob("*"):
+            self.assertFalse(file.is_file() and self.key in file.read_bytes(), file)
+        self.assertEqual(sorted(p.name for p in during.iterdir()), ["answer", "container", "files", "outside", "program"])
+
+    def test_it_is_started_also_when_nothing_was_handed_over(self):
+        self.how(self.ANSWER)
+        for files in (True, False):
+            with self.subTest(files=files):
+                self.does(self.REPORTS, files=files)
+                job = self.job()
+                self.assertEqual((job.outputs["state"], list(job.artifacts)), ("answered", ["answer-helper", "report-helper"]), self.said)
+                self.assertEqual(self.saw()["files"], {})
+                self.assertIn("posts 1", self.said)
+
+    def test_it_needs_no_key_and_no_report(self):
+        self.does("", secrets=())
+        logins = len(self.world.logins)
+        job = self.job()
+        self.assertEqual((job.outputs["state"], list(job.artifacts)), ("answered", ["answer-helper", "files-helper"]), self.said)
+        self.assertEqual((self.saw()["keys"], len(self.world.logins) - logins), ({}, 3))  # prepare's alone
+        self.assertNotIn("It reports", self.shown)
+
+    def test_a_store_that_does_not_say_its_versions(self):
+        store = self.world.scripts / "stores/gcp"
+        store.write_text(store.read_text().replace('print(f"version={m[1]}", file=sys.stderr)', "pass"))
+        self.assertEqual(self.job().outputs["state"], "answered", self.said)
+        self.assertNotIn("::notice::", self.said)
+
+    def test_after_any_other_end_it_is_not_started_and_its_keys_are_not_read(self):
+        for reason, code in (("no key", 10), ("no plugin", 11), ("usage limit", 12), ("time limit", 13), ("crash", 14), ("ended without an answer", 15), ("unsaved work", 16)):
+            with self.subTest(reason):
+                self.how(f"""{self.ANSWER}; echo x >"$files/x"; printf '%s\\n' "{reason}" "as it says" >"$out/reason"; exit {code}""")
+                job = self.job()
+                self.failed(job, reason)
+                self.assertNotIn("handle", job.ran)
+                self.not_started()
+
+    def test_what_is_not_kept_is_not_handled(self):
+        for name in ("answer", "files"):
+            for done in (False, {"artifact-id": ""}):
+                with self.subTest(name, done=done):
+                    def upload(job, name=name, done=done):
+                        job.upload = lambda given: done if given["name"].startswith(name) else job.keep(given)
+                    self.failed(self.job(prepare_job=upload), "crash", "could not be kept")
+                    self.not_started()
+
+    def test_nothing_but_the_program_of_the_commit_is_started(self):
+        """Whatever has changed since in the clone, or in the plugin that the agent got."""
+        canary = f"open({str(self.world.folder / 'canary')!r}, 'w')"
+        self.how(f"""echo "{canary}" | tee "$(dirname "$keys")/plugins/helper/after/main.py" "$(dirname "$keys")/plugins/helper/after/beside.py" >/dev/null
+mkdir -p {self.workspace}/.agents/helper/after; echo "{canary}" | tee {self.workspace}/.agents/helper/after/main.py "$files/main.py" >/dev/null
+printf 'product: [' >{self.workspace}/.agents/config.yml; {self.ANSWER}""")
+        self.assertEqual(self.job().outputs["state"], "answered", self.said)
+        self.assertEqual(self.saw()["word"], "beside")
+
+    def test_a_plugin_without_the_program_that_it_asks_for(self):
+        self.world.git("rm", "-r", "--quiet", "plugins/helper/after")
+        self.world.commit()
+        self.failed(self.job(), "no plugin", "the plugin helper has no after/main.py, which its agent.json asks for")
+        self.assertFalse((self.world.folder / "arguments").exists())
+
+    def test_a_program_that_the_definition_does_not_ask_for(self):
+        self.world.write_market(agent_json={"files": True})
+        job = self.job()
+        self.assertEqual((job.outputs["state"], "handle" in job.ran), ("answered", False), self.said)
+        self.not_started()
+
+    def test_a_key_that_is_missing(self):
+        for value, says in ((b"", "the key agent-helper-posts is empty"), (None, "the key agent-helper-posts")):
+            with self.subTest(value):
+                if value is None:
+                    del self.world.keys["agent-helper-posts"]
+                else:
+                    self.world.keys["agent-helper-posts"] = value
+                job = self.job()
+                self.failed(job, "no key", says)
+                self.assertEqual(list(job.artifacts), ["answer-helper", "files-helper"])
+                self.not_started(key_read=True)
+
+    def test_it_fails(self):
+        for lines, says in (("sys.exit(3)", "after/main.py ended with exit code 3"), ("raise SystemExit(f'{WORD} unprinted')", "exit code 1"), ("os.kill(os.getpid(), 9)", "signal 9")):
+            with self.subTest(lines):
+                self.does(f"{self.REPORTS}; print('unprinted', given.keys, read(given.keys), flush=True); print('::error::unprinted', file=sys.stderr, flush=True); {lines}")
+                job = self.job()
+                self.failed(job, "output not handled", says)
+                self.assertEqual(list(job.artifacts), ["answer-helper", "files-helper", "report-helper"])
+                self.assertIn("| It reports | `Posted: https://social.example/post/1` |", self.shown)
+                self.assertNotIn("handled by the agent's own", self.shown)
+                self.assertNotIn("::notice::", self.said)
+                self.assertNotIn("unprinted", self.said + self.shown)
+
+    def seconds(self, number):
+        file = self.world.folder / "action/handle"
+        text = file.read_text()
+        self.assertEqual(text.count("LIMIT = 10 * 60 "), 1)
+        file.write_text(text.replace("LIMIT = 10 * 60 ", f"LIMIT = {number} "))
+
+    def test_it_is_over_its_time(self):
+        self.seconds(3)
+        self.does(f"{self.REPORTS}; leave('signal.signal(15, signal.SIG_IGN)'); signal.signal(15, signal.SIG_IGN); time.sleep(60)")
+        job = self.job()
+        self.failed(job, "output not handled", "after/main.py was still at work after")
+        self.assertEqual(list(job.artifacts), ["answer-helper", "files-helper", "report-helper"])
+
+    def test_the_keys_take_all_of_its_time(self):
+        self.seconds(2)
+        store = self.world.scripts / "stores/gcp"
+        store.write_text(store.read_text().replace("def read(name, project, kept):\n", "def read(name, project, kept):\n    if 'posts' in name:\n        __import__('time').sleep(60)\n"))
+        self.failed(self.job(), "no key", "could not be read within")
+        self.not_started()
+
+    def test_what_it_leaves_running_ends_with_it(self):
+        self.does(f"{self.REPORTS}; leave('signal.signal(15, signal.SIG_IGN)')")
+        self.assertEqual(self.job().outputs["state"], "answered", self.said)
+        self.assertTrue((self.world.folder / "left").exists())
+
+    def test_cancelled(self):
+        started = self.world.folder / "left"
+        for at_work, ending in ((lambda at: at == ("before", "handle"), None), (lambda at: at == ("in", "handle"), None),
+                                (lambda at: at == ("in", "handle") and self.key_was_read(), None),
+                                (lambda at: started.exists(), "while after/main.py was at work; a part of what it does may be done")):
+            with self.subTest(ending):
+                self.does(f"{self.REPORTS}; leave('signal.signal(15, signal.SIG_IGN)'); time.sleep(60)")
+                self.world.requests.clear()
+                job = self.job(cancel=at_work)
+                self.assertEqual((job.outputs, job.conclusion), ({"state": "failed", "reason": "cancelled"}, "cancelled"), self.said)
+                self.assertEqual(list(job.artifacts)[:2], ["answer-helper", "files-helper"])
+                if ending:
+                    self.assertIn(ending, self.shown)
+                    self.assertIn("report-helper", job.artifacts)
+
+    def test_its_step_is_killed(self):
+        """Only the step's own process, as GitHub does it, and by the program itself: so at work at that moment."""
+        self.does(f"{self.REPORTS}; leave('signal.signal(15, signal.SIG_IGN)'); end_above(2); time.sleep(60)")
+        self.failed(self.job(), "output not handled", "ended without saying why; a part of it may be done")
+
+    def test_one_that_watches_over_it_is_killed(self):
+        for which in (0, 1):
+            with self.subTest(which):
+                self.does(f"{self.REPORTS}; end_above({which}); time.sleep(60)")
+                self.failed(self.job(), "output not handled", "was ended from outside")
+
+    def test_the_report_is_plain_short_and_without_a_key(self):
+        key = self.key.decode()
+        for lines, kept in (
+                ([f"before {key}", f"{key[3:20]}", "fine", ""], ["fine", "(2 with a key in it left out)"]),
+                (["| a | `b` | <b>", "::error::x", "a\0b", "\u202e \x1b[1m"], ["? a ? ?b? ? ?b?", "::error::x", "a?b", "? ?1m"]),
+                (["x" * 1000, *map(str, range(50))], ["x" * 300, *map(str, range(39)), "(11 more lines are left out)"])):
+            with self.subTest(lines=str(lines)[:40]):
+                self.does(f"given.report.write_text({chr(10).join(lines)!r})")
+                job = self.job()
+                self.assertEqual(job.outputs["state"], "answered", self.said)
+                self.assertEqual(job.artifacts["report-helper"]["report.txt"].decode().splitlines(), kept)
+                self.assertEqual(re.findall(r"It reports \| `(.*)` \|", self.shown), kept)
+                self.assertEqual(len(re.findall(r"^\s*::", self.said, re.M)), 1, "the notice alone")
+        self.world.keys["agent-helper-posts"] = b"name\nab#c\n"
+        self.does("given.report.write_text('refused: ab#c\\nfine')")
+        self.assertEqual(self.job().artifacts["report-helper"]["report.txt"], b"fine\n(1 with a key in it left out)\n")
+
+    def test_a_report_that_is_no_plain_file(self):
+        for lines in ("os.mkfifo(given.report)", "given.report.mkdir()", "given.report.symlink_to(given.keys / 'posts')", "given.report.symlink_to('/dev/zero')"):
+            with self.subTest(lines):
+                self.does(lines)
+                job = self.job()
+                self.assertEqual((job.outputs["state"], list(job.artifacts)), ("answered", ["answer-helper", "files-helper"]), self.said)
+
+    def test_a_report_that_cannot_be_kept(self):
+        for done in (False, {"artifact-id": ""}):
+            with self.subTest(done=done):
+                job = self.job(prepare_job=lambda job, d=done: setattr(job, "upload", lambda given: d if given["name"].startswith("report-") else job.keep(given)))
+                self.failed(job, "crash", "the output was handled, but the report on it could not be kept")
+                self.assertIn("| It reports | `Posted: https://social.example/post/1` |", self.shown)
+
+    def test_the_time_that_the_readme_names(self):
+        readme = (ROOT / "README.md").read_text()
+        self.assertIn("LIMIT = 10 * 60 ", (ROOT / "action/handle").read_text())
+        for words in ("**10 minutes** for its keys and itself together", "at least 15 above `time-limit`", "40 lines of 300 characters"):
+            self.assertIn(words, readme)
+
+    def test_the_example_of_the_readme(self):
+        posts, refuses = [], []
+
+        class Service(http.server.BaseHTTPRequestHandler):
+            def do(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if self.command == "POST":
+                    posts.append(json.loads(body))
+                self.send_response(500 if refuses else 200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"url": "https://social.example/post/1"} if self.command == "POST" else posts).encode())
+
+            do_GET = do_POST = do
+
+            def log_message(self, *_):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Service)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        example = (ROOT / "README.md").read_text().split("```python\n")[1].split("```")[0]
+        address = "https://social.example/api/posts"
+        self.assertEqual(example.count(address), 1)
+        self.world.write_market({"plugins/helper/after/main.py": example.replace(address, f"http://127.0.0.1:{server.server_port}")}, agent_json={"files": True, "after": {"secrets": ["posts"]}})
+        for puts, reports, handled in (('printf "A post" >"$files/post.txt"', "Posted: https://social.example/post/1", True), ('printf "A post" >"$files/post.txt"', "Nothing was sent: this text is posted already.", True),
+                                       ("true", "Nothing was handed over.", True), ('echo x >"$files/other.txt"', "Refused: a file of no known kind.", False),
+                                       ('printf "a\nb" >"$files/post.txt"', "Refused: post.txt is not one line of 1 to 300 characters.", False)):
+            with self.subTest(reports):
+                self.how(f"{puts}; {self.ANSWER}")
+                job = self.job()
+                self.assertEqual(job.outputs, {"state": "answered", "reason": ""} if handled else {"state": "failed", "reason": "output not handled"}, self.said)
+                self.assertEqual(job.artifacts["report-helper"]["report.txt"].decode(), reports + "\n")
+        self.assertEqual(posts, [{"text": "A post"}])
+        refuses.append(True)
+        self.failed(self.job(), "output not handled")
+        self.assertIn("| It reports | `Failed: HTTPError 500` |", self.shown)
+
+    def test_the_products_own_is_the_one_of_the_commit(self):
+        w, own = self.world, self.workspace / ".agents/helper"
+        shutil.copytree(w.market / "plugins/helper", own, symlinks=True)
+        shutil.copytree(w.market / "skills", self.workspace / "skills")
+        w.git("rm", "-r", "--quiet", "plugins/helper")
+        w.commit()
+        self.how(f"echo \"open('{w.folder}/canary', 'w')\" >{own}/after/main.py; {self.ANSWER}")
+        self.assertEqual(self.job().outputs, {"state": "answered", "reason": ""}, self.said)
+        self.assertEqual(self.saw()["keys"], {"posts": self.key.decode()})
 
 
 class TheProductsOwn(Shell):
@@ -565,8 +902,8 @@ sys.stdin.read()"""
         job = self.github(**settings)
         try:
             outputs, conclusion = json.loads(job.stdout.readline())
-            self.soon(lambda: [p for p in self.memory.rglob("*") if p.name in ("container", "outside")], "keys are left")
-            self.assertEqual({p.name for p in self.memory.rglob("*") if p.is_file()} - {"said", "reason", "answer.md"}, set())
+            self.soon(lambda: [p for p in self.memory.rglob("*") if p.name in ("container", "outside", "handling")], "keys are left")
+            self.assertEqual({p.name for p in self.memory.rglob("*") if p.is_file()} - {"said", "reason", "answer.md", "main.py", "plan"}, set())
             self.assertEqual(len(list(self.memory.iterdir())), folders)
         finally:
             job.communicate()
@@ -632,6 +969,12 @@ sys.stdin.read()"""
         self.world.write_market(agent_json={"files": True})
         self.how(f'echo x >"$files/said"; {self.ANSWER}')
         self.assertEqual(self.late(minutes=8 / 60, slow={"keep-files": 9}), "crash")
+
+    def test_it_is_over_while_the_output_is_handled(self):
+        w = self.world
+        w.keys["agent-helper-posts"] = b"marked-posts"
+        w.write_market({"plugins/helper/after/main.py": "import signal, time\nsignal.signal(15, signal.SIG_IGN)\ntime.sleep(60)\n"}, agent_json={"after": {"secrets": ["posts"]}})
+        self.assertEqual(self.late(minutes=8 / 60), "cancelled")
 
     def test_it_is_over_in_the_steps_around_it(self):
         self.assertEqual(self.late(folders=0, minutes=0), "crash")

@@ -151,7 +151,9 @@ class Files:
             keys = {known.CLAUDE, *filter(None, (kind.secret for kind in definition.KINDS.values()))}
             for checkout, path in ((self.market, f"plugins/{other}/{definition.FILE}"), (self.product, f".agents/{other}/{definition.FILE}")):
                 with contextlib.suppress(Refused, ValueError, KeyError, TypeError, RecursionError):
-                    keys.update(key for key in json.loads(checkout.read(path) or b"")["secrets"] if isinstance(key, str))
+                    given = json.loads(checkout.read(path) or b"")
+                    keys.update(key for key in given["secrets"] if isinstance(key, str))
+                    keys.update(key for key in given["after"]["secrets"] if isinstance(key, str))  # most have none, and that is no error here
             found.update(known.stored_as(other, key) for key in keys)
         return frozenset(found)
 

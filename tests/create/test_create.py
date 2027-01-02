@@ -361,11 +361,12 @@ class TheAnswers(Case):
     def test_a_key_of_another_agent_is_not_shared(self):
         self.desk.put(self.desk.product, {".github/workflows/agent-helper-x.yml": "a: b\n", ".agents/helper-x/agent.json": '{"secrets": ["claude", "search"]}',
                                           ".github/workflows/agent-other.yaml": "a: b\n"})
-        self.desk.put(self.desk.market, {"plugins/other/agent.json": '{"secrets": ["claude", "x-search", "y-claude"]}'})
+        self.desk.put(self.desk.market, {"plugins/other/agent.json": '{"secrets": ["claude", "x-search", "y-claude"], "after": {"secrets": ["x-posts"]}}'})
         for key in ("x-claude", "x-zulip", "x-github-app", "x-search"):
             self.refused(given(keys=[key]), f"{key} would be agent-helper-{key} in the store of keys, and that is the key of another agent")
         self.refused(given(keys=["search"]), "the name other-y is taken: agent-other-y-claude in the store of keys", name="other-y")
         self.refused(given(keys=["search"]), "search would be agent-other-x-search in the store", name="other-x")
+        self.refused(given(keys=["posts"]), "posts would be agent-other-x-posts in the store", name="other-x")
         self.written(self.desk.run(given(keys=["x-other"])))
 
 

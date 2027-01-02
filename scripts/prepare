@@ -9,8 +9,8 @@ PROCESS is $$ in a shell: when that process ends, so does the run. The task, if 
 environment as AGENT_TASK. Without --github-app, the app of an agent that has one is looked up by its
 name, with the job's own login in GITHUB_TOKEN. Both folders are new or empty, and should be in memory.
 Exit 0: filled; prints image=, result=, marketplace= and versions=, one a line, product= if the agent's
-plugin is the product's own, and files=yes if it hands over files. Otherwise both are empty again, it
-prints reason=no key or reason=no plugin, and says more on the error output; a cancelled run gives no
+plugin is the product's own, files=yes if it hands over files, and after=yes if its own program handles
+its output. Otherwise both are empty again, it prints reason=no key or reason=no plugin, and says more on the error output; a cancelled run gives no
 reason. README.md has the rest.
 """
 import argparse
@@ -26,6 +26,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "lib"))
+import after  # noqa: E402
 import definition  # noqa: E402
 import github  # noqa: E402
 import guard  # noqa: E402
@@ -81,8 +82,11 @@ def prepare(args, task, container, outside):
     for file in keys.iterdir():  # again, now that every key that stays outside has been read
         refuse_unfit(file.name, file.read_bytes(), outside, store.kept_back)
     write_plan(outside, began, config, run, agent, wants.identities)
+    if wants.after is not None:
+        after.keep(plugins / agent, outside, config, agent, wants.after)
     return {"image": wants.image, "result": wants.result, "marketplace": marketplace.commit,
             **({"product": product.commit} if place is product else {}), **({"files": "yes"} if wants.files else {}),
+            **({"after": "yes"} if wants.after is not None else {}),
             "versions": ", ".join(f"{key} {number}" for key, number in sorted(store.versions.items()))}
 
 

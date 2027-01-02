@@ -1,5 +1,5 @@
 name: Run agent
-description: Runs one agent in a container of its own, says how the run ended and keeps its answer and the files it hands over.
+description: Runs one agent in a container of its own, says how the run ended and keeps its answer and the files it hands over, and has the agent's own program handle them, if it has one.
 
 inputs:
   agent:
@@ -23,6 +23,7 @@ outputs:
       ${{ steps.end.outputs.reason
       || steps.end.outputs.state == '' && steps.begin.outputs.reason
       || steps.end.outputs.state == '' && steps.run.outputs.reason
+      || steps.end.outputs.state == '' && steps.handle.outputs.reason
       || steps.end.outputs.state == '' && 'crash'
       || '' }}
 
@@ -85,6 +86,30 @@ runs:
         path: ${{ steps.begin.outputs.memory }}/files
         if-no-files-found: error
 
+    # The agent's own program, outside its container and after it, with keys that are read only here. Nothing of
+    # the run's own is given to it: no login of GitHub's, and not the task.
+    - name: Handle what the agent hands over
+      id: handle
+      if: steps.run.outputs.after == 'yes'
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: exec "$GITHUB_ACTION_PATH/action/handle"
+      env:
+        MEMORY: ${{ steps.begin.outputs.memory }}
+        ARTIFACT: ${{ steps.keep.outputs.artifact-id }}
+        FILES: ${{ steps.run.outputs.files }}
+        FILES_ARTIFACT: ${{ steps.keep-files.outputs.artifact-id }}
+
+    # Also when the program failed or the run was cancelled: what it has done by then is done.
+    - name: Keep the report
+      id: keep-report
+      if: always() && steps.handle.outputs.report == 'yes'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: report-${{ steps.begin.outputs.agent }}
+        path: ${{ steps.begin.outputs.memory }}/report/report.txt
+        if-no-files-found: error
+
     - name: Clean up and say how it ended
       id: end
       if: always()
@@ -101,8 +126,8 @@ runs:
         MARKETPLACE: ${{ steps.run.outputs.marketplace }}
         PRODUCT: ${{ steps.run.outputs.product }}
         VERSIONS: ${{ steps.run.outputs.versions }}
-        REASON: ${{ steps.begin.outputs.reason || steps.run.outputs.reason }}
-        DETAIL: ${{ steps.begin.outputs.detail || steps.run.outputs.detail }}
+        REASON: ${{ steps.begin.outputs.reason || steps.run.outputs.reason || steps.handle.outputs.reason }}
+        DETAIL: ${{ steps.begin.outputs.detail || steps.run.outputs.detail || steps.handle.outputs.detail }}
         RESULT: ${{ steps.run.outputs.result }}
         CHECKED_OUT: ${{ steps.checkout.outcome }}
         KEPT: ${{ steps.keep.outcome }}
@@ -110,4 +135,10 @@ runs:
         FILES: ${{ steps.run.outputs.files }}
         FILES_KEPT: ${{ steps.keep-files.outcome }}
         FILES_ARTIFACT: ${{ steps.keep-files.outputs.artifact-id }}
+        AFTER: ${{ steps.run.outputs.after }}
+        HANDLED: ${{ steps.handle.outputs.handled }}
+        AFTER_VERSIONS: ${{ steps.handle.outputs.versions }}
+        REPORT: ${{ steps.handle.outputs.report }}
+        REPORT_KEPT: ${{ steps.keep-report.outcome }}
+        REPORT_ARTIFACT: ${{ steps.keep-report.outputs.artifact-id }}
         JOB: ${{ job.status }}

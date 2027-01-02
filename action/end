@@ -1,6 +1,7 @@
 #!/usr/bin/env -S python3 -I
 """The action's last step, which always runs: removes all that the run had in memory, and says how it
-ended. It is green only if the agent answered, lost no work, and its answer and the files it handed over were kept."""
+ended. It is green only if the agent answered, lost no work, its answer and the files it handed over were kept, and its
+own program, if it has one, handled them."""
 import os
 import re
 import sys
@@ -8,7 +9,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from step import CANCELLED, CRASH, REASONS, UNSAVED, output, plain, removed  # noqa: E402
+from step import CANCELLED, CRASH, NOT_HANDLED, REASONS, UNSAVED, output, plain, removed  # noqa: E402
 
 given = os.environ.get
 
@@ -27,6 +28,18 @@ def last_error():
         return ""
 
 
+def report():
+    """What the agent's program reports. `handle` has made each line plain."""
+    try:
+        return Path(given("MEMORY", ""), "report/report.txt").read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return []
+
+
+def report_kept():
+    return given("REPORT_KEPT") == "success" and bool(given("REPORT_ARTIFACT"))
+
+
 def kept():
     return given("KEPT") == "success" and bool(given("ARTIFACT"))
 
@@ -41,12 +54,19 @@ def verdict():
         return UNSAVED, given("DETAIL", "") + "; and its answer could not be kept"
     if given("REASON") in REASONS:
         return given("REASON"), given("DETAIL", "")
-    if kept() and (files_kept() or not given("FILES")):
+    all_kept = kept() and (files_kept() or not given("FILES"))
+    if all_kept and not given("AFTER"):
         return None
+    if all_kept and given("HANDLED"):
+        if report_kept() or not given("REPORT"):
+            return None
+        return CRASH, "the output was handled, but the report on it could not be kept"
     if given("JOB") == "cancelled":
         return CANCELLED, "by somebody, or by the job's own timeout-minutes"
     if given("CHECKED_OUT") == "failure":
         return CRASH, "the repository could not be checked out, and the log says why. The job needs contents: read"
+    if all_kept:
+        return NOT_HANDLED, "the step that handles it ended without saying why; a part of it may be done"
     if kept():
         return CRASH, "the agent answered, but the files it handed over could not be kept, and the log says why"
     if given("RESULT"):
@@ -54,7 +74,7 @@ def verdict():
     return CRASH, "a step ended without saying why, and the log may show it"
 
 
-def summary(agent, failed, said):
+def summary(agent, failed, said, reported):
     def code(text):
         return f"`{plain(text) or 'not known'}`"
     rows = [("State", code("failed" if failed else "answered"))]
@@ -66,6 +86,11 @@ def summary(agent, failed, said):
         rows.append(("Answer", f"the artifact `answer-{agent}` of this run"))
     if files_kept():
         rows.append(("Files", f"the artifact `files-{agent}` of this run"))
+    if given("HANDLED"):
+        rows.append(("Output", "handled by the agent's own program"))
+    if report_kept():
+        rows.append(("Report", f"the artifact `report-{agent}` of this run"))
+    rows += [("It reports", code(line)) for line in reported]
     rows += [("Commit of the action", code(given("ACTION", ""))), ("Commit of the marketplace", code(given("MARKETPLACE", "")))]
     if given("PRODUCT"):  # the agent's plugin is the product's own
         rows.append(("Commit of the plugin in this repository", code(given("PRODUCT"))))
@@ -73,7 +98,7 @@ def summary(agent, failed, said):
 
 
 def main():
-    said = last_error()
+    said, reported = last_error(), report()
     clean = cleaned(given("MEMORY"))
     failed = verdict()
     if not clean:
@@ -81,16 +106,18 @@ def main():
     output(state="failed" if failed else "answered", reason=failed[0] if failed else "")
     agent = given("AGENT") or "(not a name an agent can have)"  # checked by the first step
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as file:
-        file.write(summary(agent, failed, said))
+        file.write(summary(agent, failed, said, reported))
     if failed:
         print(f"::error::Agent {agent} failed: {failed[0]}: {plain(failed[1])}" + (" (the run's summary has the last error)" if said else "")
               + (f" (its answer is the artifact answer-{agent} of this run)" if kept() else ""))
         return 1
-    if re.fullmatch(r"[a-z0-9-]+ [0-9]+(, [a-z0-9-]+ [0-9]+)*", given("VERSIONS", "")):
+    versions = ", ".join(sorted(filter(None, f"{given('VERSIONS', '')}, {given('AFTER_VERSIONS', '')}".split(", "))))
+    if re.fullmatch(r"[a-z0-9-]+ [0-9]+(, [a-z0-9-]+ [0-9]+)*", versions):
         # `agent setup` reads this line, scripts/lib/runs.py: only a run with the newest ones shows how the agent does.
-        print(f"::notice::Agent {agent} used these versions of its keys: {given('VERSIONS')}")
+        print(f"::notice::Agent {agent} used these versions of its keys: {versions}")
     print(f"Agent {agent} answered. The answer is the artifact answer-{agent} of this run"
-          + (f", and the files it handed over are the artifact files-{agent}." if files_kept() else "."))
+          + (f", and the files it handed over are the artifact files-{agent}." if files_kept() else ".")
+          + (" Its own program has handled its output." if given("HANDLED") else ""))
     return 0
 
 

@@ -14,6 +14,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from step import CANCELLED, CRASH, NO_ANSWER, NO_PLUGIN, REASONS, SCRIPTS, TIME_LIMIT, UNSAVED, Failed, log, main, output, plain  # noqa: E402
 
+import after  # noqa: E402
 from definition import IMAGE  # noqa: E402
 
 PATIENCE = 120  # seconds that a program gets to clean up after itself
@@ -127,13 +128,19 @@ def run():
     files = memory / "files" if wants.get("files") == "yes" else None
     if files:
         files.mkdir()
+    if wants.get("after") == "yes":
+        # As it was read from the commit, and before the agent is there. What is in `outside` goes with this step.
+        (outside / after.FOLDER).rename(memory / after.FOLDER)
     lost = run_container(agent, container, outside, memory / "answer", files, until)
     if lost is not None:
         # This step ends well all the same, so that the next one keeps the answer. The last one is red.
         log(f"{UNSAVED}: {lost}")
         output(reason=UNSAVED, detail=plain(lost))
-    elif files and any(files.iterdir()):
-        output(files="yes")
+    else:
+        if files and any(files.iterdir()):
+            output(files="yes")
+        if wants.get("after") == "yes":
+            output(after="yes")
     output(result=wants["result"])
 
 

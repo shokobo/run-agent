@@ -42,7 +42,7 @@ The line with `if:` keeps the schedule off until the repository variable `AGENTS
 
 | Output | |
 |---|---|
-| `state` | `answered` or `failed`. The step is green only for `answered`: the agent ended normally, left no unsaved work, its answer is not empty, and the answer and [the files it handed over](#files-that-it-hands-over) are kept |
+| `state` | `answered` or `failed`. The step is green only for `answered`: the agent ended normally, left no unsaved work, its answer is not empty, the answer and [the files it handed over](#files-that-it-hands-over) are kept, and [its own program](#a-program-that-handles-its-output), if it has one, handled them |
 | `reason` | Empty for `answered`, otherwise one of these |
 
 | `reason` | |
@@ -51,9 +51,10 @@ The line with `if:` keeps the schedule off until the repository variable `AGENTS
 | `no plugin` | What was asked for cannot be used: an input, the product's file, the marketplace, a plugin, its definition or its image. Also when the agent's plugin is in both the marketplace and the product, or in neither |
 | `usage limit` | Anthropic refused to go on, for the plan's limit, a rate or the balance |
 | `time limit` | `time-limit` was over |
-| `crash` | Anything else: the checkout, the runner, Docker, Claude Code, keeping the answer or the files, or cleaning up |
+| `crash` | Anything else: the checkout, the runner, Docker, Claude Code, keeping the answer, the files or the report, or cleaning up |
 | `ended without an answer` | The agent's last message was empty |
 | `unsaved work` | The agent answered, and [work of its own is lost](#work-that-is-lost), or it could not be looked at whether it is. Also when [the files it hands over](#files-that-it-hands-over) were refused. The answer is kept |
+| `output not handled` | The agent answered, and [its own program for its output](#a-program-that-handles-its-output) failed or took too long. The answer and the files are kept. A part may be done: the report says what |
 | `cancelled` | Somebody cancelled the run, or a `timeout-minutes` of the workflow was over |
 
 A later step reads them with `if: always()` and `steps.<id>.outputs.reason`. A job that ends before the action's first step has no outputs.
@@ -85,11 +86,97 @@ An agent whose [definition](#an-agents-definition-agentjson) has `"files": true`
 
 **The files are the agent's word, and nobody has checked it.** Whoever reached the agent, with a page that it read, may have written them. Whatever uses them has to look at the number, the names and the contents itself, must not run them or put a text from them into a script, and decides alone what may become of them. It should use them only if the whole run is green: when the clean-up fails, or the run is cancelled in its last seconds, the artifact can be there although the run did not end well.
 
+### A program that handles its output
+
+What an agent hands over often has to be sent somewhere with a key that the agent must not have, such as a post in public. For that its plugin can bring a program, `after/main.py`, and [its definition](#an-agents-definition-agentjson) asks for it, with the names of the keys that it needs:
+
+```json
+"files": true,
+"after": { "secrets": ["posts"] }
+```
+
+The action starts it in the same run, outside the container: **after every answered run, once the container is gone and the answer and the files are kept,** also when no file was handed over. After any other end, `unsaved work` included, it is not started, and its keys are not read. Without `after` nothing is started.
+
+```sh
+python3 -I after/main.py --files FOLDER --answer FILE --keys FOLDER --report FILE
+```
+
+| It gets | |
+|---|---|
+| `--files` | A folder with the files that were handed over, or with nothing |
+| `--answer` | The agent's answer |
+| `--keys` | A folder with one file for each key in `after.secrets`, under its name, byte for byte as the store has it |
+| `--report` | Where it writes what it did. The file is not there yet |
+| The environment | The product's `PRODUCT_...` values, and `PATH`, `LANG`, `HOME` and `TMPDIR`. The last two, and the current folder, are an empty folder of its own, which goes when it ends |
+
+- **It is Python 3.10,** or what the runner has above that, with its standard library only. Other files may lie beside it in `after/`. With `-I`, Python does not look for modules there, so a program that has some begins with `sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))`. Nothing in that folder can be executed on a runner whose folder in memory is mounted `noexec`.
+- **It answers with its exit code:** 0 if all is good. With any other the run fails with `output not handled`. Nothing that it prints is kept or shown, as an error of Python's can repeat a key.
+- **The report** is lines of plain text, such as the address of a post. It is in the run's summary, and in the artifact `report-<agent>` as `report.txt`, where a later run can read it, also when the program failed or was ended. At most 40 lines of 300 characters, and each sign but letters, digits and `. , ; : ' ( ) / _ = -` becomes `?`. A line with a key of the program in it, [as in the answer](scripts/run-container.md#what-holds) or as a line of the key's file, is left out. So keep only what is secret in a key, not the name of an account beside it. Whoever can see the run can read the report.
+- **10 minutes** for its keys and itself together, outside `time-limit`. So `timeout-minutes` of the job has to be **at least 15 above `time-limit`**, not 5: 40 if `time-limit` is left out. Give each call to a service a limit of its own, so that the program can still report.
+- **It is the program of the commit at which the plugin was read,** put aside before the agent starts. Nothing that the agent wrote and no changed file of the clone takes its place. Without `after/main.py`, the run stops with `no plugin` before the agent starts.
+- **Its keys are never in the container.** They are read after it is gone. A missing one ends the run with `no key`, and the program is not started. A name cannot be in `secrets` too, and cannot be the key of an identity or the one in `agents_key`. The program itself is in the agent's plugin, so the agent can read it, and can run a check of its own files with it if the program offers one.
+- **It gets no other key:** none of the agent's, not the app's private key, no login of the store's or GitHub's. But it runs as the runner's user, not behind a wall. So review it as you review the workflow.
+- **When it ends, all that it started ends,** whatever ended it, and its keys and its folder are removed. It may write nowhere else: a file outside its folder stays on a runner of your own.
+
+A whole one, which posts one text. Copy it and change `send` and the rules:
+
+```python
+import argparse, json, sys, urllib.request
+from pathlib import Path
+
+ap = argparse.ArgumentParser()
+for name in ("files", "answer", "keys", "report"):
+    ap.add_argument(f"--{name}", type=Path, required=True)
+given = ap.parse_args()
+API = "https://social.example/api/posts"
+
+
+def end(line, code):
+    given.report.write_text(line + "\n", encoding="utf-8")
+    sys.exit(code)
+
+
+def call(body=None):
+    key = (given.keys / "posts").read_text().strip()
+    request = urllib.request.Request(API, data=body and json.dumps(body).encode(),
+                                     headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=30) as answer:
+        return json.load(answer)
+
+
+try:
+    earlier = [post["text"] for post in call()]  # also without a file: so each run shows that the key works
+    files = {file.name: file.read_bytes() for file in given.files.iterdir()}
+    if not files:
+        end("Nothing was handed over.", 0)
+    if set(files) != {"post.txt"}:
+        end("Refused: a file of no known kind.", 1)
+    text = files["post.txt"].decode("utf-8").strip()
+    if not 0 < len(text) <= 300 or not text.isprintable():
+        end("Refused: post.txt is not one line of 1 to 300 characters.", 1)
+    if text in earlier:
+        end("Nothing was sent: this text is posted already.", 0)
+    end(f"Posted: {call({'text': text})['url']}", 0)
+except (OSError, ValueError, KeyError, TypeError) as e:
+    end(f"Failed: {type(e).__name__} {getattr(e, 'code', '')}", 1)
+```
+
+**What the program has to do itself:**
+
+- **Take the files and the answer as a stranger's word.** Whoever reached the agent may have written them. Check the number, the names and every text, refuse what is not known, run nothing of it, and put none of it into a command or the report. Limit here what may happen in a day: nothing else does.
+- **Do nothing twice.** It can be started again with the same text: by a run that was started again, or after one whose service did the work and whose answer got lost. So ask the service what is there before you send.
+
+**Three limits:**
+
+- **A red run can be one whose output was handled:** when the run is cancelled, the clean-up fails or the report cannot be kept after the program has ended. The summary then has the line "Output: handled by the agent's own program".
+- **"Re-run" on GitHub starts the agent anew,** with a new answer and new files, and then the program. There is no way to start the program alone.
+- **The store does not tell the two lists apart.** It lets the agent's workflow read all keys of the agent. So whoever can change `agent.json` can move a key from `after.secrets` into `secrets`, and so into the container. Review that file like the program.
+
 ### What it needs
 
 - **A runner** with Linux on x86-64, Docker, Python 3.10 or later, git and openssl, and `setfacl` if its files are closed to other users.
 - **`contents: read`** for the checkout, and **`id-token: write`** for the store of keys.
-- **A folder in memory** for all that the run holds: keys, logins, plugins, the answer and the files it hands over. It is `/dev/shm`, as on GitHub's own runners. A runner of your own can name another in the environment variable `AGENT_JOB_DIR`: a full path, letters, digits and `. _ -` only. If that folder, or `/dev/shm` without one, is not in memory, the run stops before any key is read. Docker must see the folder too. Nothing is started from it, so it may be mounted `noexec`. [In memory is not "never on a disk"](scripts/run-container.md#what-does-not): most of GitHub's own runners have a swap file, to which a key could be written when memory runs short. They are thrown away after the job.
+- **A folder in memory** for all that the run holds: keys, logins, plugins, the answer, the files it hands over and what its program for them needs. It is `/dev/shm`, as on GitHub's own runners. A runner of your own can name another in the environment variable `AGENT_JOB_DIR`: a full path, letters, digits and `. _ -` only. If that folder, or `/dev/shm` without one, is not in memory, the run stops before any key is read. Docker must see the folder too. Nothing is started from it, so it may be mounted `noexec`. [In memory is not "never on a disk"](scripts/run-container.md#what-does-not): most of GitHub's own runners have a swap file, to which a key could be written when memory runs short. They are thrown away after the job.
 
 ### What is left
 
@@ -131,6 +218,7 @@ flowchart LR
 
 | `outside/`, never for the container | |
 |---|---|
+| `program/` | The agent's program for its output, if it has one, and the names of its keys. No key |
 | `login` | The login that reads the agent's keys |
 | `github-app` | The private key of the agent's GitHub app |
 | `renew` | What the logins that end are made from again: names and rights, no secret |
@@ -139,7 +227,7 @@ GitHub's signed note about the run, which opens the first login, is only passed 
 
 Then [`scripts/run-container`](scripts/run-container.md) runs the agent with what is in `container/`. Given `outside/` with `--renew`, it has the logins that last an hour renewed for as long as the agent works. `scripts/renew` does that, outside the container; its first lines say how it is called.
 
-Everything written can be opened by the caller only. On success it prints `image=`, `result=` and `marketplace=` (the commit it read), one a line, `product=`, the commit of the product, if the agent's plugin came from there, and `files=yes` if the agent hands over files. Otherwise it exits with 1, prints one reason, and explains it in one line on the error output. A cancelled run gives no reason.
+Everything written can be opened by the caller only. On success it prints `image=`, `result=` and `marketplace=` (the commit it read), one a line, `product=`, the commit of the product, if the agent's plugin came from there, `files=yes` if the agent hands over files, and `after=yes` if it has [a program for its output](#a-program-that-handles-its-output). That one is for the caller to start. Otherwise it exits with 1, prints one reason, and explains it in one line on the error output. A cancelled run gives no reason.
 
 | | |
 |---|---|
@@ -199,8 +287,9 @@ In the agent's plugin, beside `.claude-plugin/plugin.json`. The plugin is `plugi
 | `result` | What becomes of its answer, by a script outside the container once the agent has stopped. Only `github_workflow_artifact` for now |
 | `image` | The name of the image it runs in. Leave it out for `shokobo-agent` |
 | `files` | `true` if it [hands over files](#files-that-it-hands-over) beside its answer. Leave it out if not |
+| `after` | `{ "secrets": [...] }` if its plugin has [a program that handles its output](#a-program-that-handles-its-output): the names of the keys that only this program gets, or an empty list. Leave it out if not |
 
-All but `image` and `files` are required, and `identities` and `secrets` may be empty. An unknown field, identity or result stops the run. So does a private key in the form in which GitHub gives out an app's, under whatever name it would go into the container.
+All but `image`, `files` and `after` are required, and `identities` and `secrets` may be empty. An unknown field, identity or result stops the run. So does a private key in the form in which GitHub gives out an app's, under whatever name it would go into the container.
 
 ### Identities
 
@@ -316,7 +405,7 @@ Exit code 0: written, or there already. 1: nothing was written, and it says why.
 
 The first five are the plugin: `plugins/NAME/` of the marketplace, or `.agents/NAME/` of the product. The workflows are in `.github/workflows/` of the product.
 
-- **A tool that no answer asked for is not there.** `Bash` comes with a right on GitHub, an account at Google or another key; `Write` and `Edit` with `contents: write`; the tools that read Zulip only if it reads there. Another one, such as `WebSearch`, you add to `tools:` in `agents/NAME.md` before you propose it. So you do with `"files": true` in `agent.json`, for an agent that hands over files beside its answer.
+- **A tool that no answer asked for is not there.** `Bash` comes with a right on GitHub, an account at Google or another key; `Write` and `Edit` with `contents: write`; the tools that read Zulip only if it reads there. Another one, such as `WebSearch`, you add to `tools:` in `agents/NAME.md` before you propose it. So you do with `"files": true` in `agent.json`, for an agent that hands over files beside its answer. So too with [a program that handles them](#a-program-that-handles-its-output): write it, ask for it with `after`, and raise the job's `timeout-minutes`.
 - **The workflows run** where the product's other agents do, or on `ubuntu-latest` if there is none, and for 25 minutes at most. [Change both times together](#running-an-agent).
 - **An event never reaches the agent's keys.** `start-NAME.yml` holds no key, and can do one thing: start workflows of this repository. It runs only once `AGENTS_ON` names the agent. The task that it gives holds what GitHub itself says, such as `On GitHub, issue 12`, and nothing that others wrote. What the agent itself does never starts it. But two agents that answer each other could go on for ever: prevent that in their instructions. Instructions do not help with `workflow_run`, as a run ends whatever they say: so see to it that no workflow whose end starts this agent is started, directly or through others, by the end of this agent's run. The command warns of that, and does not look.
 - **Everything that asks it is served,** one run after the other. At most 100 wait ([`queue: max`](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)); GitHub drops what comes after that.
@@ -383,7 +472,7 @@ It reads `.agents/config.yml` from the product's `main`, and the definition from
 | It looks at | Right is | If not |
 |---|---|---|
 | The key of the GitHub app, `agent-<agent>-github-app` | The newest version is the app's key | The command stores it, once GitHub has accepted it as this agent's in the same run |
-| Every other key: each of the definition's `secrets`, and `zulip` for a `zulip_bot` | The newest version is enabled and not empty | It says where a new one is made, and the line that stores it from a file. You run that |
+| Every other key: each of the definition's `secrets`, `zulip` for a `zulip_bot`, and each of `after.secrets`, which the list marks as never given to the agent | The newest version is enabled and not empty | It says where a new one is made, and the line that stores it from a file. You run that |
 | The agent's accounts in the store | They are there, and not disabled | It says what to do, and stores nothing before they are there |
 | The bot on Zulip, for a `zulip_bot` | Its key works, is a bot's, the bot is no administrator, and it is subscribed to every channel that the product's file names in a value `PRODUCT_ZULIP_…_CHANNEL`, written exactly like that | It opens the page and waits, or says how to store a new key |
 
@@ -391,11 +480,11 @@ Then, only if every line up to here is "ok":
 
 | It | |
 |---|---|
-| Tests the agent | It starts the agent's workflow on `main`, without a `task`, as the schedule will. **This is a real run:** the agent does its daily work, and may write and file things. The command prints the run's link at once, waits for exactly that run, and shows the answer. The test has passed if the run is green and its answer is there and not empty. Otherwise it gives the [reason](#how-it-ended) and what to do |
+| Tests the agent | It starts the agent's workflow on `main`, without a `task`, as the schedule will. **This is a real run:** the agent does its daily work, and may write and file things, and its program for its output, if it has one, handles that for real, such as by a post in public. The command prints the run's link at once, waits for exactly that run, and shows the answer. The test has passed if the run is green and its answer is there and not empty. Otherwise it gives the [reason](#how-it-ended) and what to do |
 | Asks "Turn the schedule on?" | Only a typed `yes` does it: the command adds the agent to `AGENTS_ON`, keeps every other name there, and reads it back. After any other answer the schedule stays off, and the next run of the command asks again |
 | Destroys the app's keys that were replaced | Every older version of `agent-<agent>-github-app`, so that no run can fetch one, whatever you said about the schedule. Never the version that the test used, nor one that holds the same key. If one of them cannot be read, or the run did not say that it used the newest, none is destroyed. The list before you press Enter names them |
 
-- **A test counts** only if the run says that it used the newest version of each of the agent's keys, and it had the workflow file and the `.agents/config.yml` that `main` has now. For some minutes, seldom hours, after a key was stored, Google can still give out the one before it. An older commit of this action does not say which version it was, so its runs do not count: write a newer one into the workflow. Otherwise the next run of the command makes a new one. Once the schedule is on, the last daily run counts as a test too. A run that GitHub skipped never does.
+- **A test counts** only if the run says that it used the newest version of each of the agent's keys, those of its program for its output included, and it had the workflow file and the `.agents/config.yml` that `main` has now. For some minutes, seldom hours, after a key was stored, Google can still give out the one before it. An older commit of this action does not say which version it was, so its runs do not count: write a newer one into the workflow. Otherwise the next run of the command makes a new one. Once the schedule is on, the last daily run counts as a test too. A run that GitHub skipped never does.
 - **That the schedule is on does not show that the agent runs by it.** GitHub can start a schedule many hours late, or not at all. So the command, with `--check` too, names the last run by the schedule since `AGENTS_ON` was last changed: when it was, how it ended, and its link. If there was none yet, it says so, and when to look again. Once a run that was due after that is more than 12 hours late, it says that one is missing, since when, and what to do. If it cannot know that the workflow file had the same times then, it says that first. It works out the times only of a schedule that is every day and in UTC. For any other it names the rule, and you compare. The exit code is 0 all the same.
 - **"It is at work"** is said of the test once a runner has begun a job of it. Until then it waits.
 - **Ctrl-C or a closed terminal does not end the test.** The same command finds the run again, by its number in `~/.config/<product>-agents/<agent>/test.json`, and starts no second one. It never starts one while another run of that workflow is going.
